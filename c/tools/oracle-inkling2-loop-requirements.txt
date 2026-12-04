@@ -1,0 +1,9 @@
+# Dependencies for building the Inkling-2-Mini tiny-model oracle (tools/make_tiny_inkling2_loop.py).
+# transformers carries Inkling2LoopForCausalLM (models/inkling2_loop) on PR #51050; pin to that
+# commit until merged and released, then move to the first release that carries it.
+--index-url https://download.pytorch.org/whl/cpu
+--extra-index-url https://pypi.org/simple
+torch
+transformers @ git+https://github.com/huggingface/transformers@6173a2f679ff4ed393afc499aefc569da7e68bc1
+safetensors
+numpy

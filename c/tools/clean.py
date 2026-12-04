@@ -16,7 +16,7 @@ FILES = [
     # not the .npz fixture: regenerating it needs torch, and `make check` cleans first
     "linattn-check", "linattn-check.exe",
     "qwen35", "qwen35.exe",
-    "laguna", "laguna.exe", "inkling", "inkling.exe",
+    "laguna", "laguna.exe", "inkling", "inkling.exe", "inkling2", "inkling2.exe",
     "deepseek", "deepseek.exe", "glm53", "glm53.exe",
     "kernel-check", "kernel-check.exe",
     "backend_cuda.o", "backend_loader.o",
