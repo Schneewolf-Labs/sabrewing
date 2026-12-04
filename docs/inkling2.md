@@ -78,14 +78,24 @@ ORACLE PASS
 
 ## Converting & running the real checkpoint
 
+Pre-converted int4 weights are on the Hub at
+[`sabrewing-engine/Inkling-2-Mini-sabrewing-int4`](https://huggingface.co/sabrewing-engine/Inkling-2-Mini-sabrewing-int4)
+(15.2 GiB):
+
+```sh
+hf download sabrewing-engine/Inkling-2-Mini-sabrewing-int4 --local-dir ~/models/inkling2_mini_i4
+cd c && make inkling2 ARCH=native        # CUDA=1 puts bf16 residents in VRAM
+SNAP=~/models/inkling2_mini_i4 ./inkling2 -f chat.txt -n 128
+python3 openai_server.py --engine ./inkling2 --model ~/models/inkling2_mini_i4
+```
+
+Or convert from the original checkpoint yourself:
+
 ```sh
 hf download thinkingmachines/Inkling-2-Mini --local-dir ~/models/inkling2_mini_nvfp4
 python3 c/tools/convert_inkling2_int4.py \
     --indir ~/models/inkling2_mini_nvfp4 \
     --outdir ~/models/inkling2_mini_i4
-cd c && make inkling2 ARCH=native        # CUDA=1 puts bf16 residents in VRAM
-SNAP=~/models/inkling2_mini_i4 ./inkling2 -f chat.txt -n 128
-python3 openai_server.py --engine ./inkling2 --model ~/models/inkling2_mini_i4
 ```
 
 `convert_inkling2_int4.py` decodes the shipped checkpoint's mixed expert formats (layers `0..19`

@@ -32,7 +32,8 @@ tiny-model `transformers` oracle.
 Pre-converted int4 weights on the Hub:
 [`nbeerbower/Laguna-S-2.1-colibri-int4`](https://huggingface.co/nbeerbower/Laguna-S-2.1-colibri-int4),
 [`nbeerbower/Inkling-colibri-int4`](https://huggingface.co/nbeerbower/Inkling-colibri-int4),
-[`sabrewing-engine/Inkling-Small-colibri-int4`](https://huggingface.co/sabrewing-engine/Inkling-Small-colibri-int4).
+[`sabrewing-engine/Inkling-Small-colibri-int4`](https://huggingface.co/sabrewing-engine/Inkling-Small-colibri-int4),
+[`sabrewing-engine/Inkling-2-Mini-sabrewing-int4`](https://huggingface.co/sabrewing-engine/Inkling-2-Mini-sabrewing-int4).
 
 ## What it does
 
