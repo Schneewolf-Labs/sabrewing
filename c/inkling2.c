@@ -50,12 +50,31 @@
 #include "st.h"
 #include "tok.h"
 
+#ifdef _OPENMP
+#include <omp.h>
+static inline int ink2_omp_tid(void)  { return omp_get_thread_num(); }
+static inline int ink2_omp_nth(void)  { return omp_get_num_threads(); }
+static inline int ink2_omp_maxt(void) { return omp_get_max_threads(); }
+#else
+static inline int ink2_omp_tid(void)  { return 0; }
+static inline int ink2_omp_nth(void)  { return 1; }
+static inline int ink2_omp_maxt(void) { return 1; }
+#endif
+
 #define MAXL 128
 
 static int g_exact = 0;        /* double-accumulate GEMMs: the oracle contract */
 static int g_idot = 0;         /* INK2_IDOT=1: int8-act VNNI for int4/int4-g64 experts */
+static int g_f32_act = 0;      /* INK2_F32_ACT=1: force f32 activations (disable vdpbf16ps prefill) */
 static int g_prof = 0;
-static double g_t_attn, g_t_moe, g_t_res, g_t_conv;
+static double g_t_res, g_t_lgate, g_t_aproj, g_t_sdpa, g_t_conv, g_t_moer, g_t_moee, g_t_head;
+static void prof_reset(void) {
+    g_t_res = g_t_lgate = g_t_aproj = g_t_sdpa = g_t_conv = g_t_moer = g_t_moee = g_t_head = 0.0;
+}
+static void prof_print(const char *tag) {
+    fprintf(stderr, "[prof %-7s] res %.2fs lgate %.2fs aproj %.2fs sdpa %.2fs conv %.2fs moer %.2fs moee %.2fs head %.2fs\n",
+            tag, g_t_res, g_t_lgate, g_t_aproj, g_t_sdpa, g_t_conv, g_t_moer, g_t_moee, g_t_head);
+}
 
 enum { XF_F32 = 0, XF_Q4 = 1, XF_Q4G64 = 2, XF_NVFP4 = 3, XF_MXFP8 = 4 };
 
@@ -96,7 +115,7 @@ typedef struct {
     float *qin_ln, *kin_ln, *vin_ln;      /* global: q/k/v_input_norm */
     float *post_ln;                       /* mlp_norm */
     Wt q, k, v, r, o, ag;                 /* attention projections + output gate */
-    float *sink;                          /* [H, D] */
+    Wt sink;                              /* [H, D] */
     float *q_clip, *r_clip;               /* [H, hd], [H, d_rel] */
     float *relp;                          /* [d_rel, ext] */
     float *k_cw, *v_cw, *a_cw, *m_cw;     /* static sconv weights [C, K] */
@@ -104,8 +123,8 @@ typedef struct {
     float *k_wp, *v_wp;                   /* global dynamic sconv weight_proj [KV*K, D] */
     float *aq; int naq;                   /* attn_res.attn_queries.(i-1): [naq, D] */
     float *mq;                            /* attn_res.mlp_queries.i: [D] */
-    float *lg_down[4], *lg_fgt[4], *lg_gain[4];  /* loop message gates: attn, k, v, mlp */
-    float *router, *rbias;                /* [E, D], [E] */
+    Wt lg_down[4], lg_fgt[4], lg_gain[4]; /* loop message gates: attn, k, v, mlp */
+    Wt router; float *rbias;              /* [E, D], [E] */
     int xfmt;                             /* XF_F32 / XF_Q4 / XF_Q4G64 / XF_NVFP4 / XF_MXFP8 */
     float *e_gu, *e_dn;                   /* XF_F32: [E, 2I, D] (gate then up), [E, D, I] */
     uint8_t *q_gu, *q_dn;                 /* packed/fp8 weights: [E*2I, D/2|D], [E*D, I/2|I] */
@@ -143,6 +162,15 @@ static inline float dot_exact(const float *a, const float *b, int n) {
         for (int i = 0; i < n; i++) s += (double)a[i] * b[i];
         return (float)s;
     }
+#if defined(__AVX512F__)
+    __m512 acc = _mm512_setzero_ps();
+    int i = 0;
+    for (; i + 16 <= n; i += 16)
+        acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc);
+    float s = _mm512_reduce_add_ps(acc);
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+#else
     float s0 = 0.f, s1 = 0.f, s2 = 0.f, s3 = 0.f;
     int i = 0;
     for (; i + 3 < n; i += 4) {
@@ -152,9 +180,29 @@ static inline float dot_exact(const float *a, const float *b, int n) {
     float s = (s0 + s1) + (s2 + s3);
     for (; i < n; i++) s += a[i] * b[i];
     return s;
+#endif
 }
 
 static inline void unorm_row(float *out, const float *x, int n, float eps) {
+#if defined(__AVX512F__)
+    if (!g_exact) {
+        __m512 acc = _mm512_setzero_ps();
+        int i = 0;
+        for (; i + 16 <= n; i += 16) {
+            __m512 v = _mm512_loadu_ps(x + i);
+            acc = _mm512_fmadd_ps(v, v, acc);
+        }
+        float ms = _mm512_reduce_add_ps(acc);
+        for (; i < n; i++) ms += x[i] * x[i];
+        float r = 1.f / sqrtf(ms / (float)n + eps);
+        __m512 vr = _mm512_set1_ps(r);
+        i = 0;
+        for (; i + 16 <= n; i += 16)
+            _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_loadu_ps(x + i), vr));
+        for (; i < n; i++) out[i] = x[i] * r;
+        return;
+    }
+#endif
     double ms = 0.0;
     for (int i = 0; i < n; i++) ms += (double)x[i] * x[i];
     float r = 1.f / sqrtf((float)(ms / n) + eps);
@@ -162,6 +210,45 @@ static inline void unorm_row(float *out, const float *x, int n, float eps) {
 }
 
 static inline void l2clip_row(float *v, const float *s, int n, float thr) {
+#if defined(__AVX512F__)
+    if (!g_exact) {
+        __m512 acc = _mm512_setzero_ps();
+        int i = 0;
+        if (s) {
+            for (; i + 16 <= n; i += 16) {
+                __m512 vv = _mm512_mul_ps(_mm512_loadu_ps(v + i), _mm512_loadu_ps(s + i));
+                _mm512_storeu_ps(v + i, vv);
+                acc = _mm512_fmadd_ps(vv, vv, acc);
+            }
+            float ss = _mm512_reduce_add_ps(acc);
+            for (; i < n; i++) { v[i] *= s[i]; ss += v[i] * v[i]; }
+            float f = thr / (sqrtf(ss) + 1e-6f);
+            if (f < 1.f) {
+                __m512 vf = _mm512_set1_ps(f);
+                i = 0;
+                for (; i + 16 <= n; i += 16)
+                    _mm512_storeu_ps(v + i, _mm512_mul_ps(_mm512_loadu_ps(v + i), vf));
+                for (; i < n; i++) v[i] *= f;
+            }
+            return;
+        }
+        for (; i + 16 <= n; i += 16) {
+            __m512 vv = _mm512_loadu_ps(v + i);
+            acc = _mm512_fmadd_ps(vv, vv, acc);
+        }
+        float ss = _mm512_reduce_add_ps(acc);
+        for (; i < n; i++) ss += v[i] * v[i];
+        float f = thr / (sqrtf(ss) + 1e-6f);
+        if (f < 1.f) {
+            __m512 vf = _mm512_set1_ps(f);
+            i = 0;
+            for (; i + 16 <= n; i += 16)
+                _mm512_storeu_ps(v + i, _mm512_mul_ps(_mm512_loadu_ps(v + i), vf));
+            for (; i < n; i++) v[i] *= f;
+        }
+        return;
+    }
+#endif
     if (s) for (int i = 0; i < n; i++) v[i] *= s[i];
     double ss = 0.0;
     for (int i = 0; i < n; i++) ss += (double)v[i] * v[i];
@@ -169,8 +256,69 @@ static inline void l2clip_row(float *v, const float *s, int n, float thr) {
     if (f < 1.f) for (int i = 0; i < n; i++) v[i] *= f;
 }
 
+#if defined(__AVX512F__)
+/* 1-ULP AVX-512 expf / tanhf for !g_exact fast paths (max exp rel err ~6e-8, tanh abs err ~1.2e-7). */
+static inline __m512 ink2_exp512(__m512 x) {
+    const __mmask16 k_lo = _mm512_cmp_ps_mask(x, _mm512_set1_ps(-87.33654475f), _CMP_GE_OQ);
+    x = _mm512_max_ps(x, _mm512_set1_ps(-87.33654475f));
+    x = _mm512_min_ps(x, _mm512_set1_ps( 88.37626266f));
+    const __m512 log2e  = _mm512_set1_ps(1.44269504088896341f);
+    const __m512 ln2_hi = _mm512_set1_ps(0.693359375f);
+    const __m512 ln2_lo = _mm512_set1_ps(-2.12194440e-4f);
+    __m512 fx = _mm512_roundscale_ps(_mm512_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r  = _mm512_fnmadd_ps(fx, ln2_hi, x);
+    r = _mm512_fnmadd_ps(fx, ln2_lo, r);
+    __m512 p = _mm512_set1_ps(1.9875691500e-4f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.3981999507e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3334519073e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1665795894e-2f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666665459e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(5.0000001201e-1f));
+    p = _mm512_fmadd_ps(p, _mm512_mul_ps(r, r), _mm512_add_ps(r, _mm512_set1_ps(1.f)));
+    __m512i n = _mm512_add_epi32(_mm512_cvtps_epi32(fx), _mm512_set1_epi32(127));
+    return _mm512_maskz_mul_ps(k_lo, p, _mm512_castsi512_ps(_mm512_slli_epi32(n, 23)));
+}
+
+static inline __m512 ink2_tanh512(__m512 x) {
+    const __m512 sm = _mm512_set1_ps(-0.0f);
+    __m512 sgn = _mm512_and_ps(x, sm);
+    __m512 ax  = _mm512_andnot_ps(sm, x);
+    __mmask16 k_small = _mm512_cmp_ps_mask(ax, _mm512_set1_ps(0.05f), _CMP_LT_OQ);
+    __m512 axc = _mm512_min_ps(ax, _mm512_set1_ps(10.0f));
+    __m512 e2  = ink2_exp512(_mm512_mul_ps(_mm512_set1_ps(-2.f), axc));
+    __m512 big = _mm512_div_ps(_mm512_sub_ps(_mm512_set1_ps(1.f), e2), _mm512_add_ps(_mm512_set1_ps(1.f), e2));
+    __m512 x2  = _mm512_mul_ps(ax, ax);
+    __m512 sml = _mm512_mul_ps(ax, _mm512_fnmadd_ps(x2, _mm512_set1_ps(1.f / 3.f), _mm512_set1_ps(1.f)));
+    return _mm512_or_ps(_mm512_mask_blend_ps(k_small, big, sml), sgn);
+}
+
+static inline __m512 ink2_sigmoid512(__m512 x) {
+    const __m512 v1 = _mm512_set1_ps(1.f);
+    return _mm512_div_ps(v1, _mm512_add_ps(v1, ink2_exp512(_mm512_sub_ps(_mm512_setzero_ps(), x))));
+}
+#endif
+
 static inline void ink2_glu(const Cfg *c, float *g, const float *u, int64_t n) {
     const float gc = c->gate_cap, uc = c->up_cap;
+#if defined(__AVX512F__)
+    if (!g_exact) {
+        const __m512 vgc = _mm512_set1_ps(gc), vigc = _mm512_set1_ps(1.f / gc);
+        const __m512 vuc = _mm512_set1_ps(uc), viuc = _mm512_set1_ps(1.f / uc);
+        int64_t i = 0;
+        for (; i + 16 <= n; i += 16) {
+            __m512 gi = _mm512_loadu_ps(g + i), ui = _mm512_loadu_ps(u + i);
+            __m512 tg = _mm512_mul_ps(ink2_tanh512(_mm512_mul_ps(gi, vigc)), vgc);
+            __m512 sg = ink2_sigmoid512(gi);
+            __m512 tu = _mm512_mul_ps(ink2_tanh512(_mm512_mul_ps(ui, viuc)), vuc);
+            _mm512_storeu_ps(g + i, _mm512_mul_ps(_mm512_mul_ps(tg, sg), tu));
+        }
+        for (; i < n; i++) {
+            const float gi = g[i], ui = u[i];
+            g[i] = tanhf(gi / gc) * gc * (1.f / (1.f + expf(-gi))) * (tanhf(ui / uc) * uc);
+        }
+        return;
+    }
+#endif
     for (int64_t i = 0; i < n; i++) {
         const float gi = g[i], ui = u[i];
         g[i] = tanhf(gi / gc) * gc * (1.f / (1.f + expf(-gi))) * (tanhf(ui / uc) * uc);
@@ -180,6 +328,18 @@ static inline void ink2_glu(const Cfg *c, float *g, const float *u, int64_t n) {
 static inline void ink2_head_post(const Cfg *c, float *lo, int64_t n) {
     if (c->logit_cap <= 0.f) return;
     const float cap = c->logit_cap;
+#if defined(__AVX512F__)
+    if (!g_exact) {
+        const __m512 vc = _mm512_set1_ps(cap), vic = _mm512_set1_ps(1.f / cap);
+        const int64_t nv = n & ~(int64_t)15;
+        #pragma omp parallel for schedule(static) if (n >= 4096)
+        for (int64_t i = 0; i < nv; i += 16)
+            _mm512_storeu_ps(lo + i, _mm512_mul_ps(ink2_tanh512(_mm512_mul_ps(_mm512_loadu_ps(lo + i), vic)), vc));
+        for (int64_t i = nv; i < n; i++) lo[i] = tanhf(lo[i] / cap) * cap;
+        return;
+    }
+#endif
+    #pragma omp parallel for schedule(static) if (n >= 4096)
     for (int64_t i = 0; i < n; i++) lo[i] = tanhf(lo[i] / cap) * cap;
 }
 
@@ -370,7 +530,8 @@ static void mmw(float *y, const float *x, Wt w, int S, int I, int O) {
 #ifdef COLI_CUDA
     if (w.d && !g_exact && lag_cuda_matmul_bf16(y, x, w.d, S, I, O) == 0) return;
 #endif
-    if (w.b) matmul_bf16_k(y, x, w.b, S, I, O, 0, g_exact);
+    int rx = (!g_exact && !g_f32_act && S > 1);
+    if (w.b) matmul_bf16_k(y, x, w.b, S, I, O, rx, g_exact);
     else     matmul_f32(y, x, w.f, S, I, O, g_exact);
 }
 
@@ -561,7 +722,7 @@ static void model_load(Model *m, const char *dir) {
         L->r  = load_w(m, P2("attn.wr_du.weight"), (int64_t)H * dr, D);
         L->o  = load_w(m, P2("attn.wo_ud.weight"), D, qdim);
         L->ag = load_w(m, P2("attn.gate_attn.weight"), qdim, D);
-        L->sink   = load_f(m, P2("attn.attn_sink_proj.weight"), (int64_t)H * D);
+        L->sink   = load_w(m, P2("attn.attn_sink_proj.weight"), H, D);
         L->q_clip = load_f(m, P2("attn.q_l2_clip.scale"), qdim);
         L->r_clip = load_f(m, P2("attn.rel_l2_clip.scale"), (int64_t)H * dr);
         L->relp   = load_f(m, P2("attn.rel_logits_proj.proj"), (int64_t)dr * ext);
@@ -576,7 +737,7 @@ static void model_load(Model *m, const char *dir) {
         }
         L->a_cw = load_f(m, P2("attn_sconv.weight"), (int64_t)D * K);
         L->m_cw = load_f(m, P2("mlp_sconv.weight"), (int64_t)D * K);
-        L->router = load_f(m, P2("mlp.gate.weight"), (int64_t)c->E * D);
+        L->router = load_w(m, P2("mlp.gate.weight"), c->E, D);
         L->rbias  = load_f(m, P2("mlp.gate.bias"), c->E);
         #undef P2
 
@@ -593,11 +754,11 @@ static void model_load(Model *m, const char *dir) {
             const int64_t r = c->loop_r;
             for (int j = 0; j < 4; j++) {
                 snprintf(nm, sizeof(nm), "model.llm.layers.%d.controllers.%s.down_weight", i, gn[j]);
-                L->lg_down[j] = load_f(m, nm, r * 2 * D);
+                L->lg_down[j] = load_w(m, nm, r, 2 * D);
                 snprintf(nm, sizeof(nm), "model.llm.layers.%d.controllers.%s.forget_weight", i, gn[j]);
-                L->lg_fgt[j]  = load_f(m, nm, (int64_t)D * r);
+                L->lg_fgt[j]  = load_w(m, nm, D, r);
                 snprintf(nm, sizeof(nm), "model.llm.layers.%d.controllers.%s.gain_weight", i, gn[j]);
-                L->lg_gain[j] = load_f(m, nm, (int64_t)D * r);
+                L->lg_gain[j] = load_w(m, nm, D, r);
             }
         }
         load_experts(m, L, i);
@@ -663,7 +824,8 @@ static void sconv_static(float *seq, int S, int C, const float *w, float *state,
     const float sc = (float)sqrt((double)(K + 1));
     #pragma omp parallel if (C >= 128)
     {
-        float *col = malloc((size_t)(P + S) * sizeof(float));
+        float col_stk[64];
+        float *col = (P + S <= 64) ? col_stk : malloc((size_t)(P + S) * sizeof(float));
         if (!col) { fprintf(stderr, "OOM\n"); exit(1); }
         #pragma omp for schedule(static)
         for (int ch = 0; ch < C; ch++) {
@@ -677,7 +839,7 @@ static void sconv_static(float *seq, int S, int C, const float *w, float *state,
             }
             for (int j = 0; j < P; j++) state[(int64_t)ch * P + j] = col[S + j];
         }
-        free(col);
+        if (col != col_stk) free(col);
     }
 }
 
@@ -685,11 +847,14 @@ static void sconv_dynamic(float *seq, const float *xin, int S, int C, int hd,
                           const float *st, const float *wp, float *state, int K, int D) {
     const int KV = C / hd, P = K - 1;
     const float sc = (float)sqrt((double)(2 * K + 1));
-    float *dyn = falloc((int64_t)S * KV * K);
+    float dyn_stk[512];
+    const int64_t ndyn = (int64_t)S * KV * K;
+    float *dyn = (ndyn <= 512) ? dyn_stk : falloc(ndyn);
     matmul_f32(dyn, xin, wp, S, D, KV * K, g_exact);
     #pragma omp parallel if (C >= 128)
     {
-        float *col = malloc((size_t)(P + S) * sizeof(float));
+        float col_stk[64];
+        float *col = (P + S <= 64) ? col_stk : malloc((size_t)(P + S) * sizeof(float));
         if (!col) { fprintf(stderr, "OOM\n"); exit(1); }
         #pragma omp for schedule(static)
         for (int ch = 0; ch < C; ch++) {
@@ -704,9 +869,9 @@ static void sconv_dynamic(float *seq, const float *xin, int S, int C, int hd,
             }
             for (int j = 0; j < P; j++) state[(int64_t)ch * P + j] = col[S + j];
         }
-        free(col);
+        if (col != col_stk) free(col);
     }
-    free(dyn);
+    if (dyn != dyn_stk) free(dyn);
 }
 
 /* ---------- attention ---------- */
@@ -716,15 +881,93 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
     const Cfg *c = &m->c;
     const int D = c->D, H = L_HEADS(c, li), KV = L_KV(c, li), hd = L_HD(c, li), ext = L_EXT(c, li);
     const int local = c->local[li], dr = c->d_rel, qdim = H * hd, kvdim = KV * hd, group = H / KV;
-    float *q = falloc((int64_t)S * qdim), *k = falloc((int64_t)S * kvdim), *vv = falloc((int64_t)S * kvdim);
-    float *rr = falloc((int64_t)S * H * dr), *gt = falloc((int64_t)S * qdim), *sk = falloc((int64_t)S * H);
-    mmw(q,  xq, L->q,  S, D, qdim);
-    mmw(k,  xk, L->k,  S, D, kvdim);
-    mmw(vv, xv, L->v,  S, D, kvdim);
-    mmw(rr, xq, L->r,  S, D, H * dr);
-    mmw(gt, xq, L->ag, S, D, qdim);
-    matmul_f32(sk, xq, L->sink, S, D, H, g_exact);
+    float q_stk[4096], k_stk[2048], v_stk[2048], r_stk[1024], g_stk[4096], sk_stk[128], ctx_stk[4096];
+    float *q   = (S == 1 && qdim <= 4096)   ? q_stk   : falloc((int64_t)S * qdim);
+    float *k   = (S == 1 && kvdim <= 2048)  ? k_stk   : falloc((int64_t)S * kvdim);
+    float *vv  = (S == 1 && kvdim <= 2048)  ? v_stk   : falloc((int64_t)S * kvdim);
+    float *rr  = (S == 1 && H * dr <= 1024) ? r_stk   : falloc((int64_t)S * H * dr);
+    float *gt  = (S == 1 && qdim <= 4096)   ? g_stk   : falloc((int64_t)S * qdim);
+    float *sk  = (S == 1 && H <= 128)       ? sk_stk  : falloc((int64_t)S * H);
+    float *ctx = (S == 1 && qdim <= 4096)   ? ctx_stk : falloc((int64_t)S * qdim);
+    double t_p0 = g_prof ? now_s() : 0.0;
+    int fused_proj = 0;
+#if defined(__AVX512F__)
+    if (S == 1 && !g_exact && !L->q.d && !L->k.d && !L->v.d && !L->r.d && !L->ag.d && !L->sink.d) {
+        struct { float *y; const float *x; Wt w; int O; } ps[6] = {
+            { q, xq, L->q, qdim }, { k, xk, L->k, kvdim }, { vv, xv, L->v, kvdim },
+            { rr, xq, L->r, H * dr }, { gt, xq, L->ag, qdim }, { sk, xq, L->sink, H }
+        };
+        const int blk = 64;
+        int off[7]; off[0] = 0;
+        for (int p = 0; p < 6; p++) off[p + 1] = off[p] + (ps[p].O + blk - 1) / blk;
+        const int tot = off[6];
+        #pragma omp parallel for schedule(static) if (tot >= 4)
+        for (int job = 0; job < tot; job++) {
+            int p = 0;
+            while (job >= off[p + 1]) p++;
+            int bi = job - off[p];
+            int o0 = bi * blk, o1 = o0 + blk < ps[p].O ? o0 + blk : ps[p].O;
+            if (ps[p].w.b) moe_bf16_gemv_range(ps[p].y, ps[p].x, ps[p].w.b, D, o0, o1);
+            else           moe_f32_gemv_range(ps[p].y, ps[p].x, ps[p].w.f, D, o0, o1);
+        }
+        fused_proj = 1;
+    }
+#endif
+#if defined(__AVX512F__) && defined(__AVX512BF16__)
+    if (!fused_proj && S > 1 && !g_exact && !g_f32_act && D % 32 == 0 &&
+        L->q.b && L->k.b && L->v.b && L->r.b && L->ag.b && L->sink.b &&
+        !L->q.d && !L->k.d && !L->v.d && !L->r.d && !L->ag.d && !L->sink.d) {
+        uint16_t *xh_q = malloc((size_t)S * D * sizeof(uint16_t));
+        uint16_t *xh_k = (xk == xq) ? xh_q : malloc((size_t)S * D * sizeof(uint16_t));
+        uint16_t *xh_v = (xv == xq) ? xh_q : (xv == xk ? xh_k : malloc((size_t)S * D * sizeof(uint16_t)));
+        if (!xh_q || !xh_k || !xh_v) { fprintf(stderr, "OOM\n"); exit(1); }
+        #pragma omp parallel for schedule(static) if (S >= 8)
+        for (int s = 0; s < S; s++) {
+            moe_f32_to_bf16_rows(xh_q + (int64_t)s * D, xq + (int64_t)s * D, 1, D);
+            if (xh_k != xh_q) moe_f32_to_bf16_rows(xh_k + (int64_t)s * D, xk + (int64_t)s * D, 1, D);
+            if (xh_v != xh_q && xh_v != xh_k) moe_f32_to_bf16_rows(xh_v + (int64_t)s * D, xv + (int64_t)s * D, 1, D);
+        }
+        struct { float *y; const uint16_t *xh; const uint16_t *W; int O; } ps[6] = {
+            { q, xh_q, L->q.b, qdim }, { k, xh_k, L->k.b, kvdim }, { vv, xh_v, L->v.b, kvdim },
+            { rr, xh_q, L->r.b, H * dr }, { gt, xh_q, L->ag.b, qdim }, { sk, xh_q, L->sink.b, H }
+        };
+        int off[7]; off[0] = 0;
+        for (int p = 0; p < 6; p++) off[p + 1] = off[p] + (ps[p].O + MOE_TO - 1) / MOE_TO;
+        const int tot = off[6];
+        const int ch = S <= 512 ? S : 256;
+        #pragma omp parallel if (MOE_MM_PAR(S, qdim))
+        {
+            for (int s0 = 0; s0 < S; s0 += ch) {
+                const int sn = S - s0 < ch ? S - s0 : ch;
+                #pragma omp for schedule(static)
+                for (int job = 0; job < tot; job++) {
+                    int p = 0;
+                    while (job >= off[p + 1]) p++;
+                    int t = job - off[p];
+                    int o = t * MOE_TO, mo = ps[p].O - o < MOE_TO ? ps[p].O - o : MOE_TO;
+                    moe_tile_bf16(ps[p].y + (int64_t)s0 * ps[p].O + o, ps[p].O,
+                                  ps[p].xh + (int64_t)s0 * D, D, sn, D,
+                                  ps[p].W + (int64_t)o * D, D, mo, NULL);
+                }
+            }
+        }
+        if (xh_v != xh_q && xh_v != xh_k) free(xh_v);
+        if (xh_k != xh_q) free(xh_k);
+        free(xh_q);
+        fused_proj = 1;
+    }
+#endif
+    if (!fused_proj) {
+        mmw(q,  xq, L->q,  S, D, qdim);
+        mmw(k,  xk, L->k,  S, D, kvdim);
+        mmw(vv, xv, L->v,  S, D, kvdim);
+        mmw(rr, xq, L->r,  S, D, H * dr);
+        mmw(gt, xq, L->ag, S, D, qdim);
+        mmw(sk, xq, L->sink, S, D, H);
+    }
+    if (g_prof) g_t_aproj += now_s() - t_p0;
 
+    double t_c0 = g_prof ? now_s() : 0.0;
     if (local) {
         sconv_static(k,  S, kvdim, L->k_cw, st->cs[0], c->conv_k);
         sconv_static(vv, S, kvdim, L->v_cw, st->cs[1], c->conv_k);
@@ -732,6 +975,10 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
         sconv_dynamic(k,  xk, S, kvdim, hd, L->k_st, L->k_wp, st->cs[0], c->conv_k, D);
         sconv_dynamic(vv, xv, S, kvdim, hd, L->v_st, L->v_wp, st->cs[1], c->conv_k, D);
     }
+    if (g_prof) g_t_conv += now_s() - t_c0;
+
+    double t_s0 = g_prof ? now_s() : 0.0;
+    #pragma omp parallel for schedule(static) if (S >= 4)
     for (int s = 0; s < S; s++) {
         for (int h = 0; h < H; h++) {
             l2clip_row(q  + (int64_t)s * qdim + h * hd, L->q_clip + (int64_t)h * hd, hd, c->qk_clip);
@@ -746,35 +993,197 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
     const int stride = st->cap;
     const float scale = (float)(1.0 / sqrt((double)hd));
     const int max_n = local ? c->window : (pos0 + S);
-    float *ctx = falloc((int64_t)S * qdim);
 
-    #pragma omp parallel if (KV * S >= 4)
-    {
-        float *rl = malloc((size_t)ext * sizeof(float));
-        float *sc = malloc((size_t)(max_n > 0 ? max_n : 1) * sizeof(float));
-        if (!rl || !sc) { fprintf(stderr, "OOM\n"); exit(1); }
-        #pragma omp for collapse(2) schedule(static)
-        for (int g = 0; g < KV; g++) {
-            for (int s = 0; s < S; s++) {
-                const int qpos = pos0 + s;
-                const int t0 = local && qpos - c->window + 1 > 0 ? qpos - c->window + 1 : 0;
-                const int tb = pos0 > t0 ? pos0 : t0;
-                const float *Kh = st->K + (int64_t)g * stride * hd;
-                const float *Vh = st->V + (int64_t)g * stride * hd;
-                const float *Kb = k  + (int64_t)g * hd;
-                const float *Vb = vv + (int64_t)g * hd;
-                float tau = 1.f;
-                if (!local && c->log_floor > 0) {
-                    double en = (double)(qpos + 1) / c->log_floor;
-                    if (en > 1.0) tau = 1.f + c->log_alpha * (float)log(en);
+#if defined(__AVX512F__)
+    if (!g_exact && hd == 128 && group <= 8) {
+        const int64_t nrl_tot = (int64_t)group * ext;
+        const int64_t nsc_tot = (int64_t)group * (max_n > 0 ? max_n : 1);
+        #pragma omp parallel if (KV * S >= 4)
+        {
+            float rl_stk[4096], sc_stk[16384];
+            float *rl_all = (nrl_tot <= 4096)  ? rl_stk : malloc((size_t)nrl_tot * sizeof(float));
+            float *sc_all = (nsc_tot <= 16384) ? sc_stk : malloc((size_t)nsc_tot * sizeof(float));
+            if (!rl_all || !sc_all) { fprintf(stderr, "OOM\n"); exit(1); }
+            #pragma omp for collapse(2) schedule(static, 1)
+            for (int g = 0; g < KV; g++) {
+                for (int s = 0; s < S; s++) {
+                    const int qpos = pos0 + s;
+                    const int t0 = local && qpos - c->window + 1 > 0 ? qpos - c->window + 1 : 0;
+                    const int tb = pos0 > t0 ? pos0 : t0;
+                    const int n = qpos - t0 + 1;
+                    const int n_rel = n < ext ? n : ext;
+                    const float *Kh = st->K + (int64_t)g * stride * 128;
+                    const float *Vh = st->V + (int64_t)g * stride * 128;
+                    const float *Kb = k  + (int64_t)g * 128;
+                    const float *Vb = vv + (int64_t)g * 128;
+                    float tau = 1.f;
+                    if (!local && c->log_floor > 0) {
+                        double en = (double)(qpos + 1) / c->log_floor;
+                        if (en > 1.0) tau = 1.f + c->log_alpha * (float)log(en);
+                    }
+                    const float *qvs[8];
+                    float mx[8], den[8], sink_h[8];
+                    for (int hh = 0; hh < group; hh++) {
+                        const int h = g * group + hh;
+                        qvs[hh] = q + (int64_t)s * qdim + h * 128;
+                        sink_h[hh] = sk[(int64_t)s * H + h];
+                        mx[hh] = sink_h[hh];
+                        const float *rv = rr + (int64_t)s * H * dr + h * dr;
+                        float *rl = rl_all + (int64_t)hh * ext;
+                        const float rv0 = rv[0];
+                        const float *rp0 = L->relp;
+                        for (int e = 0; e < n_rel; e++) rl[e] = rv0 * rp0[e];
+                        for (int d = 1; d < dr; d++) {
+                            const float rvd = rv[d];
+                            const float *rpd = L->relp + (int64_t)d * ext;
+                            for (int e = 0; e < n_rel; e++) rl[e] += rvd * rpd[e];
+                        }
+                    }
+                    /* Single pass over K shared across all query heads in this KV group */
+                    for (int t = t0; t <= qpos; t++) {
+                        const float *kv = t < tb ? Kh + (int64_t)(local ? t % stride : t) * 128
+                                                 : Kb + (int64_t)(t - pos0) * kvdim;
+                        const int dist = qpos - t;
+                        const __m512 k0 = _mm512_loadu_ps(kv),       k1 = _mm512_loadu_ps(kv + 16);
+                        const __m512 k2 = _mm512_loadu_ps(kv + 32),  k3 = _mm512_loadu_ps(kv + 48);
+                        const __m512 k4 = _mm512_loadu_ps(kv + 64),  k5 = _mm512_loadu_ps(kv + 80);
+                        const __m512 k6 = _mm512_loadu_ps(kv + 96),  k7 = _mm512_loadu_ps(kv + 112);
+                        for (int hh = 0; hh < group; hh++) {
+                            const float *qv = qvs[hh];
+                            __m512 a0 = _mm512_mul_ps(_mm512_loadu_ps(qv),      k0);
+                            __m512 a1 = _mm512_mul_ps(_mm512_loadu_ps(qv + 16), k1);
+                            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 32),  k2, a0);
+                            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 48),  k3, a1);
+                            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 64),  k4, a0);
+                            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 80),  k5, a1);
+                            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 96),  k6, a0);
+                            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 112), k7, a1);
+                            float dp = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+                            float rb = dist < ext ? rl_all[(int64_t)hh * ext + dist] : 0.f;
+                            float lg = tau * (dp * scale + rb);
+                            sc_all[(int64_t)hh * max_n + (t - t0)] = lg;
+                            if (lg > mx[hh]) mx[hh] = lg;
+                        }
+                    }
+                    for (int hh = 0; hh < group; hh++) {
+                        float *sc = sc_all + (int64_t)hh * max_n;
+                        const float mxh = mx[hh];
+                        __m512 vmx = _mm512_set1_ps(mxh);
+                        __m512 vsum = _mm512_setzero_ps();
+                        int j = 0;
+                        for (; j + 16 <= n; j += 16) {
+                            __m512 e = ink2_exp512(_mm512_sub_ps(_mm512_loadu_ps(sc + j), vmx));
+                            _mm512_storeu_ps(sc + j, e);
+                            vsum = _mm512_add_ps(vsum, e);
+                        }
+                        float d_acc = expf(sink_h[hh] - mxh) + _mm512_reduce_add_ps(vsum);
+                        for (; j < n; j++) { sc[j] = expf(sc[j] - mxh); d_acc += sc[j]; }
+                        den[hh] = d_acc;
+                    }
+                    /* Single pass over V shared across all query heads in this KV group */
+                    if (group == 3) {
+                        __m512 c0[8], c1[8], c2[8];
+                        for (int i = 0; i < 8; i++) c0[i] = c1[i] = c2[i] = _mm512_setzero_ps();
+                        const float *sc0 = sc_all, *sc1 = sc_all + max_n, *sc2 = sc_all + (int64_t)2 * max_n;
+                        for (int t = t0; t <= qpos; t++) {
+                            const float *vrow = t < tb ? Vh + (int64_t)(local ? t % stride : t) * 128
+                                                       : Vb + (int64_t)(t - pos0) * kvdim;
+                            const int idx = t - t0;
+                            const __m512 a0 = _mm512_set1_ps(sc0[idx]);
+                            const __m512 a1 = _mm512_set1_ps(sc1[idx]);
+                            const __m512 a2 = _mm512_set1_ps(sc2[idx]);
+                            for (int i = 0; i < 8; i += 2) {
+                                __m512 v0 = _mm512_loadu_ps(vrow + i * 16);
+                                __m512 v1 = _mm512_loadu_ps(vrow + (i + 1) * 16);
+                                c0[i]     = _mm512_fmadd_ps(a0, v0, c0[i]);
+                                c0[i + 1] = _mm512_fmadd_ps(a0, v1, c0[i + 1]);
+                                c1[i]     = _mm512_fmadd_ps(a1, v0, c1[i]);
+                                c1[i + 1] = _mm512_fmadd_ps(a1, v1, c1[i + 1]);
+                                c2[i]     = _mm512_fmadd_ps(a2, v0, c2[i]);
+                                c2[i + 1] = _mm512_fmadd_ps(a2, v1, c2[i + 1]);
+                            }
+                        }
+                        __m512 *cs[3] = { c0, c1, c2 };
+                        for (int hh = 0; hh < 3; hh++) {
+                            const int h = g * 3 + hh;
+                            float *cx = ctx + (int64_t)s * qdim + h * 128;
+                            const float *gr = gt + (int64_t)s * qdim + h * 128;
+                            const __m512 vinv = _mm512_set1_ps(1.f / den[hh]);
+                            for (int i = 0; i < 8; i++)
+                                _mm512_storeu_ps(cx + i * 16,
+                                    _mm512_mul_ps(_mm512_mul_ps(cs[hh][i], vinv),
+                                                  ink2_sigmoid512(_mm512_loadu_ps(gr + i * 16))));
+                        }
+                    } else {
+                        for (int hh = 0; hh < group; hh++) {
+                            float *cx = ctx + (int64_t)s * qdim + (g * group + hh) * 128;
+                            memset(cx, 0, 128 * sizeof(float));
+                        }
+                        for (int t = t0; t <= qpos; t++) {
+                            const float *vrow = t < tb ? Vh + (int64_t)(local ? t % stride : t) * 128
+                                                       : Vb + (int64_t)(t - pos0) * kvdim;
+                            const int idx = t - t0;
+                            for (int hh = 0; hh < group; hh++) {
+                                float *cx = ctx + (int64_t)s * qdim + (g * group + hh) * 128;
+                                __m512 va = _mm512_set1_ps(sc_all[(int64_t)hh * max_n + idx]);
+                                for (int i = 0; i < 8; i++)
+                                    _mm512_storeu_ps(cx + i * 16,
+                                        _mm512_fmadd_ps(va, _mm512_loadu_ps(vrow + i * 16), _mm512_loadu_ps(cx + i * 16)));
+                            }
+                        }
+                        for (int hh = 0; hh < group; hh++) {
+                            const int h = g * group + hh;
+                            float *cx = ctx + (int64_t)s * qdim + h * 128;
+                            const float *gr = gt + (int64_t)s * qdim + h * 128;
+                            const __m512 vinv = _mm512_set1_ps(1.f / den[hh]);
+                            for (int i = 0; i < 8; i++)
+                                _mm512_storeu_ps(cx + i * 16,
+                                    _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(cx + i * 16), vinv),
+                                                  ink2_sigmoid512(_mm512_loadu_ps(gr + i * 16))));
+                        }
+                    }
                 }
-                for (int hh = 0; hh < group; hh++) {
-                    const int h = g * group + hh;
+            }
+            if (rl_all != rl_stk) free(rl_all);
+            if (sc_all != sc_stk) free(sc_all);
+        }
+    } else
+#endif
+    {
+        #pragma omp parallel if (H * S >= 4)
+        {
+            float rl_stk[2048], sc_stk[4096];
+            float *rl = (ext <= 2048) ? rl_stk : malloc((size_t)ext * sizeof(float));
+            float *sc = (max_n <= 4096) ? sc_stk : malloc((size_t)(max_n > 0 ? max_n : 1) * sizeof(float));
+            if (!rl || !sc) { fprintf(stderr, "OOM\n"); exit(1); }
+            #pragma omp for collapse(2) schedule(static)
+            for (int h = 0; h < H; h++) {
+                for (int s = 0; s < S; s++) {
+                    const int g = h / group;
+                    const int qpos = pos0 + s;
+                    const int t0 = local && qpos - c->window + 1 > 0 ? qpos - c->window + 1 : 0;
+                    const int tb = pos0 > t0 ? pos0 : t0;
+                    const int n = qpos - t0 + 1;
+                    const int n_rel = n < ext ? n : ext;
+                    const float *Kh = st->K + (int64_t)g * stride * hd;
+                    const float *Vh = st->V + (int64_t)g * stride * hd;
+                    const float *Kb = k  + (int64_t)g * hd;
+                    const float *Vb = vv + (int64_t)g * hd;
+                    float tau = 1.f;
+                    if (!local && c->log_floor > 0) {
+                        double en = (double)(qpos + 1) / c->log_floor;
+                        if (en > 1.0) tau = 1.f + c->log_alpha * (float)log(en);
+                    }
                     const float *rv = rr + (int64_t)s * H * dr + h * dr;
-                    for (int e = 0; e < ext; e++) {
-                        float acc = 0.f;
-                        for (int d = 0; d < dr; d++) acc += rv[d] * L->relp[(int64_t)d * ext + e];
-                        rl[e] = acc;
+                    {
+                        const float rv0 = rv[0];
+                        const float *rp0 = L->relp;
+                        for (int e = 0; e < n_rel; e++) rl[e] = rv0 * rp0[e];
+                        for (int d = 1; d < dr; d++) {
+                            const float rvd = rv[d];
+                            const float *rpd = L->relp + (int64_t)d * ext;
+                            for (int e = 0; e < n_rel; e++) rl[e] += rvd * rpd[e];
+                        }
                     }
                     const float *qv = q + (int64_t)s * qdim + h * hd;
                     const float sink_h = sk[(int64_t)s * H + h];
@@ -787,7 +1196,6 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
                         sc[t - t0] = lg;
                         if (lg > mx) mx = lg;
                     }
-                    const int n = qpos - t0 + 1;
                     float den = expf(sink_h - mx);
                     for (int j = 0; j < n; j++) { sc[j] = expf(sc[j] - mx); den += sc[j]; }
                     float *cx = ctx + (int64_t)s * qdim + h * hd;
@@ -802,8 +1210,9 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
                     for (int d = 0; d < hd; d++) cx[d] *= sigmoidf(gr[d]);
                 }
             }
+            if (rl != rl_stk) free(rl);
+            if (sc != sc_stk) free(sc);
         }
-        free(rl); free(sc);
     }
 
     const int s0 = local && S > stride ? S - stride : 0;
@@ -815,8 +1224,17 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
             memcpy(st->V + ((int64_t)h * stride + slot) * hd, vv + (int64_t)s * kvdim + h * hd, (size_t)hd * sizeof(float));
         }
     }
+    if (g_prof) g_t_sdpa += now_s() - t_s0;
+    double t_p1 = g_prof ? now_s() : 0.0;
     mmw(out, ctx, L->o, S, qdim, D);
-    free(q); free(k); free(vv); free(rr); free(gt); free(sk); free(ctx);
+    if (g_prof) g_t_aproj += now_s() - t_p1;
+    if (q != q_stk) free(q);
+    if (k != k_stk) free(k);
+    if (vv != v_stk) free(vv);
+    if (rr != r_stk) free(rr);
+    if (gt != g_stk) free(gt);
+    if (sk != sk_stk) free(sk);
+    if (ctx != ctx_stk) free(ctx);
 }
 
 /* ---------- block attention residuals & loop message gates ---------- */
@@ -826,8 +1244,9 @@ static void attn_res(const Cfg *c, const float *qs, int nq, float *const *blocks
     const float scale = (float)(1.0 / sqrt((double)D));
     #pragma omp parallel if (S > 1)
     {
-        float *nrm = malloc((size_t)n * D * sizeof(float));
-        float *w   = malloc((size_t)n * sizeof(float));
+        float nrm_stk[16384], w_stk[64];
+        float *nrm = ((int64_t)n * D <= 16384) ? nrm_stk : malloc((size_t)n * D * sizeof(float));
+        float *w   = (n <= 64) ? w_stk : malloc((size_t)n * sizeof(float));
         if (!nrm || !w) { fprintf(stderr, "OOM\n"); exit(1); }
         #pragma omp for schedule(static)
         for (int s = 0; s < S; s++) {
@@ -845,6 +1264,26 @@ static void attn_res(const Cfg *c, const float *qs, int nq, float *const *blocks
                 float sum = 0.f;
                 for (int b = 0; b < n; b++) { w[b] = expf(w[b] - mx); sum += w[b]; }
                 float *o = outs[j] + (int64_t)s * D;
+#if defined(__AVX512F__)
+                if (!g_exact) {
+                    const float inv = 1.f / sum;
+                    const float a0 = w[0] * inv;
+                    __m512 va0 = _mm512_set1_ps(a0);
+                    int d = 0;
+                    for (; d + 16 <= D; d += 16)
+                        _mm512_storeu_ps(o + d, _mm512_mul_ps(va0, _mm512_loadu_ps(nrm + d)));
+                    for (; d < D; d++) o[d] = a0 * nrm[d];
+                    for (int b = 1; b < n; b++) {
+                        const float a = w[b] * inv, *nb = nrm + (int64_t)b * D;
+                        __m512 va = _mm512_set1_ps(a);
+                        d = 0;
+                        for (; d + 16 <= D; d += 16)
+                            _mm512_storeu_ps(o + d, _mm512_fmadd_ps(va, _mm512_loadu_ps(nb + d), _mm512_loadu_ps(o + d)));
+                        for (; d < D; d++) o[d] += a * nb[d];
+                    }
+                    continue;
+                }
+#endif
                 for (int d = 0; d < D; d++) o[d] = 0.f;
                 for (int b = 0; b < n; b++) {
                     const float a = w[b] / sum, *nb = nrm + (int64_t)b * D;
@@ -852,34 +1291,152 @@ static void attn_res(const Cfg *c, const float *qs, int nq, float *const *blocks
                 }
             }
         }
-        free(nrm); free(w);
+        if (nrm != nrm_stk) free(nrm);
+        if (w != w_stk) free(w);
     }
 }
 
-static void loop_gate(const Cfg *c, const float *W, const float *F, const float *G,
+static inline float wt_dot_row(Wt W, int64_t row, const float *x, int n) {
+#if defined(__AVX512F__)
+    if (!g_exact) {
+        if (W.b) {
+            const uint16_t *w = W.b + row * n;
+            __m512 acc = _mm512_setzero_ps();
+            int i = 0;
+            for (; i + 16 <= n; i += 16) {
+                __m512i we = _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)(w + i))), 16);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + i), _mm512_castsi512_ps(we), acc);
+            }
+            float s = _mm512_reduce_add_ps(acc);
+            for (; i < n; i++) s += x[i] * bf16_f32(w[i]);
+            return s;
+        } else {
+            const float *w = W.f + row * n;
+            __m512 acc = _mm512_setzero_ps();
+            int i = 0;
+            for (; i + 16 <= n; i += 16)
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + i), _mm512_loadu_ps(w + i), acc);
+            float s = _mm512_reduce_add_ps(acc);
+            for (; i < n; i++) s += x[i] * w[i];
+            return s;
+        }
+    }
+#endif
+    if (W.b) {
+        const uint16_t *w = W.b + row * n;
+        if (g_exact) {
+            double s = 0.0;
+            for (int i = 0; i < n; i++) s += (double)x[i] * bf16_f32(w[i]);
+            return (float)s;
+        }
+        float s = 0.f;
+        for (int i = 0; i < n; i++) s += x[i] * bf16_f32(w[i]);
+        return s;
+    }
+    return dot_exact(W.f + row * n, x, n);
+}
+
+static void loop_gate(const Cfg *c, Wt W, Wt F, Wt G,
                       float *out, const float *h, const float *msg, int S) {
     const int D = c->D, r = c->loop_r;
-    #pragma omp parallel if (S > 1)
-    {
-        float *hn = malloc((size_t)2 * D * sizeof(float));
-        float *z  = malloc((size_t)r * sizeof(float));
-        if (!hn || !z) { fprintf(stderr, "OOM\n"); exit(1); }
-        #pragma omp for schedule(static)
-        for (int s = 0; s < S; s++) {
-            const float *hs = h + (int64_t)s * D, *ms = msg + (int64_t)s * D;
-            float *os = out + (int64_t)s * D;
-            unorm_row(hn,     hs, D, c->eps);
-            unorm_row(hn + D, ms, D, c->eps);
-            for (int k = 0; k < r; k++) z[k] = dot_exact(W + (int64_t)k * 2 * D, hn, 2 * D);
+    if (S == 1) {
+        float hn_stk[8192], z_stk[4096];
+        float *hn = 2 * D <= 8192 ? hn_stk : falloc((int64_t)2 * D);
+        float *z  = r <= 4096 ? z_stk : falloc(r);
+        unorm_row(hn,     h,   D, c->eps);
+        unorm_row(hn + D, msg, D, c->eps);
+        #pragma omp parallel if (D >= 256)
+        {
+            #pragma omp for schedule(static)
+            for (int k = 0; k < r; k++) z[k] = wt_dot_row(W, k, hn, 2 * D);
+            #pragma omp for schedule(static)
             for (int d = 0; d < D; d++) {
-                const float *fr = F + (int64_t)d * r, *gr = G + (int64_t)d * r;
-                float fv = 0.f, gv = 0.f;
-                for (int k = 0; k < r; k++) { fv += fr[k] * z[k]; gv += gr[k] * z[k]; }
-                os[d] = (1.f - tanhf(fv)) * hs[d] + tanhf(gv) * ms[d];
+                float fv = wt_dot_row(F, d, z, r);
+                float gv = wt_dot_row(G, d, z, r);
+                out[d] = (1.f - tanhf(fv)) * h[d] + tanhf(gv) * msg[d];
             }
         }
-        free(hn); free(z);
+        if (hn != hn_stk) free(hn);
+        if (z != z_stk) free(z);
+        return;
     }
+    float *hn = falloc((int64_t)S * 2 * D);
+    float *z  = falloc((int64_t)S * r);
+    float *fv = falloc((int64_t)S * D);
+    float *gv = falloc((int64_t)S * D);
+    #pragma omp parallel for schedule(static) if (S >= 4)
+    for (int s = 0; s < S; s++) {
+        unorm_row(hn + (int64_t)s * 2 * D,     h   + (int64_t)s * D, D, c->eps);
+        unorm_row(hn + (int64_t)s * 2 * D + D, msg + (int64_t)s * D, D, c->eps);
+    }
+    mmw(z,  hn, W, S, 2 * D, r);
+    mmw(fv, z,  F, S, r,     D);
+    mmw(gv, z,  G, S, r,     D);
+    const int64_t SD = (int64_t)S * D;
+#if defined(__AVX512F__)
+    if (!g_exact) {
+        const __m512 v1 = _mm512_set1_ps(1.f);
+        const int64_t nv = SD & ~(int64_t)15;
+        #pragma omp parallel for schedule(static) if (SD >= 1024)
+        for (int64_t j = 0; j < nv; j += 16) {
+            __m512 tf = ink2_tanh512(_mm512_loadu_ps(fv + j));
+            __m512 tg = ink2_tanh512(_mm512_loadu_ps(gv + j));
+            __m512 r  = _mm512_fmadd_ps(_mm512_sub_ps(v1, tf), _mm512_loadu_ps(h + j),
+                                        _mm512_mul_ps(tg, _mm512_loadu_ps(msg + j)));
+            _mm512_storeu_ps(out + j, r);
+        }
+        for (int64_t j = nv; j < SD; j++)
+            out[j] = (1.f - tanhf(fv[j])) * h[j] + tanhf(gv[j]) * msg[j];
+    } else
+#endif
+    {
+        #pragma omp parallel for schedule(static) if (SD >= 1024)
+        for (int64_t j = 0; j < SD; j++)
+            out[j] = (1.f - tanhf(fv[j])) * h[j] + tanhf(gv[j]) * msg[j];
+    }
+    free(hn); free(z); free(fv); free(gv);
+}
+
+static void loop_gate_3(const Cfg *c, const Layer *L,
+                        float *out_k, float *out_v, float *out_q,
+                        const float *ik, const float *iv, const float *iq,
+                        float *const *msg) {
+    const int D = c->D, r = c->loop_r;
+    float hn_stk[16384], z_stk[12288];
+    float *hn = (6 * D <= 16384) ? hn_stk : falloc((int64_t)6 * D);
+    float *z  = (3 * r <= 12288) ? z_stk  : falloc((int64_t)3 * r);
+    const float *hs[3] = { ik, iv, iq };
+    const float *ms[3] = { msg[1], msg[2], msg[0] };
+    const Wt Ws[3]     = { L->lg_down[1], L->lg_down[2], L->lg_down[0] };
+    for (int g = 0; g < 3; g++) {
+        unorm_row(hn + (int64_t)g * 2 * D,     hs[g], D, c->eps);
+        unorm_row(hn + (int64_t)g * 2 * D + D, ms[g], D, c->eps);
+    }
+    const Wt F1 = L->lg_fgt[1], G1 = L->lg_gain[1];
+    const Wt F2 = L->lg_fgt[2], G2 = L->lg_gain[2];
+    const Wt F0 = L->lg_fgt[0], G0 = L->lg_gain[0];
+    const float *z1 = z, *z2 = z + r, *z0 = z + 2 * r;
+    const float *m1 = msg[1], *m2 = msg[2], *m0 = msg[0];
+    #pragma omp parallel if (D >= 256)
+    {
+        #pragma omp for schedule(static)
+        for (int j = 0; j < 3 * r; j++) {
+            const int g = j / r, k = j % r;
+            z[j] = wt_dot_row(Ws[g], k, hn + (int64_t)g * 2 * D, 2 * D);
+        }
+        #pragma omp for schedule(static)
+        for (int d = 0; d < D; d++) {
+            const float hk_in = ik[d], hv_in = iv[d], hq_in = iq[d];
+            float fk = wt_dot_row(F1, d, z1, r), gk = wt_dot_row(G1, d, z1, r);
+            float fv = wt_dot_row(F2, d, z2, r), gv = wt_dot_row(G2, d, z2, r);
+            float fq = wt_dot_row(F0, d, z0, r), gq = wt_dot_row(G0, d, z0, r);
+            out_k[d] = (1.f - tanhf(fk)) * hk_in + tanhf(gk) * m1[d];
+            out_v[d] = (1.f - tanhf(fv)) * hv_in + tanhf(gv) * m2[d];
+            out_q[d] = (1.f - tanhf(fq)) * hq_in + tanhf(gq) * m0[d];
+        }
+    }
+    if (hn != hn_stk) free(hn);
+    if (z != z_stk) free(z);
 }
 
 /* ---------- MoE ---------- */
@@ -912,31 +1469,389 @@ static void route_tok(const Cfg *c, int layer, const float *logits, const float 
     for (int a = 0; a < K; a++) w[a] *= sc;
 }
 
-static void moe_forward(const Model *m, const Layer *L, int layer, const float *x, int S, float *out) {
+/* ---------- layer & full forward ---------- */
+typedef struct {
+    float *hq, *hk, *hv, *nq, *nk, *nv, *a, *res, *moe_y;
+    float *moe_tbuf;
+    size_t moe_tbuf_cap;
+    uint16_t *moe_xh;
+} Scratch;
+
+static void moe_forward(const Model *m, const Layer *L, int layer, const float *x, int S, float *out, Scratch *sc) {
     const Cfg *c = &m->c;
     const int E = c->E, K = c->K, D = c->D, I = c->moe_I;
+    const int qmode = g_idot ? MOE_Q4_IDOT : MOE_Q4_F32;
+
+    double t_mr = g_prof ? now_s() : 0.0;
+    if (S == 1) {
+        float logits[1024], w[64];
+        int sel[64];
+#if defined(__AVX512F__)
+        int can_fuse = !g_exact && !(g_idot && (L->xfmt == XF_Q4 || L->xfmt == XF_Q4G64));
+        if (L->xfmt == XF_NVFP4 || L->xfmt == XF_MXFP8) can_fuse &= (D % 32 == 0 && I % 32 == 0);
+        if (L->xfmt == XF_Q4G64) can_fuse &= (D % 64 == 0 && I % 64 == 0);
+        if (can_fuse) {
+            float h_stk[32768];
+            const int64_t nh = (int64_t)K * 2 * I;
+            float *h_all = nh <= 32768 ? h_stk : falloc(nh);
+            const int blk = 64;
+            const int nb_i = (I + blk - 1) / blk;
+            double t_me = 0.0;
+            #pragma omp parallel if (D >= 256)
+            {
+                #pragma omp for schedule(static)
+                for (int e = 0; e < E; e++) logits[e] = wt_dot_row(L->router, e, x, D);
+                #pragma omp single
+                {
+                    route_tok(c, layer, logits, L->rbias, sel, w);
+                    if (g_prof) { double now = now_s(); g_t_moer += now - t_mr; t_me = now; }
+                }
+                #pragma omp for schedule(static)
+                for (int job = 0; job < K * nb_i; job++) {
+                    const int k = job / nb_i, bi = job % nb_i, e = sel[k];
+                    const int o0 = bi * blk, o1 = o0 + blk < I ? o0 + blk : I;
+                    float *hk = h_all + (int64_t)k * 2 * I;
+                    switch (L->xfmt) {
+                    case XF_Q4:
+                        moe_q4_gemv_range(hk, x, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->s_gu + (int64_t)e * 2 * I, D, o0, o1);
+                        moe_q4_gemv_range(hk, x, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->s_gu + (int64_t)e * 2 * I, D, I + o0, I + o1);
+                        break;
+                    case XF_Q4G64:
+                        moe_q4g64_gemv_range(hk, x, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->s_gu + (int64_t)e * 2 * I * (D / 64), D, o0, o1);
+                        moe_q4g64_gemv_range(hk, x, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->s_gu + (int64_t)e * 2 * I * (D / 64), D, I + o0, I + o1);
+                        break;
+                    case XF_NVFP4:
+                        moe_nvfp4_gemv_range(hk, x, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->bs_gu + (int64_t)e * 2 * I * (D / 16), L->al_gu[e], D, o0, o1);
+                        moe_nvfp4_gemv_range(hk, x, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->bs_gu + (int64_t)e * 2 * I * (D / 16), L->al_gu[e], D, I + o0, I + o1);
+                        break;
+                    case XF_MXFP8:
+                        moe_mxfp8_gemv_range(hk, x, L->q_gu + (int64_t)e * 2 * I * D, L->bs_gu + (int64_t)e * 2 * I * (D / 32), D, o0, o1);
+                        moe_mxfp8_gemv_range(hk, x, L->q_gu + (int64_t)e * 2 * I * D, L->bs_gu + (int64_t)e * 2 * I * (D / 32), D, I + o0, I + o1);
+                        break;
+                    default:
+                        moe_f32_gemv_range(hk, x, L->e_gu + (int64_t)e * 2 * I * D, D, o0, o1);
+                        moe_f32_gemv_range(hk, x, L->e_gu + (int64_t)e * 2 * I * D, D, I + o0, I + o1);
+                        break;
+                    }
+                    ink2_glu(c, hk + o0, hk + I + o0, o1 - o0);
+                }
+                {
+                    const int nth = ink2_omp_nth(), tid = ink2_omp_tid();
+                    const int o0 = (int)((int64_t)tid * D / nth);
+                    const int o1 = (int)((int64_t)(tid + 1) * D / nth);
+                    if (o0 < o1) {
+                        float yt_stk[4096];
+                        float *yt = D <= 4096 ? yt_stk : falloc(D);
+                        for (int d = o0; d < o1; d++) out[d] = 0.f;
+                        for (int k = 0; k < K; k++) {
+                            const int e = sel[k];
+                            const float *hk = h_all + (int64_t)k * 2 * I;
+                            switch (L->xfmt) {
+                            case XF_Q4:
+                                moe_q4_gemv_range(yt, hk, L->q_dn + (int64_t)e * D * (I / 2), L->s_dn + (int64_t)e * D, I, o0, o1);
+                                break;
+                            case XF_Q4G64:
+                                moe_q4g64_gemv_range(yt, hk, L->q_dn + (int64_t)e * D * (I / 2), L->s_dn + (int64_t)e * D * (I / 64), I, o0, o1);
+                                break;
+                            case XF_NVFP4:
+                                moe_nvfp4_gemv_range(yt, hk, L->q_dn + (int64_t)e * D * (I / 2), L->bs_dn + (int64_t)e * D * (I / 16), L->al_dn[e], I, o0, o1);
+                                break;
+                            case XF_MXFP8:
+                                moe_mxfp8_gemv_range(yt, hk, L->q_dn + (int64_t)e * D * I, L->bs_dn + (int64_t)e * D * (I / 32), I, o0, o1);
+                                break;
+                            default:
+                                moe_f32_gemv_range(yt, hk, L->e_dn + (int64_t)e * D * I, I, o0, o1);
+                                break;
+                            }
+                            const float wk = w[k];
+                            for (int d = o0; d < o1; d++) out[d] += wk * yt[d];
+                        }
+                        if (yt != yt_stk) free(yt);
+                    }
+                }
+            }
+            if (h_all != h_stk) free(h_all);
+            if (g_prof) g_t_moee += now_s() - t_me;
+            return;
+        }
+#endif
+        #pragma omp parallel for schedule(static) if (E >= 32)
+        for (int e = 0; e < E; e++) logits[e] = wt_dot_row(L->router, e, x, D);
+        route_tok(c, layer, logits, L->rbias, sel, w);
+        if (g_prof) g_t_moer += now_s() - t_mr;
+
+        double t_me = g_prof ? now_s() : 0.0;
+        memset(out, 0, (size_t)D * sizeof(float));
+        float *h = falloc((int64_t)2 * I), *yg = falloc(D);
+        for (int k = 0; k < K; k++) {
+            const int e = sel[k];
+            switch (L->xfmt) {
+            case XF_Q4:
+                matmul_q4_k(h, x, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->s_gu + (int64_t)e * 2 * I, D, 2 * I, qmode, g_exact);
+                break;
+            case XF_Q4G64:
+                matmul_q4g64_k(h, x, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->s_gu + (int64_t)e * 2 * I * (D / 64), D, 2 * I, qmode, g_exact);
+                break;
+            case XF_NVFP4:
+                matmul_nvfp4_k(h, x, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->bs_gu + (int64_t)e * 2 * I * (D / 16), L->al_gu[e], D, 2 * I, g_exact);
+                break;
+            case XF_MXFP8:
+                matmul_mxfp8_k(h, x, L->q_gu + (int64_t)e * 2 * I * D, L->bs_gu + (int64_t)e * 2 * I * (D / 32), D, 2 * I, g_exact);
+                break;
+            default:
+                matmul_f32(h, x, L->e_gu + (int64_t)e * 2 * I * D, 1, D, 2 * I, g_exact);
+                break;
+            }
+            ink2_glu(c, h, h + I, I);
+            switch (L->xfmt) {
+            case XF_Q4:
+                matmul_q4_k(yg, h, L->q_dn + (int64_t)e * D * (I / 2), L->s_dn + (int64_t)e * D, I, D, qmode, g_exact);
+                break;
+            case XF_Q4G64:
+                matmul_q4g64_k(yg, h, L->q_dn + (int64_t)e * D * (I / 2), L->s_dn + (int64_t)e * D * (I / 64), I, D, qmode, g_exact);
+                break;
+            case XF_NVFP4:
+                matmul_nvfp4_k(yg, h, L->q_dn + (int64_t)e * D * (I / 2), L->bs_dn + (int64_t)e * D * (I / 16), L->al_dn[e], I, D, g_exact);
+                break;
+            case XF_MXFP8:
+                matmul_mxfp8_k(yg, h, L->q_dn + (int64_t)e * D * I, L->bs_dn + (int64_t)e * D * (I / 32), I, D, g_exact);
+                break;
+            default:
+                matmul_f32(yg, h, L->e_dn + (int64_t)e * D * I, 1, I, D, g_exact);
+                break;
+            }
+            const float wt = w[k];
+            for (int d = 0; d < D; d++) out[d] += wt * yg[d];
+        }
+        free(h); free(yg);
+        if (g_prof) g_t_moee += now_s() - t_me;
+        return;
+    }
+
     float *logits = falloc((int64_t)S * E), *w = falloc((int64_t)S * K);
-    float *xg = falloc((int64_t)S * D), *h = falloc((int64_t)S * 2 * I), *yg = falloc((int64_t)S * D);
     int *sel = malloc((size_t)S * K * sizeof(int)), *rows = malloc((size_t)S * K * sizeof(int));
     int *cnt = calloc((size_t)E, sizeof(int)), *start = malloc((size_t)(E + 1) * sizeof(int));
     if (!sel || !rows || !cnt || !start) { fprintf(stderr, "OOM\n"); exit(1); }
 
-    matmul_f32(logits, x, L->router, S, D, E, g_exact);
+    mmw(logits, x, L->router, S, D, E);
     for (int t = 0; t < S; t++) route_tok(c, layer, logits + (int64_t)t * E, L->rbias, sel + (int64_t)t * K, w + (int64_t)t * K);
-    memset(out, 0, (size_t)S * D * sizeof(float));
     for (int i = 0; i < S * K; i++) cnt[sel[i]]++;
     start[0] = 0;
     for (int e = 0; e < E; e++) start[e + 1] = start[e] + cnt[e];
     memset(cnt, 0, (size_t)E * sizeof(int));
     for (int i = 0; i < S * K; i++) rows[start[sel[i]] + cnt[sel[i]]++] = i;
+    if (g_prof) g_t_moer += now_s() - t_mr;
 
+    double t_me = g_prof ? now_s() : 0.0;
+#if defined(__AVX512F__)
+    int act[1024], na = 0, max_ne = 0;
+    for (int e = 0; e < E; e++) if (cnt[e] > 0) { act[na++] = e; if (cnt[e] > max_ne) max_ne = cnt[e]; }
+    int can_par_e = !g_exact && na >= 12 && sc->moe_y != NULL && !(g_idot && (L->xfmt == XF_Q4 || L->xfmt == XF_Q4G64));
+    if (L->xfmt == XF_Q4 || L->xfmt == XF_NVFP4 || L->xfmt == XF_MXFP8) can_par_e &= (D % 32 == 0 && I % 32 == 0);
+    if (L->xfmt == XF_Q4G64) can_par_e &= (D % 64 == 0 && I % 64 == 0);
+    if (can_par_e) {
+        /* Sort active experts by descending token count so dynamic(1) starts largest first */
+        for (int a = 1; a < na; a++) {
+            int key = act[a], b = a - 1;
+            while (b >= 0 && cnt[act[b]] < cnt[key]) { act[b + 1] = act[b]; b--; }
+            act[b + 1] = key;
+        }
+        float *y_all = sc->moe_y;
+        int use_bf16 = 0;
+#if defined(__AVX512BF16__)
+        use_bf16 = !g_f32_act && (D % 32 == 0) && (I % 32 == 0) && (L->xfmt != XF_F32);
+#endif
+        uint16_t *xh_all = NULL;
+#if defined(__AVX512BF16__)
+        if (use_bf16) {
+            if (!sc->moe_xh) {
+                sc->moe_xh = malloc((size_t)S * D * sizeof(uint16_t));
+                if (!sc->moe_xh) { fprintf(stderr, "OOM\n"); exit(1); }
+            }
+            xh_all = sc->moe_xh;
+            #pragma omp parallel for schedule(static) if (S >= 8)
+            for (int t = 0; t < S; t++) moe_f32_to_bf16_rows(xh_all + (int64_t)t * D, x + (int64_t)t * D, 1, D);
+        }
+#endif
+        const int nth = ink2_omp_maxt();
+        const size_t n_h  = (size_t)max_ne * 2 * I;
+        const size_t n_yg = (size_t)max_ne * D;
+        const size_t n_xg = (size_t)max_ne * (D + I);
+        const size_t per_t = (n_h + n_yg + n_xg + 15) & ~(size_t)15;
+        const size_t need = (size_t)nth * per_t;
+        if (need > sc->moe_tbuf_cap) {
+            free(sc->moe_tbuf);
+            sc->moe_tbuf = falloc((int64_t)need);
+            sc->moe_tbuf_cap = need;
+        }
+        const int max_di = D > I ? D : I;
+        #pragma omp parallel
+        {
+            const int tid = ink2_omp_tid();
+            float *tb     = sc->moe_tbuf + (size_t)tid * per_t;
+            float *h_buf  = tb;
+            float *yg_buf = tb + n_h;
+            float *xg_f   = tb + n_h + n_yg;
+            float wf_stk[MOE_TO * 4096];
+            float *wf = !use_bf16 ? (max_di <= 4096 ? wf_stk : falloc((int64_t)MOE_TO * max_di)) : NULL;
+#if defined(__AVX512BF16__)
+            uint16_t wb_stk[MOE_TO * 4096];
+            uint16_t *wb     = use_bf16 ? (max_di <= 4096 ? wb_stk : malloc((size_t)MOE_TO * max_di * sizeof(uint16_t))) : NULL;
+            uint16_t *xg_h   = use_bf16 ? (uint16_t*)xg_f : NULL;
+            uint16_t *hh_buf = use_bf16 ? (xg_h + (size_t)max_ne * D) : NULL;
+            if (use_bf16 && !wb) { fprintf(stderr, "OOM\n"); exit(1); }
+#endif
+            #pragma omp for schedule(dynamic, 1)
+            for (int ai = 0; ai < na; ai++) {
+                const int e = act[ai], ne = cnt[e];
+                const int *r = rows + start[e];
+#if defined(__AVX512BF16__)
+                if (use_bf16) {
+                    for (int j = 0; j < ne; j++)
+                        memcpy(xg_h + (int64_t)j * D, xh_all + (int64_t)(r[j] / K) * D, (size_t)D * sizeof(uint16_t));
+                    switch (L->xfmt) {
+                    case XF_Q4:
+                        moe_gemm_bf16_tiled_st(h_buf, xg_h, ne, D, 2 * I, L->q_gu + (int64_t)e * 2 * I * (D / 2),
+                                               moe_deq_q4_bf16, NULL, L->s_gu + (int64_t)e * 2 * I, wb);
+                        break;
+                    case XF_Q4G64:
+                        moe_gemm_bf16_tiled_st(h_buf, xg_h, ne, D, 2 * I, L->q_gu + (int64_t)e * 2 * I * (D / 2),
+                                               moe_deq_q4g64_bf16, L->s_gu + (int64_t)e * 2 * I * (D / 64), NULL, wb);
+                        break;
+                    case XF_NVFP4: {
+                        moe_nvfp4_aux aux = { L->bs_gu + (int64_t)e * 2 * I * (D / 16), L->al_gu[e] };
+                        moe_gemm_bf16_tiled_st(h_buf, xg_h, ne, D, 2 * I, L->q_gu + (int64_t)e * 2 * I * (D / 2),
+                                               moe_deq_nvfp4_bf16, &aux, NULL, wb);
+                        break;
+                    }
+                    case XF_MXFP8:
+                        moe_gemm_bf16_tiled_st(h_buf, xg_h, ne, D, 2 * I, L->q_gu + (int64_t)e * 2 * I * D,
+                                               moe_deq_mxfp8_bf16, L->bs_gu + (int64_t)e * 2 * I * (D / 32), NULL, wb);
+                        break;
+                    default: break;
+                    }
+                    for (int j = 0; j < ne; j++) {
+                        float *g = h_buf + (int64_t)j * 2 * I;
+                        ink2_glu(c, g, g + I, I);
+                        moe_f32_to_bf16_rows(hh_buf + (int64_t)j * I, g, 1, I);
+                    }
+                    switch (L->xfmt) {
+                    case XF_Q4:
+                        moe_gemm_bf16_tiled_st(yg_buf, hh_buf, ne, I, D, L->q_dn + (int64_t)e * D * (I / 2),
+                                               moe_deq_q4_bf16, NULL, L->s_dn + (int64_t)e * D, wb);
+                        break;
+                    case XF_Q4G64:
+                        moe_gemm_bf16_tiled_st(yg_buf, hh_buf, ne, I, D, L->q_dn + (int64_t)e * D * (I / 2),
+                                               moe_deq_q4g64_bf16, L->s_dn + (int64_t)e * D * (I / 64), NULL, wb);
+                        break;
+                    case XF_NVFP4: {
+                        moe_nvfp4_aux aux = { L->bs_dn + (int64_t)e * D * (I / 16), L->al_dn[e] };
+                        moe_gemm_bf16_tiled_st(yg_buf, hh_buf, ne, I, D, L->q_dn + (int64_t)e * D * (I / 2),
+                                               moe_deq_nvfp4_bf16, &aux, NULL, wb);
+                        break;
+                    }
+                    case XF_MXFP8:
+                        moe_gemm_bf16_tiled_st(yg_buf, hh_buf, ne, I, D, L->q_dn + (int64_t)e * D * I,
+                                               moe_deq_mxfp8_bf16, L->bs_dn + (int64_t)e * D * (I / 32), NULL, wb);
+                        break;
+                    default: break;
+                    }
+                } else
+#endif
+                {
+                    for (int j = 0; j < ne; j++)
+                        memcpy(xg_f + (int64_t)j * D, x + (int64_t)(r[j] / K) * D, (size_t)D * sizeof(float));
+                    switch (L->xfmt) {
+                    case XF_Q4:
+                        moe_gemm_tiled_st(h_buf, xg_f, ne, D, 2 * I, L->q_gu + (int64_t)e * 2 * I * (D / 2),
+                                          moe_deq_q4, NULL, L->s_gu + (int64_t)e * 2 * I, wf);
+                        break;
+                    case XF_Q4G64:
+                        moe_gemm_tiled_st(h_buf, xg_f, ne, D, 2 * I, L->q_gu + (int64_t)e * 2 * I * (D / 2),
+                                          moe_deq_q4g64, L->s_gu + (int64_t)e * 2 * I * (D / 64), NULL, wf);
+                        break;
+                    case XF_NVFP4: {
+                        moe_nvfp4_aux aux = { L->bs_gu + (int64_t)e * 2 * I * (D / 16), L->al_gu[e] };
+                        moe_gemm_tiled_st(h_buf, xg_f, ne, D, 2 * I, L->q_gu + (int64_t)e * 2 * I * (D / 2),
+                                          moe_deq_nvfp4, &aux, NULL, wf);
+                        break;
+                    }
+                    case XF_MXFP8:
+                        moe_gemm_tiled_st(h_buf, xg_f, ne, D, 2 * I, L->q_gu + (int64_t)e * 2 * I * D,
+                                          moe_deq_mxfp8, L->bs_gu + (int64_t)e * 2 * I * (D / 32), NULL, wf);
+                        break;
+                    default:
+                        moe_gemm_tiled_st(h_buf, xg_f, ne, D, 2 * I, L->e_gu + (int64_t)e * 2 * I * D, NULL, NULL, NULL, NULL);
+                        break;
+                    }
+                    for (int j = 0; j < ne; j++) {
+                        float *g = h_buf + (int64_t)j * 2 * I, *a = h_buf + (int64_t)j * I;
+                        ink2_glu(c, g, g + I, I);
+                        if (a != g) memmove(a, g, (size_t)I * sizeof(float));
+                    }
+                    switch (L->xfmt) {
+                    case XF_Q4:
+                        moe_gemm_tiled_st(yg_buf, h_buf, ne, I, D, L->q_dn + (int64_t)e * D * (I / 2),
+                                          moe_deq_q4, NULL, L->s_dn + (int64_t)e * D, wf);
+                        break;
+                    case XF_Q4G64:
+                        moe_gemm_tiled_st(yg_buf, h_buf, ne, I, D, L->q_dn + (int64_t)e * D * (I / 2),
+                                          moe_deq_q4g64, L->s_dn + (int64_t)e * D * (I / 64), NULL, wf);
+                        break;
+                    case XF_NVFP4: {
+                        moe_nvfp4_aux aux = { L->bs_dn + (int64_t)e * D * (I / 16), L->al_dn[e] };
+                        moe_gemm_tiled_st(yg_buf, h_buf, ne, I, D, L->q_dn + (int64_t)e * D * (I / 2),
+                                          moe_deq_nvfp4, &aux, NULL, wf);
+                        break;
+                    }
+                    case XF_MXFP8:
+                        moe_gemm_tiled_st(yg_buf, h_buf, ne, I, D, L->q_dn + (int64_t)e * D * I,
+                                          moe_deq_mxfp8, L->bs_dn + (int64_t)e * D * (I / 32), NULL, wf);
+                        break;
+                    default:
+                        moe_gemm_tiled_st(yg_buf, h_buf, ne, I, D, L->e_dn + (int64_t)e * D * I, NULL, NULL, NULL, NULL);
+                        break;
+                    }
+                }
+                for (int j = 0; j < ne; j++)
+                    memcpy(y_all + (int64_t)r[j] * D, yg_buf + (int64_t)j * D, (size_t)D * sizeof(float));
+            }
+            #pragma omp for schedule(static)
+            for (int t = 0; t < S; t++) {
+                float *ot = out + (int64_t)t * D;
+                const float *wt = w + (int64_t)t * K;
+                const float *yt = y_all + (int64_t)t * K * D;
+                int d = 0;
+                for (; d + 16 <= D; d += 16) {
+                    __m512 acc = _mm512_setzero_ps();
+                    for (int k = 0; k < K; k++)
+                        acc = _mm512_fmadd_ps(_mm512_set1_ps(wt[k]), _mm512_loadu_ps(yt + (int64_t)k * D + d), acc);
+                    _mm512_storeu_ps(ot + d, acc);
+                }
+                for (; d < D; d++) {
+                    float sum = 0.f;
+                    for (int k = 0; k < K; k++) sum += wt[k] * yt[(int64_t)k * D + d];
+                    ot[d] = sum;
+                }
+            }
+            if (wf && wf != wf_stk) free(wf);
+#if defined(__AVX512BF16__)
+            if (wb && wb != wb_stk) free(wb);
+#endif
+        }
+        if (g_prof) g_t_moee += now_s() - t_me;
+        free(logits); free(w); free(sel); free(rows); free(cnt); free(start);
+        return;
+    }
+#endif
+    memset(out, 0, (size_t)S * D * sizeof(float));
+    float *xg = falloc((int64_t)S * D), *h = falloc((int64_t)S * 2 * I), *yg = falloc((int64_t)S * D);
     for (int e = 0; e < E; e++) {
         const int ne = cnt[e];
         if (!ne) continue;
         const int *r = rows + start[e];
         for (int j = 0; j < ne; j++)
             memcpy(xg + (int64_t)j * D, x + (int64_t)(r[j] / K) * D, (size_t)D * sizeof(float));
-        const int qmode = g_idot ? MOE_Q4_IDOT : MOE_Q4_F32;
         switch (L->xfmt) {
         case XF_Q4:
             matmul_q4_kb(h, xg, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->s_gu + (int64_t)e * 2 * I,
@@ -990,11 +1905,9 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
             for (int d = 0; d < D; d++) o[d] += wt * y[d];
         }
     }
+    if (g_prof) g_t_moee += now_s() - t_me;
     free(logits); free(w); free(xg); free(h); free(yg); free(sel); free(rows); free(cnt); free(start);
 }
-
-/* ---------- layer & full forward ---------- */
-typedef struct { float *hq, *hk, *hv, *nq, *nk, *nv, *a, *res; } Scratch;
 
 static void run_layer(const Model *m, State *s, int i, int v, float *x, int S, int pos0,
                       float **blocks, int *Bp, int maxb, float *const *msg, Scratch *w) {
@@ -1012,16 +1925,21 @@ static void run_layer(const Model *m, State *s, int i, int v, float *x, int S, i
         attn_res(c, L->aq, L->naq, blocks, B, x, S, outs);
         iq = w->hq; ik = local ? w->hq : w->hk; iv = local ? w->hq : w->hv;
     }
-    if (msg) {
-        /* Compute k and v before overwriting hq (which iq/ik/iv alias on local layers). */
-        loop_gate(c, L->lg_down[1], L->lg_fgt[1], L->lg_gain[1], w->hk, ik, msg[1], S);
-        loop_gate(c, L->lg_down[2], L->lg_fgt[2], L->lg_gain[2], w->hv, iv, msg[2], S);
-        loop_gate(c, L->lg_down[0], L->lg_fgt[0], L->lg_gain[0], w->hq, iq, msg[0], S);
-        iq = w->hq; ik = w->hk; iv = w->hv;
-    }
     if (g_prof) g_t_res += now_s() - t0;
+    if (msg) {
+        double tl = g_prof ? now_s() : 0.0;
+        /* Compute k and v before overwriting hq (which iq/ik/iv alias on local layers). */
+        if (S == 1) {
+            loop_gate_3(c, L, w->hk, w->hv, w->hq, ik, iv, iq, msg);
+        } else {
+            loop_gate(c, L->lg_down[1], L->lg_fgt[1], L->lg_gain[1], w->hk, ik, msg[1], S);
+            loop_gate(c, L->lg_down[2], L->lg_fgt[2], L->lg_gain[2], w->hv, iv, msg[2], S);
+            loop_gate(c, L->lg_down[0], L->lg_fgt[0], L->lg_gain[0], w->hq, iq, msg[0], S);
+        }
+        iq = w->hq; ik = w->hk; iv = w->hv;
+        if (g_prof) g_t_lgate += now_s() - tl;
+    }
 
-    double ta = g_prof ? now_s() : 0.0;
     if (local && !msg) {
         for (int t = 0; t < S; t++) rmsnorm_row(w->nq + (int64_t)t * D, iq + (int64_t)t * D, L->in_ln, D, c->eps);
         attention(m, L, &s->l[v], i, w->nq, w->nq, w->nq, S, pos0, w->a);
@@ -1036,7 +1954,6 @@ static void run_layer(const Model *m, State *s, int i, int v, float *x, int S, i
         }
         attention(m, L, &s->l[v], i, w->nq, w->nk, w->nv, S, pos0, w->a);
     }
-    if (g_prof) g_t_attn += now_s() - ta;
 
     double tc = g_prof ? now_s() : 0.0;
     sconv_static(w->a, S, D, L->a_cw, s->l[v].cs[2], c->conv_k);
@@ -1055,13 +1972,15 @@ static void run_layer(const Model *m, State *s, int i, int v, float *x, int S, i
     float *mo = w->hq;
     float *outs[1] = { mo };
     attn_res(c, L->mq, 1, blocks, B, w->res, S, outs);
-    if (msg) loop_gate(c, L->lg_down[3], L->lg_fgt[3], L->lg_gain[3], mo, mo, msg[3], S);
     if (g_prof) g_t_res += now_s() - tr2;
+    if (msg) {
+        double tl = g_prof ? now_s() : 0.0;
+        loop_gate(c, L->lg_down[3], L->lg_fgt[3], L->lg_gain[3], mo, mo, msg[3], S);
+        if (g_prof) g_t_lgate += now_s() - tl;
+    }
 
-    double tm = g_prof ? now_s() : 0.0;
     for (int t = 0; t < S; t++) rmsnorm_row(w->nq + (int64_t)t * D, mo + (int64_t)t * D, L->post_ln, D, c->eps);
-    moe_forward(m, L, i, w->nq, S, mo);
-    if (g_prof) g_t_moe += now_s() - tm;
+    moe_forward(m, L, i, w->nq, S, mo, w);
 
     double tc2 = g_prof ? now_s() : 0.0;
     sconv_static(mo, S, D, L->m_cw, s->l[v].cs[3], c->conv_k);
@@ -1093,7 +2012,8 @@ static void forward(const Model *m, State *s, const int *ids, int S, int pos0, f
     float **blocks = calloc((size_t)maxb, sizeof(float *));
     float **prevb  = calloc((size_t)maxb, sizeof(float *));
     if (!blocks || !prevb) { fprintf(stderr, "OOM\n"); exit(1); }
-    Scratch w = { falloc(SD), falloc(SD), falloc(SD), falloc(SD), falloc(SD), falloc(SD), falloc(SD), falloc(SD) };
+    Scratch w = { falloc(SD), falloc(SD), falloc(SD), falloc(SD), falloc(SD), falloc(SD), falloc(SD), falloc(SD),
+                  (S > 1 && S <= 1024 && !g_exact) ? falloc((int64_t)S * c->K * D) : NULL, NULL, 0, NULL };
     int B = 0;
 
     for (int i = 0; i < ls; i++) run_layer(m, s, i, i, x, S, pos0, blocks, &B, maxb, NULL, &w);
@@ -1117,7 +2037,11 @@ static void forward(const Model *m, State *s, const int *ids, int S, int pos0, f
                 memcpy(x, pre, (size_t)SD * sizeof(float));
             }
             for (int i = ls; i < le; i++) {
-                if (p > 0) attn_res(c, m->loopq + (int64_t)(i - ls) * 4 * D, 4, prevb, nprev, xprev, S, mbuf);
+                if (p > 0) {
+                    double tr = g_prof ? now_s() : 0.0;
+                    attn_res(c, m->loopq + (int64_t)(i - ls) * 4 * D, 4, prevb, nprev, xprev, S, mbuf);
+                    if (g_prof) g_t_res += now_s() - tr;
+                }
                 run_layer(m, s, i, sl_of(c, p, i), x, S, pos0, blocks, &B, maxb, p > 0 ? mbuf : NULL, &w);
             }
         }
@@ -1133,6 +2057,7 @@ static void forward(const Model *m, State *s, const int *ids, int S, int pos0, f
 
     if (pos0 + S > s->len) s->len = pos0 + S;
 
+    double th = g_prof ? now_s() : 0.0;
     if (logits_all) {
         for (int t = 0; t < S; t++) rmsnorm_row(w.nq + (int64_t)t * D, x + (int64_t)t * D, m->final_norm, D, c->eps);
         mmw(logits, w.nq, m->lm_head, S, D, V);
@@ -1142,10 +2067,11 @@ static void forward(const Model *m, State *s, const int *ids, int S, int pos0, f
         mmw(logits, w.nq, m->lm_head, 1, D, V);
         ink2_head_post(c, logits, V);
     }
+    if (g_prof) g_t_head += now_s() - th;
 
     for (int b = 0; b < B; b++) free(blocks[b]);
     free(blocks); free(prevb); free(x);
-    free(w.hq); free(w.hk); free(w.hv); free(w.nq); free(w.nk); free(w.nv); free(w.a); free(w.res);
+    free(w.hq); free(w.hk); free(w.hv); free(w.nq); free(w.nk); free(w.nv); free(w.a); free(w.res); free(w.moe_y); free(w.moe_tbuf); free(w.moe_xh);
 }
 
 /* ---------- oracle ---------- */
@@ -1272,10 +2198,12 @@ static void generate(const Model *m, Tok *T, const char *text, int n_gen, float 
     if (np <= 0) { fprintf(stderr, "empty prompt\n"); free(ids); return; }
     State s; state_init(m, &s);
     float *lg = falloc(V);
+    if (g_prof) prof_reset();
     double t0 = now_s();
     forward(m, &s, ids, np, 0, lg, 0);
     double pre = now_s() - t0;
     fprintf(stderr, "[inkling2] prefill %d tok in %.2fs (%.1f tok/s)\n", np, pre, pre > 0 ? np / pre : 0.0);
+    if (g_prof) { prof_print("prefill"); prof_reset(); }
     double td = now_s();
     int ngen = 0;
     for (int i = 0; i < n_gen; i++) {
@@ -1291,8 +2219,7 @@ static void generate(const Model *m, Tok *T, const char *text, int n_gen, float 
     printf("\n");
     fprintf(stderr, "[inkling2] %d tok in %.2fs (%.2f tok/s), rss %.1f GB\n",
             ngen, dec, ngen > 0 && dec > 0 ? ngen / dec : 0.0, rss_gb());
-    if (g_prof)
-        fprintf(stderr, "[prof] res %.2fs attn %.2fs conv %.2fs moe %.2fs\n", g_t_res, g_t_attn, g_t_conv, g_t_moe);
+    if (g_prof) prof_print("decode");
     state_free(m, &s); free(lg); free(ids);
 }
 
@@ -1352,6 +2279,7 @@ int main(int argc, char **argv) {
     if (!snap) { fprintf(stderr, "set SNAP=<snapshot directory>\n"); return 1; }
     if (getenv("EXACT")) g_exact = 1;
     if (getenv("INK2_IDOT")) g_idot = 1;
+    if (getenv("INK2_F32_ACT")) g_f32_act = 1;
     if (getenv("INK2_PROF")) g_prof = 1;
     const char *ref = NULL, *pfile = NULL, *prompt = NULL;
     int n_gen = 64;

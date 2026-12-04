@@ -77,7 +77,7 @@ static int check_batched_bitexact(void) {
             int S = Ss[si];
             float *x = malloc((size_t)S * I * 4), *yb = malloc((size_t)S * O * 4), *y1 = malloc((size_t)O * 4);
             for (int64_t i = 0; i < (int64_t)S * I; i++) x[i] = rand() / (float)RAND_MAX * 2.f - 1.f;
-            for (int f = 0; f < 7; f++) {
+            for (int f = 0; f < 8; f++) {
                 if (f >= 2 && I % 32) continue;
                 if (f == 4 && I % 64) continue;
                 if (f == 0) matmul_f32(yb, x, W, S, I, O, 0);
@@ -87,6 +87,7 @@ static int check_batched_bitexact(void) {
                 if (f == 4) matmul_q4g64_kb(yb, x, pk, sc64, S, I, O, MOE_Q4_F32, 0);
                 if (f == 5) matmul_nvfp4_kb(yb, x, pk, nvsc, 0.0037f, S, I, O, 0);
                 if (f == 6) matmul_mxfp8_kb(yb, x, fp8w, es, S, I, O, 0);
+                if (f == 7) matmul_bf16_k(yb, x, Wb, S, I, O, 1, 0);
                 int bad = 0;
                 for (int s = 0; s < S && !bad; s++) {
                     const float *xs = x + (size_t)s * I;
@@ -97,19 +98,42 @@ static int check_batched_bitexact(void) {
                     if (f == 4) matmul_q4g64_k(y1, xs, pk, sc64, I, O, MOE_Q4_F32, 0);
                     if (f == 5) matmul_nvfp4_k(y1, xs, pk, nvsc, 0.0037f, I, O, 0);
                     if (f == 6) matmul_mxfp8_k(y1, xs, fp8w, es, I, O, 0);
+                    if (f == 7) matmul_bf16_k(y1, xs, Wb, 1, I, O, 1, 0);
                     if (memcmp(y1, yb + (size_t)s * O, (size_t)O * 4)) bad = 1;
                 }
                 if (bad) {
-                    static const char *nm[] = {"f32", "bf16", "q4", "fp4", "q4g64", "nvfp4", "mxfp8"};
+                    static const char *nm[] = {"f32", "bf16", "q4", "fp4", "q4g64", "nvfp4", "mxfp8", "bf16_rx1"};
                     printf("  FAIL: batched %s I=%d O=%d S=%d differs from S=1\n", nm[f], I, O, S);
                     ok = 0;
                 }
             }
+#if defined(__AVX512F__) && defined(__AVX512BF16__)
+            if (I % 64 == 0 && S == 7 && O == 258) {
+                uint16_t *xh = malloc((size_t)S * I * 2), *wb = malloc((size_t)MOE_TO * I * 2);
+                float *yr = malloc((size_t)S * O * 4);
+                moe_f32_to_bf16_rows(xh, x, S, I);
+                moe_nvfp4_aux nvaux = { nvsc, 0.0037f };
+                for (int q = 0; q < 4; q++) {
+                    if (q == 0) { matmul_q4_kb(yr, x, pk, sc, S, I, O, MOE_Q4_F32, 0); moe_gemm_bf16_tiled_st(yb, xh, S, I, O, pk, moe_deq_q4_bf16, NULL, sc, wb); }
+                    if (q == 1) { matmul_q4g64_kb(yr, x, pk, sc64, S, I, O, MOE_Q4_F32, 0); moe_gemm_bf16_tiled_st(yb, xh, S, I, O, pk, moe_deq_q4g64_bf16, sc64, NULL, wb); }
+                    if (q == 2) { matmul_nvfp4_kb(yr, x, pk, nvsc, 0.0037f, S, I, O, 0); moe_gemm_bf16_tiled_st(yb, xh, S, I, O, pk, moe_deq_nvfp4_bf16, &nvaux, NULL, wb); }
+                    if (q == 3) { matmul_mxfp8_kb(yr, x, fp8w, es, S, I, O, 0); moe_gemm_bf16_tiled_st(yb, xh, S, I, O, fp8w, moe_deq_mxfp8_bf16, es, NULL, wb); }
+                    double num = 0, den = 0;
+                    for (int64_t j = 0; j < (int64_t)S * O; j++) { double d = (double)yb[j] - yr[j]; num += d * d; den += (double)yr[j] * yr[j]; }
+                    if (sqrt(num / (den + 1e-30)) >= 5e-3) {
+                        static const char *qnm[] = {"q4_bf16", "q4g64_bf16", "nvfp4_bf16", "mxfp8_bf16"};
+                        printf("  FAIL: %s I=%d O=%d S=%d L2rel=%.3e\n", qnm[q], I, O, S, sqrt(num / (den + 1e-30)));
+                        ok = 0;
+                    }
+                }
+                free(xh); free(wb); free(yr);
+            }
+#endif
             free(x); free(yb); free(y1);
         }
         free(W); free(sc); free(sc64); free(Wb); free(pk); free(es); free(nvsc); free(fp8w);
     }
-    printf("  f32/bf16/q4/fp4/q4g64/nvfp4/mxfp8 batched vs S=1 over I{96,128,1000,3072} O{1,5,258} S{2..70}: %s\n",
+    printf("  f32/bf16/bf16_rx1/q4/fp4/q4g64/nvfp4/mxfp8 batched vs S=1 over I{96,128,1000,3072} O{1,5,258} S{2..70}: %s\n",
            ok ? "bit-identical OK" : "FAIL");
     return ok;
 }
