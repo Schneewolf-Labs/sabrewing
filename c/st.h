@@ -29,7 +29,8 @@ typedef struct {
     int     fd;
     int64_t off;       /* offset assoluto del dato dentro al file */
     int64_t nbytes;
-    int     dtype;     /* 0=BF16 1=F16 2=F32 */
+    int     dtype;     /* 0=BF16 1=F16 2=F32 3=U8/I8 4=I64 5=F8_E4M3 */
+    int     ndim;      /* tensor rank from safetensors shape */
     int64_t numel;
 } st_tensor;
 
@@ -63,6 +64,7 @@ static int st_dtype_code(const char *s) {
     if (!strcmp(s, "U8"))   return 3;   /* dati quantizzati (int4 packed / int8) */
     if (!strcmp(s, "I8"))   return 3;
     if (!strcmp(s, "I64"))  return 4;   /* index tables (deepseek_v4 hash-MoE tid2eid) */
+    if (!strcmp(s, "F8_E4M3")) return 5; /* OCP FP8 E4M3FN (NVFP4 scales, MXFP8 weights) */
     fprintf(stderr, "unsupported dtype: %s\n", s); exit(1);
 }
 
@@ -342,13 +344,13 @@ static void st_init_multi(shards *S, const char *snap_dir, const char *extra_dir
                 S->t = nt; S->cap *= 2; }
             st_tensor *t = &S->t[S->n++];
             t->name = strdup(name); t->fd = fd; t->off = data_start + a0;
-            t->nbytes = b0 - a0; t->dtype = st_dtype_code(dt->str); t->numel = numel;
+            t->nbytes = b0 - a0; t->dtype = st_dtype_code(dt->str); t->ndim = shp->len; t->numel = numel;
             /* cross-check the declared element count against the byte span for FLOAT
              * dtypes: st_read_f32 writes `numel` floats (BF16/F16 loop or F32 memcpy)
              * into a caller-sized buffer, so a header with numel != nbytes/esz is an
              * OOB write primitive. U8/I8 (raw quant bytes) are read by byte count, so
              * their numel is unused by the read path and legitimately may differ. */
-            { int esz = t->dtype==2 ? 4 : (t->dtype==3 ? 1 : (t->dtype==4 ? 8 : 2));
+            { int esz = t->dtype==2 ? 4 : ((t->dtype==3 || t->dtype==5) ? 1 : (t->dtype==4 ? 8 : 2));
               if (t->dtype != 3 && t->nbytes != numel * (int64_t)esz) {
                   fprintf(stderr, "%s: tensor '%s' numel %lld disagrees with byte span %lld (esz %d)\n",
                           files[fi], name, (long long)numel, (long long)t->nbytes, esz); exit(1); } }
@@ -414,6 +416,8 @@ static int64_t st_read_f32(shards *S, const char *name, float *out, int drop) {
      * (numel elementi da un raw di soli nbytes) sforano il buffer del chiamante,
      * che e' dimensionato sul config, non sul file. Il chiamante che alloca su
      * st_numel resta coerente; questo blocca l'ingresso ostile a monte. */
+    if (t->dtype == 3 || t->dtype == 5) {
+        fprintf(stderr, "tensor '%s': raw/fp8 dtype %d cannot be read via st_read_f32\n", name, t->dtype); exit(1); }
     int esz = (t->dtype == 2) ? 4 : (t->dtype == 4 ? 8 : 2);
     if (t->numel < 0 || t->numel > t->nbytes / esz || t->numel * (int64_t)esz != t->nbytes) {
         fprintf(stderr, "%s: tensor '%s' shape/bytes mismatch (numel %lld, %lld bytes, dtype %d) — refusing (hostile or corrupt file)\n",

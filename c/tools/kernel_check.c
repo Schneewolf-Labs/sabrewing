@@ -56,26 +56,37 @@ static int report(const char *name, const float *y, const float *ref, int O, dou
  * quantized formats need I%32 == 0). */
 static int check_batched_bitexact(void) {
     int ok = 1;
-    int Is[] = {96, 1000, 3072}, Os[] = {1, 5, 258}, Ss[] = {2, 3, 4, 5, 7, 33, 70};
-    for (size_t ii = 0; ii < 3; ii++) for (size_t oi = 0; oi < 3; oi++) {
+    int Is[] = {96, 128, 1000, 3072}, Os[] = {1, 5, 258}, Ss[] = {2, 3, 4, 5, 7, 33, 70};
+    for (size_t ii = 0; ii < 4; ii++) for (size_t oi = 0; oi < 3; oi++) {
         int I = Is[ii], O = Os[oi];
         float *W = malloc((size_t)O * I * 4), *sc = malloc((size_t)O * 4);
+        float *sc64 = malloc((size_t)O * (I / 64 + 1) * 4);
         uint16_t *Wb = malloc((size_t)O * I * 2);
         uint8_t *pk = malloc((size_t)O * I / 2), *es = malloc((size_t)O * I / 32 + 1);
-        for (int64_t i = 0; i < (int64_t)O * I; i++) { W[i] = rand() / (float)RAND_MAX - .5f; Wb[i] = f2bf16(W[i]); }
+        uint8_t *nvsc = malloc((size_t)O * (I / 16 + 1)), *fp8w = malloc((size_t)O * I);
+        for (int64_t i = 0; i < (int64_t)O * I; i++) {
+            W[i] = rand() / (float)RAND_MAX - .5f; Wb[i] = f2bf16(W[i]);
+            uint8_t b = rand() & 0xFF; if ((b & 0x7F) == 0x7F) b = 0x38; fp8w[i] = b;
+        }
         for (int64_t i = 0; i < (int64_t)O * I / 2; i++) pk[i] = rand() & 0xFF;
         for (int64_t i = 0; i < (int64_t)O * I / 32; i++) es[i] = 118 + rand() % 10;
+        for (int64_t i = 0; i < (int64_t)O * (I / 16); i++) nvsc[i] = (uint8_t)(0x20 + rand() % 0x30);
+        for (int64_t i = 0; i < (int64_t)O * (I / 64); i++) sc64[i] = 0.01f + rand() / (float)RAND_MAX * 0.03f;
         for (int o = 0; o < O; o++) sc[o] = 0.01f + rand() / (float)RAND_MAX * 0.03f;
         for (size_t si = 0; si < sizeof(Ss) / sizeof(Ss[0]); si++) {
             int S = Ss[si];
             float *x = malloc((size_t)S * I * 4), *yb = malloc((size_t)S * O * 4), *y1 = malloc((size_t)O * 4);
             for (int64_t i = 0; i < (int64_t)S * I; i++) x[i] = rand() / (float)RAND_MAX * 2.f - 1.f;
-            for (int f = 0; f < 4; f++) {
+            for (int f = 0; f < 7; f++) {
                 if (f >= 2 && I % 32) continue;
+                if (f == 4 && I % 64) continue;
                 if (f == 0) matmul_f32(yb, x, W, S, I, O, 0);
                 if (f == 1) matmul_bf16_k(yb, x, Wb, S, I, O, 0, 0);
                 if (f == 2) matmul_q4_kb(yb, x, pk, sc, S, I, O, MOE_Q4_F32, 0);
                 if (f == 3) matmul_fp4_kb(yb, x, pk, es, S, I, O, 0);
+                if (f == 4) matmul_q4g64_kb(yb, x, pk, sc64, S, I, O, MOE_Q4_F32, 0);
+                if (f == 5) matmul_nvfp4_kb(yb, x, pk, nvsc, 0.0037f, S, I, O, 0);
+                if (f == 6) matmul_mxfp8_kb(yb, x, fp8w, es, S, I, O, 0);
                 int bad = 0;
                 for (int s = 0; s < S && !bad; s++) {
                     const float *xs = x + (size_t)s * I;
@@ -83,19 +94,22 @@ static int check_batched_bitexact(void) {
                     if (f == 1) matmul_bf16_k(y1, xs, Wb, 1, I, O, 0, 0);
                     if (f == 2) matmul_q4_k(y1, xs, pk, sc, I, O, MOE_Q4_F32, 0);
                     if (f == 3) matmul_fp4_k(y1, xs, pk, es, I, O, 0);
+                    if (f == 4) matmul_q4g64_k(y1, xs, pk, sc64, I, O, MOE_Q4_F32, 0);
+                    if (f == 5) matmul_nvfp4_k(y1, xs, pk, nvsc, 0.0037f, I, O, 0);
+                    if (f == 6) matmul_mxfp8_k(y1, xs, fp8w, es, I, O, 0);
                     if (memcmp(y1, yb + (size_t)s * O, (size_t)O * 4)) bad = 1;
                 }
                 if (bad) {
-                    static const char *nm[] = {"f32", "bf16", "q4", "fp4"};
+                    static const char *nm[] = {"f32", "bf16", "q4", "fp4", "q4g64", "nvfp4", "mxfp8"};
                     printf("  FAIL: batched %s I=%d O=%d S=%d differs from S=1\n", nm[f], I, O, S);
                     ok = 0;
                 }
             }
             free(x); free(yb); free(y1);
         }
-        free(W); free(sc); free(Wb); free(pk); free(es);
+        free(W); free(sc); free(sc64); free(Wb); free(pk); free(es); free(nvsc); free(fp8w);
     }
-    printf("  f32/bf16/q4/fp4 batched vs S=1 over I{96,1000,3072} O{1,5,258} S{2..70}: %s\n",
+    printf("  f32/bf16/q4/fp4/q4g64/nvfp4/mxfp8 batched vs S=1 over I{96,128,1000,3072} O{1,5,258} S{2..70}: %s\n",
            ok ? "bit-identical OK" : "FAIL");
     return ok;
 }
@@ -268,6 +282,110 @@ int main(void) {
             free(xb); free(yb);
         }
         free(fp); free(fes); free(fr); free(ff); free(fe);
+    }
+
+    /* --- e4m3 decode + planar int4 g64 + native NVFP4 + native MXFP8 --- */
+    {
+        int bad_e4 = 0;
+        for (int b = 0; b < 256; b++) {
+            int e = (b >> 3) & 15, m = b & 7;
+            double ref = (e == 15 && m == 7) ? 0.0
+                       : (e ? ldexp(1.0 + m / 8.0, e - 7) : ldexp(m / 8.0, -6));
+            if (b & 0x80) ref = -ref;
+            if (moe_e4m3((uint8_t)b) != (float)ref) bad_e4++;
+        }
+#if defined(__AVX512F__)
+        for (int b = 0; b < 256; b += 16) {
+            uint8_t raw[16]; float got[16];
+            for (int k = 0; k < 16; k++) raw[k] = (uint8_t)(b + k);
+            _mm512_storeu_ps(got, moe_e4m3_avx512(_mm_loadu_si128((const __m128i*)raw)));
+            for (int k = 0; k < 16; k++) if (got[k] != moe_e4m3(raw[k])) bad_e4++;
+        }
+#endif
+        printf("fp8 e4m3 decode (all 256 bytes): %s\n", bad_e4 ? "FAIL" : "OK");
+        if (bad_e4) ok = 0;
+    }
+    {
+        /* planar int4 g64 */
+        const int ng = I / 64;
+        uint8_t *pk = malloc((size_t)O * (I / 2));
+        float *sc = malloc((size_t)O * ng * 4);
+        float *gr = malloc((size_t)O * 4), *ge = malloc((size_t)O * 4), *gf = malloc((size_t)O * 4), *gi = malloc((size_t)O * 4);
+        for (int o = 0; o < O; o++) {
+            const float *w = W + (size_t)o * I;
+            for (int b = 0; b < ng; b++) {
+                float mx = 0.f;
+                for (int i = 0; i < 64; i++) { float a = fabsf(w[b * 64 + i]); if (a > mx) mx = a; }
+                float s = mx / 7.f; if (s < 1e-12f) s = 1e-12f;
+                sc[(size_t)o * ng + b] = s;
+                uint8_t *pb = pk + (size_t)o * (I / 2) + b * 32;
+                for (int k = 0; k < 32; k++) {
+                    int lo = (int)lrintf(w[b * 64 + k] / s);      if (lo < -8) lo = -8; if (lo > 7) lo = 7;
+                    int hi = (int)lrintf(w[b * 64 + 32 + k] / s); if (hi < -8) hi = -8; if (hi > 7) hi = 7;
+                    pb[k] = (uint8_t)((lo + 8) | ((hi + 8) << 4));
+                }
+            }
+            double sum = 0;
+            for (int b = 0; b < ng; b++) {
+                const uint8_t *pb = pk + (size_t)o * (I / 2) + b * 32;
+                double sb = 0;
+                for (int k = 0; k < 32; k++)
+                    sb += (double)x[b * 64 + k] * ((int)(pb[k] & 0xF) - 8)
+                        + (double)x[b * 64 + 32 + k] * ((int)(pb[k] >> 4) - 8);
+                sum += sb * (double)sc[(size_t)o * ng + b];
+            }
+            gr[o] = (float)sum;
+        }
+        matmul_q4g64_k(ge, x, pk, sc, I, O, MOE_Q4_F32, 1);
+        matmul_q4g64_k(gf, x, pk, sc, I, O, MOE_Q4_F32, 0);
+        matmul_q4g64_k(gi, x, pk, sc, I, O, MOE_Q4_IDOT, 0);
+        printf("int4-g64 matmul_q4g64_k [%d->%d] vs double dequant reference:\n", I, O);
+        ok &= report("exact (double)",      ge, gr, O, 1e-9);
+        ok &= report("MOE_Q4_F32 simd",     gf, gr, O, 1e-3);
+        ok &= report("MOE_Q4_IDOT (int8a)", gi, gr, O, 3e-2);
+        for (int o = 0; o < O; o++) if (ge[o] != gr[o]) { printf("  FAIL: q4g64 exact not bit-identical\n"); ok = 0; break; }
+        free(pk); free(sc); free(gr); free(ge); free(gf); free(gi);
+    }
+    {
+        /* native NVFP4 + native MXFP8 */
+        uint8_t *npk = malloc((size_t)O * (I / 2)), *nsc = malloc((size_t)O * (I / 16));
+        uint8_t *mw  = malloc((size_t)O * I),       *mes = malloc((size_t)O * (I / 32));
+        float *nr = malloc((size_t)O * 4), *ne = malloc((size_t)O * 4), *nf = malloc((size_t)O * 4);
+        float *mr = malloc((size_t)O * 4), *me = malloc((size_t)O * 4), *mf = malloc((size_t)O * 4);
+        const float alpha = 0.0042f;
+        for (int64_t i = 0; i < (int64_t)O * (I / 2); i++) npk[i] = (uint8_t)(rand() & 0xFF);
+        for (int64_t i = 0; i < (int64_t)O * (I / 16); i++) nsc[i] = (uint8_t)(0x20 + rand() % 0x30);
+        for (int64_t i = 0; i < (int64_t)O * I; i++) { uint8_t b = rand() & 0xFF; if ((b & 0x7F) == 0x7F) b = 0x38; mw[i] = b; }
+        for (int64_t i = 0; i < (int64_t)O * (I / 32); i++) mes[i] = (uint8_t)(118 + rand() % 10);
+        for (int o = 0; o < O; o++) {
+            double sn = 0, sm = 0;
+            const uint8_t *p = npk + (size_t)o * (I / 2), *s = nsc + (size_t)o * (I / 16);
+            for (int c = 0; c < I / 2; c++) {
+                double bs = (double)moe_e4m3(s[(2 * c) / 16]) * (double)alpha;
+                sn += ((double)x[2 * c] * moe_fp4_lut[p[c] & 0xF] + (double)x[2 * c + 1] * moe_fp4_lut[p[c] >> 4]) * bs;
+            }
+            nr[o] = (float)sn;
+            const uint8_t *pw = mw + (size_t)o * I, *pe = mes + (size_t)o * (I / 32);
+            for (int b = 0; b < I / 32; b++) {
+                double sb = 0;
+                for (int i = 0; i < 32; i++) sb += (double)x[b * 32 + i] * moe_e4m3(pw[b * 32 + i]);
+                sm += sb * moe_ue8m0(pe[b]);
+            }
+            mr[o] = (float)sm;
+        }
+        matmul_nvfp4_k(ne, x, npk, nsc, alpha, I, O, 1);
+        matmul_nvfp4_k(nf, x, npk, nsc, alpha, I, O, 0);
+        matmul_mxfp8_k(me, x, mw, mes, I, O, 1);
+        matmul_mxfp8_k(mf, x, mw, mes, I, O, 0);
+        printf("nvfp4 matmul_nvfp4_k [%d->%d] vs double dequant reference:\n", I, O);
+        ok &= report("exact (double)", ne, nr, O, 1e-9);
+        ok &= report("simd",           nf, nr, O, 1e-3);
+        printf("mxfp8 matmul_mxfp8_k [%d->%d] vs double dequant reference:\n", I, O);
+        ok &= report("exact (double)", me, mr, O, 1e-9);
+        ok &= report("simd",           mf, mr, O, 1e-3);
+        for (int o = 0; o < O; o++) if (ne[o] != nr[o] || me[o] != mr[o]) { printf("  FAIL: nvfp4/mxfp8 exact mismatch\n"); ok = 0; break; }
+        free(npk); free(nsc); free(mw); free(mes);
+        free(nr); free(ne); free(nf); free(mr); free(me); free(mf);
     }
 
     /* ---- attention: the SIMD generation path vs the double-accumulate contract ----

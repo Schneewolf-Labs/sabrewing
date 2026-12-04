@@ -30,7 +30,7 @@ Both flat text configs (from `save_pretrained()`) and multimodal checkpoints (`t
 ```sh
 cd c && make inkling2 ARCH=native
 make inkling2-test       # needs torch + transformers from tools/oracle-inkling2-loop-requirements.txt
-make inkling2-container  # fabricated NVFP4 checkpoint -> converter -> --xbits 0 and --xbits 4 oracles
+make inkling2-container  # fabricated NVFP4+MXFP8 checkpoint -> direct native, --xbits 0, per-row int4, and planar int4-g64 oracles
 ```
 
 **The f32 oracles (`make inkling2-test`).** `tools/make_tiny_inkling2_loop.py` builds two tiny
@@ -38,79 +38,51 @@ fixtures directly from `transformers`' `Inkling2LoopForCausalLM` (12 layers, loo
 passes = 24 state layers, global attention at layers 5 & 11, local sliding window 8 with
 short-convs elsewhere) and `Inkling2ForCausalLM` (`--no-loop`, 12 layers, `loop_p = 1`).
 Both check full-prompt logits, split prefill (`10+8` tokens) against one-shot prefill, 42-step
-teacher forcing, and 24-step greedy decode:
+teacher forcing, and 24-step greedy decode.
 
-```
-# inkling2_loop (tiny_inkling2)
-logits: max|diff| 2.897e-05 (rel 7.87e-06) — ok
-split prefill (10+8): max|diff| 0.000e+00 — ok
-teacher forcing: 42/42   greedy: 24/24   ppl 83.8408 (ref 83.8408, -0.00%)
-ORACLE PASS
+**Direct NVFP4+MXFP8 & converted containers (`make inkling2-container`).**
+`tools/make_tiny_inkling2_nvfp4.py` fabricates a checkpoint shaped like
+`thinkingmachines/Inkling-2-Mini`: multimodal `text_config` + `loop_config` + `local_layer_ids` +
+`quantization_config`, early layers in NVFP4 (`e2m1` packed nibbles + `F8_E4M3` block-16 scales +
+`_amax` + `_outer_scale_denominator`), final layers in MXFP8 (`F8_E4M3` + `U8` UE8M0 block-32
+scales), interleaved `w13_weight`, and a dummy `model.visual.*` tensor. The target validates all
+four paths token-exact (`42/42` teacher forcing, `24/24` greedy, `0.000e+00` split-prefill diff)
+against fresh `transformers` oracles on the matching dequantized weights:
+1. Direct native NVFP4+MXFP8 loading (`SNAP=tiny_inkling2_nvfp4`, zero conversion)
+2. Converted f32 (`--xbits 0`)
+3. Converted per-row int4 (`--xbits 4 --group 0`)
+4. Converted planar int4 g64 (`--xbits 4 --group 64`, 2-way compatible with upstream `colibri`)
 
-# plain inkling2 (tiny_inkling2_noloop)
-logits: max|diff| 4.690e-06 (rel 1.27e-06) — ok
-split prefill (10+8): max|diff| 0.000e+00 — ok
-teacher forcing: 42/42   greedy: 24/24   ppl 70.4954 (ref 70.4954, -0.00%)
-ORACLE PASS
-```
+## Running the real checkpoint
 
-**The NVFP4 → int4 container (`make inkling2-container`).** `tools/make_tiny_inkling2_nvfp4.py`
-fabricates a checkpoint shaped like `thinkingmachines/Inkling-2-Mini`: multimodal `text_config` +
-`loop_config` + `local_layer_ids` + `quantization_config`, NVFP4 routed experts (`e2m1` packed
-nibbles + `e4m3` block-16 scales + `_amax` + `_outer_scale_denominator`) with interleaved
-`w13_weight`, and a dummy `model.visual.*` tensor to verify vision stripping. It runs
-`tools/convert_inkling2_int4.py` at `--xbits 0` and `--xbits 4`, then validates each container
-against a fresh `transformers` oracle computed on the exact matching dequantized weights:
-
-```
-# --xbits 0 container vs transformers oracle on exact NVFP4-dequantized twin
-logits: max|diff| 2.348e-05 (rel 6.14e-06) — ok
-split prefill (10+8): max|diff| 0.000e+00 — ok
-teacher forcing: 42/42   greedy: 24/24   ppl 112.6276 (ref 112.6274, +0.00%)
-ORACLE PASS
-
-# --xbits 4 int4 container vs transformers oracle on int4 round-trip twin
-logits: max|diff| 2.125e-05 (rel 5.91e-06) — ok
-split prefill (10+8): max|diff| 0.000e+00 — ok
-teacher forcing: 42/42   greedy: 24/24   ppl 72.6349 (ref 72.6348, +0.00%)
-ORACLE PASS
-```
-
-## Converting & running the real checkpoint
-
-Pre-converted int4 weights are on the Hub at
-[`sabrewing-engine/Inkling-2-Mini-sabrewing-int4`](https://huggingface.co/sabrewing-engine/Inkling-2-Mini-sabrewing-int4)
-(15.2 GiB):
+**Direct native NVFP4+MXFP8 (recommended — zero conversion, zero re-quantization loss):**
 
 ```sh
-hf download sabrewing-engine/Inkling-2-Mini-sabrewing-int4 --local-dir ~/models/inkling2_mini_i4
+hf download thinkingmachines/Inkling-2-Mini --local-dir ~/models/Inkling-2-Mini
 cd c && make inkling2 ARCH=native        # CUDA=1 puts bf16 residents in VRAM
-SNAP=~/models/inkling2_mini_i4 ./inkling2 -f chat.txt -n 128
-python3 openai_server.py --engine ./inkling2 --model ~/models/inkling2_mini_i4
+SNAP=~/models/Inkling-2-Mini ./inkling2 -f chat.txt -n 128
+python3 openai_server.py --engine ./inkling2 --model ~/models/Inkling-2-Mini
 ```
 
-Or convert from the original checkpoint yourself:
+**Or use / convert to an int4 container** (planar `int4-g64` default — 2-way compatible with
+upstream `colibri` — or legacy per-row `--group 0`; pre-converted per-row int4 is also on the Hub at
+[`sabrewing-engine/Inkling-2-Mini-sabrewing-int4`](https://huggingface.co/sabrewing-engine/Inkling-2-Mini-sabrewing-int4),
+15.2 GiB):
 
 ```sh
-hf download thinkingmachines/Inkling-2-Mini --local-dir ~/models/inkling2_mini_nvfp4
 python3 c/tools/convert_inkling2_int4.py \
-    --indir ~/models/inkling2_mini_nvfp4 \
-    --outdir ~/models/inkling2_mini_i4
+    --indir ~/models/Inkling-2-Mini \
+    --outdir ~/models/inkling2_mini_g64          # --group 64 (default) or --group 0
 ```
 
-`convert_inkling2_int4.py` decodes the shipped checkpoint's mixed expert formats (layers `0..19`
-NVFP4 with `outer_scale_denominator = 2688.0`, layers `20..23` MXFP8 `F8_E4M3` + `U8` UE8M0
-block-32 scales; plain float sources also supported), de-interleaves `w13_weight` into
-`[gate; up]`, quantizes routed experts to per-row int4 (`--xbits 4`, or lossless f32 with
-`--xbits 0`), stores dense attention/embed/unembed projections in bf16 and small sensitive weights
-in f32, drops `model.visual.*` and `mtp.*`, and strips `quantization_config`.
+`inkling2.c` auto-detects the expert format per layer (`XF_NVFP4`, `XF_MXFP8`, `XF_Q4G64` via 3D
+`.qs`, `XF_Q4` via 2D `.qs`, or `XF_F32`). Set `INK2_IDOT=1` to use the int8-activation VNNI path
+on `int4`/`int4-g64` containers.
 
-**Live CPU check (Ryzen 9 7900, 12-core AVX-512, NVMe, `ARCH=native`, `--xbits 4`):**
-- **Container size:** 15.2 GiB on disk (converted from the 18.2 GiB HF checkpoint in 402s)
-- **Load & RSS:** 6.7–6.9s load, 14.5 GB RSS after load / 14.8 GB steady-state
-- **Speed (CPU-only):** ~20.7 tok/s prefill, ~5.33–5.37 tok/s decode (`INK2_PROF=1`: attn 43%, moe 40%, res 17%, conv <1%)
-- **Gateway:** verified live through `c/openai_server.py` (auto-detected `inkling2`, thinking off and thinking low with `reasoning_content` split and clean EOS stop)
-- **Tokenizer:** `c/tok.h` verified 23/23 tokens bit-for-bit identical to HF `AutoTokenizer` on an Inkling-2 chat prompt
+**Live CPU baseline (Ryzen 9 7900, 12-core AVX-512, NVMe, `ARCH=native`, CPU-only):**
+- **Direct native NVFP4+MXFP8 (`/mnt/ZABA/Inkling-2-Mini`):** 9.9s load, 18.0 GB RSS, 28.6 tok/s prefill (56 tok), 5.57 tok/s decode (96 tok)
+- **Converted per-row int4 (15.2 GiB):** 6.7–6.9s load, 14.8 GB RSS, 20.7 tok/s prefill, 5.33–5.37 tok/s decode
+- **Gateway & tokenizer:** verified live through `c/openai_server.py` (auto-detected `inkling2`, thinking off & low); `c/tok.h` 23/23 tokens bit-for-bit identical to HF `AutoTokenizer`
 
 ## Not done yet
 
