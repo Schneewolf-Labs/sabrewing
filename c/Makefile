@@ -306,6 +306,29 @@ deepseek$(EXE): deepseek.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h mo
 glm53$(EXE): glm53.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h moe_quant.h moe_sample.h moe_util.h moe_hc.h moe_linattn.h moe_serve.h $(LAG_CUDA_OBJ)
 	$(CC) $(CFLAGS) glm53.c $(LAG_CUDA_OBJ) -o glm53$(EXE) $(LDFLAGS)
 
+# Inkling-2-Mini (inkling2_loop) + plain Inkling-2 (inkling2): looped MoE, per-pass KV/conv state.
+inkling2$(EXE): inkling2.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h moe_quant.h moe_sample.h moe_serve.h moe_util.h $(LAG_CUDA_OBJ)
+	$(CC) $(CFLAGS) inkling2.c $(LAG_CUDA_OBJ) -o inkling2$(EXE) $(LDFLAGS)
+
+# Inkling-2-Mini & plain Inkling-2 oracles vs transformers (needs torch + HF transformers PR #51050)
+inkling2-test: inkling2$(EXE)
+	@if [ ! -f tiny_inkling2/ref_inkling2.json ]; then $(PYTHON) tools/make_tiny_inkling2_loop.py tiny_inkling2; fi
+	@if [ ! -f tiny_inkling2_noloop/ref_inkling2.json ]; then $(PYTHON) tools/make_tiny_inkling2_loop.py --no-loop tiny_inkling2_noloop; fi
+	SNAP=tiny_inkling2 ./inkling2$(EXE) tiny_inkling2/ref_inkling2.json
+	SNAP=tiny_inkling2_noloop ./inkling2$(EXE) tiny_inkling2_noloop/ref_inkling2.json
+
+# Container check: fabricated NVFP4 + multimodal config + dummy visual weights -> converter -> engine.
+# Both --xbits 0 (lossless NVFP4 dequant) and --xbits 4 (per-row int4) validate against fresh
+# transformers oracles built on the exact matching dequantized weights.
+inkling2-container: inkling2$(EXE)
+	@if [ ! -f tiny_inkling2/ref_inkling2.json ]; then $(PYTHON) tools/make_tiny_inkling2_loop.py tiny_inkling2; fi
+	$(PYTHON) tools/make_tiny_inkling2_nvfp4.py tiny_inkling2 tiny_inkling2_nvfp4 tiny_inkling2_twin tiny_inkling2_twin_i4
+	$(PYTHON) tools/convert_inkling2_int4.py --selftest
+	$(PYTHON) tools/convert_inkling2_int4.py --indir tiny_inkling2_nvfp4 --outdir tiny_inkling2_c0 --xbits 0
+	$(PYTHON) tools/convert_inkling2_int4.py --indir tiny_inkling2_nvfp4 --outdir tiny_inkling2_i4 --xbits 4
+	SNAP=tiny_inkling2_c0 ./inkling2$(EXE) tiny_inkling2_twin/ref_inkling2.json
+	SNAP=tiny_inkling2_i4 ./inkling2$(EXE) tiny_inkling2_twin_i4/ref_inkling2.json
+
 # GLM-5.3-Flash oracle vs transformers' glm5_next (needs torch + transformers >= 5.16)
 glm53-test: glm53$(EXE)
 	@if [ ! -f tiny_glm53/ref_glm53.json ]; then $(PYTHON) tools/make_tiny_glm53.py tiny_glm53; fi
@@ -549,4 +572,4 @@ clean:
 
 bench: iobench$(EXE)
 	@if [ -n "$(ARGS)" ]; then ./iobench$(EXE) $(ARGS); else echo "built iobench$(EXE) — run: ./iobench$(EXE) <file> <MB> <iters> <threads> <direct 0|1>"; fi
-.PHONY: all colibri qwen35 qwen35-test deepseek deepseek-test glm53 glm53-test glm53-container deepseek-ref deepseek-fp4 glm cuda-test cuda-bench cuda-dll portable test-c test-python test check clean install uninstall bench linattn-test
+.PHONY: all colibri qwen35 qwen35-test deepseek deepseek-test glm53 glm53-test glm53-container inkling2 inkling2-test inkling2-container deepseek-ref deepseek-fp4 glm cuda-test cuda-bench cuda-dll portable test-c test-python test check clean install uninstall bench linattn-test
