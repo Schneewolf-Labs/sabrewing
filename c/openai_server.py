@@ -924,9 +924,267 @@ def render_chat_glm53(messages, enable_thinking=False, reasoning_effort=None, to
     return "".join(prompt)
 
 
+# ---------------------------------------------------------------- Inkling-2 / Inkling-2-Mini
+# Ported from upstream colibri's Inkling-2 chat renderer / stream splitter (chat_template.jinja).
+# Every part of a model turn is <|message_model|>[name]<|content_KIND|>...<|end_message|>, closed
+# by <|content_model_end_sampling|>. Thinking lives in <|content_thinking|>, answers in
+# <|content_text|>, and tool calls in <|content_invoke_tool_json|>{"name":...,"args":{...}}.
+INK2_CALL_OPEN, INK2_CALL_CLOSE = "\ue000", "\ue001"
+_INK2_TOKEN = _re.compile(r"<\|[a-z_0-9]+\|>")
+_INK2_PREFIX = _re.compile(r"<(?:\|[a-z_0-9]*\|?)?\Z")
+
+
+class Inkling2StreamSplit:
+    def __init__(self, on_content, on_reasoning=None, on_reasoning_end=None, keep_calls=False):
+        self.on_content = on_content
+        self.on_reasoning = on_reasoning
+        self.on_reasoning_end = on_reasoning_end
+        self.keep_calls = keep_calls
+        self.mode = "content"   # content | reasoning | call | idle
+        self.buf = ""
+
+    def feed(self, piece):
+        self.buf += piece
+        while True:
+            m = _INK2_TOKEN.search(self.buf)
+            if not m:
+                cut = self.buf.rfind("<")
+                if cut >= 0 and _INK2_PREFIX.match(self.buf, cut):
+                    self._emit(self.buf[:cut])
+                    self.buf = self.buf[cut:]
+                else:
+                    self._emit(self.buf)
+                    self.buf = ""
+                return
+            self._emit(self.buf[:m.start()])
+            self._marker(m.group(0))
+            self.buf = self.buf[m.end():]
+
+    def _marker(self, tok):
+        if tok == "<|content_thinking|>":
+            self._end_part()
+            self.mode = "reasoning"
+        elif tok == "<|content_text|>":
+            self._end_part()
+            self.mode = "content"
+        elif tok == "<|content_invoke_tool_json|>":
+            self._end_part()
+            self.mode = "call"
+            if self.keep_calls:
+                self.on_content(INK2_CALL_OPEN)
+        elif tok in ("<|end_message|>", "<|content_model_end_sampling|>") or tok.startswith("<|message_"):
+            self._end_part()
+            self.mode = "idle"
+
+    def _end_part(self):
+        if self.mode == "reasoning" and self.on_reasoning_end:
+            self.on_reasoning_end()
+        elif self.mode == "call" and self.keep_calls:
+            self.on_content(INK2_CALL_CLOSE)
+
+    def _emit(self, text):
+        if not text:
+            return
+        if self.mode == "content":
+            self.on_content(text)
+        elif self.mode == "reasoning":
+            if self.on_reasoning:
+                self.on_reasoning(text)
+        elif self.mode == "call" and self.keep_calls:
+            self.on_content(text)
+
+    def close(self):
+        tail, self.buf = self.buf, ""
+        self._emit(tail)
+        self._end_part()
+        self.mode = "idle"
+
+    finish = close
+
+
+def split_inkling2(text, keep_calls=False):
+    out, why = [], []
+    split = Inkling2StreamSplit(out.append, why.append, keep_calls=keep_calls)
+    split.feed(text or "")
+    split.close()
+    return "".join(out), "".join(why)
+
+
+def _ink2_tool_fn(tool):
+    if isinstance(tool, dict):
+        fn = tool.get("function", tool)
+        if isinstance(fn, dict):
+            return fn
+    return {}
+
+
+def parse_inkling2_tool_calls(reply, tools=None):
+    reply = reply or ""
+    names = {_ink2_tool_fn(t).get("name") for t in (tools or [])}
+    calls, content, pos = [], [], 0
+    while True:
+        i = reply.find(INK2_CALL_OPEN, pos)
+        if i < 0:
+            content.append(reply[pos:])
+            break
+        content.append(reply[pos:i])
+        j = reply.find(INK2_CALL_CLOSE, i + 1)
+        body = reply[i + 1:j if j >= 0 else len(reply)]
+        pos = j + 1 if j >= 0 else len(reply)
+        try:
+            obj = json.loads(body)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
+            continue
+        args = obj.get("args", {})
+        if not isinstance(args, dict) or (tools and obj["name"] not in names):
+            continue
+        try:
+            encoded_args = json.dumps(args, ensure_ascii=False, allow_nan=False)
+        except ValueError:
+            continue
+        calls.append({
+            "id": "call_" + uuid.uuid4().hex[:24],
+            "type": "function",
+            "function": {"name": obj["name"], "arguments": encoded_args},
+        })
+    text = "".join(content).replace(INK2_CALL_OPEN, "").replace(INK2_CALL_CLOSE, "")
+    return text.strip(), calls
+
+
+def render_chat_inkling2(messages, enable_thinking=False, reasoning_effort=None, tools=None,
+                         tool_choice=None, add_generation_prompt=True):
+    """Text-only subset of Inkling-2 / Inkling-2-Mini's chat_template.jinja."""
+    if not isinstance(messages, list) or not messages:
+        raise APIError(400, "`messages` must be a non-empty array.", "messages")
+    forced = None
+    if isinstance(tool_choice, dict):
+        fn = tool_choice.get("function") if isinstance(tool_choice.get("function"), dict) else tool_choice
+        forced = fn.get("name") if isinstance(fn, dict) else None
+    if tool_choice == "none":
+        tools = None
+    elif forced:
+        tools = [t for t in (tools or []) if _ink2_tool_fn(t).get("name") == forced]
+        if not tools:
+            raise APIError(400, f"`tool_choice` names {forced!r}, which `tools` does not declare.", "tool_choice")
+    elif tool_choice == "required" and not tools:
+        raise APIError(400, "`tool_choice` is \"required\" but no `tools` were given.", "tool_choice")
+
+    role_token = {"user": "<|message_user|>", "system": "<|message_system|>",
+                  "developer": "<|message_system|>", "assistant": "<|message_model|>",
+                  "tool": "<|message_tool|>"}
+    effort_map = {"none": 0.0, "minimal": 0.1, "low": 0.2, "medium": 0.7,
+                  "high": 0.9, "xhigh": 0.99, "max": 0.99}
+    if reasoning_effort in effort_map:
+        eff = effort_map[reasoning_effort]
+    else:
+        eff = 0.9 if enable_thinking else 0.0
+    effort_str = f"<|message_system|><|content_text|>Thinking effort level: {0 if eff == 0.0 else eff}<|end_message|>"
+
+    prompt = []
+    if tools:
+        specs = []
+        for index, tool in enumerate(tools):
+            fn = _ink2_tool_fn(tool)
+            if not isinstance(fn.get("name"), str) or not fn["name"]:
+                raise APIError(400, "Each tool needs a function name.", f"tools.{index}")
+            specs.append({
+                "description": fn.get("description") or "",
+                "name": fn["name"],
+                "parameters": fn.get("parameters") or {},
+                "type": (tool.get("type") if isinstance(tool, dict) else None) or "function",
+            })
+        prompt.append("<|message_system|>tool_declare<|content_xml|>"
+                      + json.dumps(specs, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                      + "<|end_message|>")
+        if tool_choice == "required" or forced:
+            prompt.append("<|message_system|><|content_text|>"
+                          "You must call one of the declared tools rather than answering directly."
+                          "<|end_message|>")
+
+    call_names = {}
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "assistant":
+            for tc in message.get("tool_calls") or []:
+                if isinstance(tc, dict) and isinstance(tc.get("function"), dict) and tc.get("id"):
+                    call_names[tc["id"]] = tc["function"].get("name")
+
+    effort_emitted = False
+    for index, message in enumerate(messages):
+        if not isinstance(message, dict):
+            raise APIError(400, "Each message must be an object.", f"messages.{index}")
+        role = message.get("role")
+        if not isinstance(role, str) or role not in role_token:
+            raise APIError(400, f"Unsupported role {role!r}.", f"messages.{index}.role")
+        if not effort_emitted and role not in ("system", "developer"):
+            prompt.append(effort_str)
+            effort_emitted = True
+        rtok = role_token[role]
+        name = message.get("name")
+        if role == "tool" and not (isinstance(name, str) and name):
+            name = call_names.get(message.get("tool_call_id"))
+        if role in ("assistant", "tool") and isinstance(name, str) and name:
+            rtok += name
+        tool_calls = message.get("tool_calls") if role == "assistant" else None
+        if tool_calls is not None and not isinstance(tool_calls, list):
+            raise APIError(400, "`tool_calls` must be an array.", f"messages.{index}.tool_calls")
+        open_turn = (not add_generation_prompt and role == "assistant" and index == len(messages) - 1)
+        reasoning = message.get("reasoning_content") if role == "assistant" else None
+        if reasoning is not None and not isinstance(reasoning, str):
+            raise APIError(400, "`reasoning_content` must be a string.", f"messages.{index}.reasoning_content")
+        if reasoning:
+            prompt.append(f"{rtok}<|content_thinking|>{reasoning}<|end_message|>")
+
+        raw = message.get("content")
+        if isinstance(raw, list):
+            texts = [content_text([part], f"messages.{index}.content") if isinstance(part, dict)
+                     else content_text(part, f"messages.{index}.content") for part in raw]
+        elif raw is None:
+            texts = []
+        else:
+            text = content_text(raw, f"messages.{index}.content")
+            texts = [text] if (text or not (reasoning or tool_calls)) else []
+        if open_turn and not texts and not tool_calls:
+            texts = [""]
+        for k, text in enumerate(texts):
+            last = open_turn and not tool_calls and k == len(texts) - 1
+            prompt.append(f"{rtok}<|content_text|>{text}" + ("" if last else "<|end_message|>"))
+        for k, tc in enumerate(tool_calls or []):
+            where = f"messages.{index}.tool_calls.{k}"
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if not isinstance(fn, dict) or not isinstance(fn.get("name"), str) or not fn["name"]:
+                raise APIError(400, "A tool call needs a function name.", where)
+            args = fn.get("arguments") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except ValueError:
+                    raise APIError(400, "A tool call's `arguments` must be a JSON object.",
+                                   where + ".function.arguments")
+            if not isinstance(args, dict):
+                raise APIError(400, "A tool call's `arguments` must be a JSON object.",
+                               where + ".function.arguments")
+            body = ",".join(json.dumps(key, ensure_ascii=False) + ":"
+                            + json.dumps(args[key], separators=(",", ":"), ensure_ascii=False)
+                            for key in sorted(args))
+            prompt.append(f"<|message_model|>{fn['name']}<|content_invoke_tool_json|>"
+                          + '{"name":' + json.dumps(fn["name"], ensure_ascii=False)
+                          + ',"args":{' + body + "}}<|end_message|>")
+        if role == "assistant" and not open_turn:
+            prompt.append("<|content_model_end_sampling|>")
+
+    if not effort_emitted:
+        prompt.append(effort_str)
+    if add_generation_prompt and eff == 0.0 and not tools:
+        prompt.append("<|message_model|><|content_text|>")
+    return "".join(prompt)
+
+
 def chat_renderer():
-    return {"inkling": render_chat_inkling, "laguna": render_chat_laguna,
-            "qwen35": render_chat_qwen35, "glm53": render_chat_glm53}.get(ARCH, render_chat)
+    return {"inkling": render_chat_inkling, "inkling2": render_chat_inkling2,
+            "laguna": render_chat_laguna, "qwen35": render_chat_qwen35,
+            "glm53": render_chat_glm53}.get(ARCH, render_chat)
 
 
 # ---- Anthropic Messages API (#343) --------------------------------------------------------
@@ -2005,9 +2263,9 @@ class APIHandler(BaseHTTPRequestHandler):
             sys.stderr.write(f"\n===== PROMPT [{request_id}] =====\n{prompt}\n===== OUTPUT [{request_id}] =====\n")
             sys.stderr.flush()
         maximum, temperature, top_p, grammar = generation_options(body, self.server.max_tokens)
-        if grammar is not None and ARCH == "inkling":
-            # inkling.c's serve loop speaks the 6-field SUBMIT header only; sending the
-            # grammar payload extension would desync its stdin framing.
+        if grammar is not None and ARCH in ("inkling", "inkling2"):
+            # inkling / inkling2 serve loops speak the 6-field SUBMIT header only; sending
+            # the grammar payload extension would desync stdin framing.
             raise APIError(400, "`response_format` grammars are not supported by the Inkling "
                                 "engine yet.", "response_format", "unsupported_parameter")
         # tools and tool_choice come from chat_completion() already processed/filtered
@@ -2044,6 +2302,8 @@ class APIHandler(BaseHTTPRequestHandler):
                 reasoning = ""
                 if ARCH == "inkling":
                     text, reasoning = split_inkling(text)
+                elif ARCH == "inkling2":
+                    text, reasoning = split_inkling2(text, keep_calls=bool(chat and tools))
                 elif ARCH == "laguna":
                     text, reasoning = split_laguna(text)
                 elif ARCH == "qwen35":
@@ -2052,7 +2312,8 @@ class APIHandler(BaseHTTPRequestHandler):
                     reasoning, text = split_thinking_reply(text)
                 length_finish = "length" if stats["length_limited"] else "stop"
                 if chat and tools:
-                    content, calls = (parse_tool_calls_qwen35 if ARCH == "qwen35"
+                    content, calls = (parse_inkling2_tool_calls if ARCH == "inkling2"
+                                      else parse_tool_calls_qwen35 if ARCH == "qwen35"
                                       else parse_tool_calls)(text, tools)
                     message = {"role": "assistant", "content": content or None, "refusal": None}
                     if reasoning:
@@ -2142,6 +2403,8 @@ class APIHandler(BaseHTTPRequestHandler):
 
             splitter = (InklingStreamSplit(emit, emit_reasoning if chat else None)
                         if ARCH == "inkling" else
+                        Inkling2StreamSplit(emit, emit_reasoning if chat else None)
+                        if ARCH == "inkling2" else
                         ThinkingStreamSplit(emit_reasoning if chat else (lambda _t: None), emit)
                         if ARCH == "glm53" else None)
 
@@ -2156,9 +2419,10 @@ class APIHandler(BaseHTTPRequestHandler):
             if chat and tools:
                 # Suppress tool-call markers from the streamed content and parse the authoritative
                 # calls from the FULL reply after generation. Hold back a marker-length tail so a
-                # <tool_call> split across engine chunks is still caught.
+                # tool-call opener split across engine chunks is still caught.
+                tool_mark = INK2_CALL_OPEN if ARCH == "inkling2" else BOX_START
                 sp = {"buf": "", "tool": False}
-                hold = len(BOX_START) - 1
+                hold = len(tool_mark) - 1
                 raw = []
                 def emit_tools(chunk):
                     raw.append(chunk)
@@ -2167,7 +2431,7 @@ class APIHandler(BaseHTTPRequestHandler):
                     if sp["tool"]:
                         return
                     sp["buf"] += chunk
-                    cut = sp["buf"].find(BOX_START)
+                    cut = sp["buf"].find(tool_mark)
                     if cut >= 0:
                         if cut:
                             emit(sp["buf"][:cut])
@@ -2178,7 +2442,10 @@ class APIHandler(BaseHTTPRequestHandler):
                     if flush:
                         emit(sp["buf"][:flush])
                         sp["buf"] = sp["buf"][flush:]
-                tsplit = (ThinkingStreamSplit(emit_reasoning, emit_tools) if ARCH == "glm53" else None)
+                tsplit = (Inkling2StreamSplit(emit_tools, emit_reasoning, keep_calls=True)
+                          if ARCH == "inkling2" else
+                          ThinkingStreamSplit(emit_reasoning, emit_tools)
+                          if ARCH == "glm53" else None)
                 stats = self.server.engine.generate(
                     prompt, maximum, temperature, top_p, tsplit.feed if tsplit else emit_tools,
                     cache_slot, gone, grammar=grammar)
@@ -2186,7 +2453,8 @@ class APIHandler(BaseHTTPRequestHandler):
                     tsplit.finish()
                 if not sp["tool"] and sp["buf"]:
                     emit(sp["buf"])                     # no tool call happened: flush held tail
-                _content, calls = (parse_tool_calls_qwen35 if ARCH == "qwen35"
+                _content, calls = (parse_inkling2_tool_calls if ARCH == "inkling2"
+                                   else parse_tool_calls_qwen35 if ARCH == "qwen35"
                                    else parse_tool_calls)("".join(raw), tools)
                 for i, tc in enumerate(calls):
                     event([{"index": 0, "delta": {"tool_calls": [{"index": i, "id": tc["id"],
@@ -2309,14 +2577,20 @@ class APIHandler(BaseHTTPRequestHandler):
         def blocks_and_stop(text, stats):
             """Split a finished reply into Anthropic content blocks + stop_reason."""
             content = []
-            if enable_thinking or ARCH == "glm53":
+            if ARCH == "inkling2":
+                text, reasoning = split_inkling2(text, keep_calls=bool(tools))
+                if enable_thinking:
+                    content.append({"type": "thinking", "thinking": reasoning,
+                                    "signature": ANTHROPIC_LOCAL_SIGNATURE})
+            elif enable_thinking or ARCH == "glm53":
                 reasoning, text = split_thinking_reply(text)
                 if enable_thinking:
                     content.append({"type": "thinking", "thinking": reasoning,
                                     "signature": ANTHROPIC_LOCAL_SIGNATURE})
             calls = []
             if tools:
-                text, calls = (parse_tool_calls_qwen35 if ARCH == "qwen35"
+                text, calls = (parse_inkling2_tool_calls if ARCH == "inkling2"
+                               else parse_tool_calls_qwen35 if ARCH == "qwen35"
                                else parse_tool_calls)(text, tools)
             if text:
                 content.append({"type": "text", "text": text})
@@ -2406,12 +2680,15 @@ class APIHandler(BaseHTTPRequestHandler):
             stream_cleanup.callback(ka_stop.set)
 
             raw = []
+            tool_mark = INK2_CALL_OPEN if ARCH == "inkling2" else BOX_START
             state = {"buf": "", "in_tool": False}
-            hold = len(BOX_START) - 1
+            hold = len(tool_mark) - 1
 
             def emit_text(chunk):
                 if not chunk:
                     return
+                if not stream_state["thinking_closed"]:
+                    close_thinking()
                 if not stream_state["text_started"]:
                     stream_state["text_started"] = True
                     send_event("content_block_start", {"type": "content_block_start",
@@ -2426,7 +2703,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 if state["in_tool"]:
                     return                       # tool markers never reach the client as text
                 state["buf"] += chunk
-                cut = state["buf"].find(BOX_START)
+                cut = state["buf"].find(tool_mark)
                 if cut >= 0:
                     if cut:
                         emit_text(state["buf"][:cut])
@@ -2439,6 +2716,8 @@ class APIHandler(BaseHTTPRequestHandler):
                     state["buf"] = state["buf"][flush:]
 
             def emit_thinking(chunk):
+                if stream_state["thinking_closed"]:
+                    return
                 send_event("content_block_delta", {"type": "content_block_delta", "index": 0,
                     "delta": {"type": "thinking_delta", "thinking": chunk}})
 
@@ -2451,7 +2730,10 @@ class APIHandler(BaseHTTPRequestHandler):
                               "signature": ANTHROPIC_LOCAL_SIGNATURE}})
                 send_event("content_block_stop", {"type": "content_block_stop", "index": 0})
 
-            split = (ThinkingStreamSplit(emit_thinking, emit_answer, close_thinking) if enable_thinking
+            split = (Inkling2StreamSplit(emit_answer, emit_thinking if enable_thinking else None,
+                                         close_thinking if enable_thinking else None,
+                                         keep_calls=bool(tools)) if ARCH == "inkling2"
+                     else ThinkingStreamSplit(emit_thinking, emit_answer, close_thinking) if enable_thinking
                      else ThinkingStreamSplit(lambda _t: None, emit_answer) if ARCH == "glm53" else None)
 
             def on_text(chunk):
@@ -2545,11 +2827,21 @@ def serve(model, host="127.0.0.1", port=8000, model_id="glm-5.2-colibri", api_ke
             runtime.close()
 
 
+def detect_arch_from_config(cfg):
+    mt = cfg.get("model_type") or ""
+    tc_mt = (cfg.get("text_config") or {}).get("model_type") or "" if isinstance(cfg.get("text_config"), dict) else ""
+    mts = f"{mt} {tc_mt}"
+    return ("inkling2" if "inkling2" in mts else "inkling" if "inkling" in mts
+            else "laguna" if "laguna" in mts
+            else "qwen35" if "qwen3_5" in mts or "qwen35" in mts
+            else "glm53" if "glm5_next" in mts else "glm")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=os.environ.get("COLI_MODEL"), required=not os.environ.get("COLI_MODEL"))
     parser.add_argument("--engine", default=str(default_engine()))
-    parser.add_argument("--arch", choices=("auto", "glm", "glm53", "inkling", "laguna", "qwen35"), default="auto",
+    parser.add_argument("--arch", choices=("auto", "glm", "glm53", "inkling", "inkling2", "laguna", "qwen35"), default="auto",
                         help="chat-template family; auto reads model_type from the model's config.json")
     parser.add_argument("--lora", default=os.environ.get("LORA"),
                         help="LoRA adapter directory (Tinker raw format; inkling engine only)")
@@ -2571,14 +2863,12 @@ def main():
     if ARCH == "auto":
         try:
             with open(Path(args.model) / "config.json") as fh:
-                mt = json.load(fh).get("model_type") or ""
-                ARCH = ("inkling" if "inkling" in mt else "laguna" if "laguna" in mt
-                        else "qwen35" if "qwen3_5" in mt or "qwen35" in mt
-                        else "glm53" if "glm5_next" in mt else "glm")
+                ARCH = detect_arch_from_config(json.load(fh))
         except OSError:
             ARCH = "glm"
     if args.model_id is None:
-        args.model_id = {"inkling": "inkling-colibri", "laguna": "laguna-s-2.1-colibri",
+        args.model_id = {"inkling": "inkling-colibri", "inkling2": "inkling-2-sabrewing",
+                         "laguna": "laguna-s-2.1-colibri",
                          "qwen35": "qwen3.5-35b-a3b-sabrewing",
                          "glm53": "glm-5.3-flash-sabrewing"}.get(ARCH, "glm-5.2-colibri")
     if args.lora:

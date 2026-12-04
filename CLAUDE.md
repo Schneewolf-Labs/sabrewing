@@ -31,6 +31,7 @@ Practical consequences for work in this repo:
 |---|---|
 | `c/laguna.c` | Laguna engine (primary) — see `docs/laguna.md` |
 | `c/inkling.c` | Inkling 975B engine (NVMe expert streaming) — `docs/inkling.md` |
+| `c/inkling2.c` | Inkling-2-Mini (`inkling2_loop`) & Inkling-2 (`inkling2`) engine (looped MoE, hybrid local/global attention, per-pass KV/conv state) — `docs/inkling2.md`. Oracle-green & NVFP4→int4 container-checked on fixtures; not yet run on the real checkpoint |
 | `c/deepseek.c` | DeepSeek-V4-Flash engine (mHC + CSA/HCA compressed attention) — `docs/deepseek.md`. Stage B: oracle-green, runs the shipped 284B fp4 checkpoint on CPU |
 | `c/glm53.c` | GLM-5.3-Flash engine (KDA linear attention + pooled-indexer MLA + mHC) — `docs/glm53.md`. Oracle-green vs transformers' `glm5_next` (needs transformers >= 5.16); not yet run on the real checkpoint |
 | `c/colibri.c` | GLM-5.2 engine (vendored upstream substrate) |
