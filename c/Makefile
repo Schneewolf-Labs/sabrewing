@@ -322,12 +322,15 @@ inkling2-test: inkling2$(EXE)
 # transformers oracles built on the exact matching dequantized weights.
 inkling2-container: inkling2$(EXE)
 	@if [ ! -f tiny_inkling2/ref_inkling2.json ]; then $(PYTHON) tools/make_tiny_inkling2_loop.py tiny_inkling2; fi
-	$(PYTHON) tools/make_tiny_inkling2_nvfp4.py tiny_inkling2 tiny_inkling2_nvfp4 tiny_inkling2_twin tiny_inkling2_twin_i4
+	$(PYTHON) tools/make_tiny_inkling2_nvfp4.py tiny_inkling2 tiny_inkling2_nvfp4 tiny_inkling2_twin tiny_inkling2_twin_i4 tiny_inkling2_twin_g64
 	$(PYTHON) tools/convert_inkling2_int4.py --selftest
 	$(PYTHON) tools/convert_inkling2_int4.py --indir tiny_inkling2_nvfp4 --outdir tiny_inkling2_c0 --xbits 0
-	$(PYTHON) tools/convert_inkling2_int4.py --indir tiny_inkling2_nvfp4 --outdir tiny_inkling2_i4 --xbits 4
+	$(PYTHON) tools/convert_inkling2_int4.py --indir tiny_inkling2_nvfp4 --outdir tiny_inkling2_i4 --xbits 4 --group 0
+	$(PYTHON) tools/convert_inkling2_int4.py --indir tiny_inkling2_nvfp4 --outdir tiny_inkling2_g64 --xbits 4 --group 64
+	SNAP=tiny_inkling2_nvfp4 ./inkling2$(EXE) tiny_inkling2_twin/ref_inkling2.json
 	SNAP=tiny_inkling2_c0 ./inkling2$(EXE) tiny_inkling2_twin/ref_inkling2.json
 	SNAP=tiny_inkling2_i4 ./inkling2$(EXE) tiny_inkling2_twin_i4/ref_inkling2.json
+	SNAP=tiny_inkling2_g64 ./inkling2$(EXE) tiny_inkling2_twin_g64/ref_inkling2.json
 
 # GLM-5.3-Flash oracle vs transformers' glm5_next (needs torch + transformers >= 5.16)
 glm53-test: glm53$(EXE)

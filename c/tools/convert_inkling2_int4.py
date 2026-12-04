@@ -69,6 +69,13 @@ def _build_e4m3_lut():
 E4M3_LUT = _build_e4m3_lut()
 
 
+GS = 64
+_G64_CANDS = (
+    tuple((7.0, np.float32(a)) for a in (1.0, 0.95, 0.9, 0.85, 0.8, 0.75))
+    + tuple((8.0, np.float32(a)) for a in (1.0, 0.95, 0.9))
+)
+
+
 def quant_int4_rows(w):
     """w: f32 [O, I], I even -> (packed u8 [O, I/2], f32 scales [O]);
     low nibble = even col, high nibble = odd col, offset +8 (moe_quant.h)."""
@@ -80,6 +87,48 @@ def quant_int4_rows(w):
     lo = (q[:, 0::2] + 8).astype(np.uint8)
     hi = (q[:, 1::2] + 8).astype(np.uint8)
     return (lo | (hi << 4)), s[:, 0].astype(np.float32)
+
+
+def quant_int4_g64(w):
+    """w: f32 [O, I], I % 64 == 0 -> (packed u8 [O, I/2], f32 scales [O, I/64]);
+    planar blocks of 64 (byte k holds elem k in low nibble, k+32 in high, as v+8),
+    2-way compatible with upstream colibri's int4 g64 format."""
+    O, I = w.shape
+    assert I % GS == 0, f"row width {I} must be a multiple of {GS} for int4-g64"
+    G = I // GS
+    packed = np.empty((O, I // 2), dtype=np.uint8)
+    scales = np.empty((O, G), dtype=np.float32)
+    step = max(1, (1 << 16) // I)
+    for r0 in range(0, O, step):
+        n = min(step, O - r0)
+        g = w[r0:r0 + n].reshape(n, G, GS)
+        amax = np.maximum(np.abs(g).max(axis=2, keepdims=True), np.float32(1e-12))
+        best_e = np.full(amax.shape, np.inf, dtype=np.float32)
+        best_s = np.empty(amax.shape, dtype=np.float32)
+        best_q = np.empty_like(g)
+        for top, a in _G64_CANDS:
+            sc = amax * (a / np.float32(top))
+            q = np.clip(np.rint(g / sc), -8, 7)
+            err = np.square(q * sc - g).sum(axis=2, keepdims=True)
+            m = err < best_e
+            np.copyto(best_e, err, where=m)
+            np.copyto(best_s, sc, where=m)
+            np.copyto(best_q, q, where=m)
+        codes = (best_q + 8).astype(np.uint8).reshape(n, G, 2, GS // 2)
+        packed[r0:r0 + n] = (codes[:, :, 0, :] | (codes[:, :, 1, :] << 4)).reshape(n, I // 2)
+        scales[r0:r0 + n] = best_s.reshape(n, G)
+    return packed, scales
+
+
+def dequant_int4_g64(packed, scales):
+    """Inverse of quant_int4_g64 -> f32 [O, I]."""
+    O, half = packed.shape
+    G = half // (GS // 2)
+    b = packed.reshape(O, G, GS // 2)
+    out = np.empty((O, G, GS), dtype=np.float32)
+    out[:, :, :GS // 2] = (b & 0x0F).astype(np.float32) - 8.0
+    out[:, :, GS // 2:] = (b >> 4).astype(np.float32) - 8.0
+    return (out * scales[:, :, None]).reshape(O, half * 2)
 
 
 def shard_index(indir):
@@ -163,7 +212,7 @@ def deinterleave_w13(w13):
     return out
 
 
-def convert(indir, outdir, xbits):
+def convert(indir, outdir, xbits, group=64):
     os.makedirs(outdir, exist_ok=True)
     t0 = time.time()
     smap = shard_index(indir)
@@ -227,7 +276,14 @@ def convert(indir, outdir, xbits):
 
         E, two_I, D = w_gu.shape
         I = two_I // 2
-        if xbits == 4:
+        if xbits == 4 and group == 64:
+            q_gu, s_gu = quant_int4_g64(w_gu.reshape(E * two_I, D))
+            q_dn, s_dn = quant_int4_g64(w_dn.reshape(E * D, I))
+            lout[pg] = torch.from_numpy(q_gu.reshape(E, two_I, D // 2))
+            lout[pg + ".qs"] = torch.from_numpy(s_gu.reshape(E, two_I, D // GS))
+            lout[pd] = torch.from_numpy(q_dn.reshape(E, D, I // 2))
+            lout[pd + ".qs"] = torch.from_numpy(s_dn.reshape(E, D, I // GS))
+        elif xbits == 4 and group == 0:
             q_gu, s_gu = quant_int4_rows(w_gu.reshape(E * two_I, D))
             q_dn, s_dn = quant_int4_rows(w_dn.reshape(E * D, I))
             lout[pg] = torch.from_numpy(q_gu.reshape(E, two_I, D // 2))
@@ -238,7 +294,7 @@ def convert(indir, outdir, xbits):
             lout[pg] = torch.from_numpy(w_gu)
             lout[pd] = torch.from_numpy(w_dn)
         else:
-            raise SystemExit(f"unsupported --xbits {xbits} (use 4 or 0)")
+            raise SystemExit(f"unsupported --xbits {xbits} --group {group} (use xbits=4 with group=64|0, or xbits=0)")
 
         lp = os.path.join(outdir, f"layer-{li:02d}.safetensors")
         save_file(lout, lp)
@@ -260,7 +316,7 @@ def convert(indir, outdir, xbits):
             shutil.copy2(src, os.path.join(outdir, fn))
 
     print(
-        f"converted {n_layers} layers (xbits={xbits}) -> {outdir} "
+        f"converted {n_layers} layers (xbits={xbits}, group={group}) -> {outdir} "
         f"({total_bytes / 1e6:.2f} MB in {time.time() - t0:.2f}s)"
     )
 
@@ -281,8 +337,8 @@ def selftest():
     gu = deinterleave_w13(w13)
     assert np.array_equal(gu[:, :4, :], gate) and np.array_equal(gu[:, 4:, :], up)
 
-    # 3. int4 row round-trip
-    w = rng.standard_normal((16, 32)).astype(np.float32)
+    # 3. int4 per-row + planar g64 round-trip
+    w = rng.standard_normal((16, 128)).astype(np.float32)
     q, sc = quant_int4_rows(w)
     lo = (q & 0x0F).astype(np.int32) - 8
     hi = (q >> 4).astype(np.int32) - 8
@@ -290,9 +346,13 @@ def selftest():
     rec[:, 0::2] = lo
     rec[:, 1::2] = hi
     rec *= sc[:, None]
-    rel = np.linalg.norm(rec - w) / np.linalg.norm(w)
-    assert rel < 0.12, f"unexpected int4 rel err {rel}"
-    print(f"convert_inkling2_int4 selftest PASS (int4 rel err {rel:.4f})")
+    rel_row = np.linalg.norm(rec - w) / np.linalg.norm(w)
+    assert rel_row < 0.14, f"unexpected per-row int4 rel err {rel_row}"
+    q64, sc64 = quant_int4_g64(w)
+    rec64 = dequant_int4_g64(q64, sc64)
+    rel_g64 = np.linalg.norm(rec64 - w) / np.linalg.norm(w)
+    assert rel_g64 < rel_row, f"expected g64 ({rel_g64:.4f}) < per-row ({rel_row:.4f})"
+    print(f"convert_inkling2_int4 selftest PASS (per-row {rel_row:.4f}, planar g64 {rel_g64:.4f})")
 
 
 def main():
@@ -300,6 +360,7 @@ def main():
     ap.add_argument("--indir", help="HF snapshot directory")
     ap.add_argument("--outdir", help="output container directory")
     ap.add_argument("--xbits", type=int, default=4, choices=(0, 4), help="expert bits (4=int4, 0=f32)")
+    ap.add_argument("--group", type=int, default=64, choices=(0, 64), help="int4 scale group size (64=planar g64, 0=per-row)")
     ap.add_argument("--selftest", action="store_true")
     args = ap.parse_args()
     if args.selftest:
@@ -307,7 +368,7 @@ def main():
         return
     if not args.indir or not args.outdir:
         ap.error("--indir and --outdir are required (or pass --selftest)")
-    convert(args.indir, args.outdir, args.xbits)
+    convert(args.indir, args.outdir, args.xbits, args.group)
 
 
 if __name__ == "__main__":

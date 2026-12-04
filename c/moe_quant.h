@@ -472,4 +472,440 @@ static void matmul_q8_k(float *y, const float *x, const int8_t *q, const float *
     }
 }
 
+/* ---------- planar int4 g64 (upstream colibri 2-way compatible) ----------
+ *
+ * Per-row blocks of 64 input columns (I % 64 == 0), 32 bytes per block:
+ *   byte k (0..31) holds col b*64 + k in low nibble (& 0xF) and col b*64 + 32 + k
+ *   in high nibble (>> 4), both encoded as (v + 8) for signed v in -8..7.
+ *   scale[o * (I/64) + b]: one f32 scale per 64-col block.
+ *
+ * Planar layout eliminates the nibble-interleave shuffle on both AVX-512 FMA and
+ * AVX2/VNNI IDOT (lo is cols 0..31 contiguous, hi is cols 32..63 contiguous). */
+#if !defined(__AVX512F__)
+static void moe_rdeq_q4g64(float *dst, const void *W, const void *aux, int64_t o, int I) {
+    const int ng = I / 64;
+    const uint8_t *p = (const uint8_t*)W + o * (I / 2);
+    const float *sc = (const float*)aux + o * ng;
+    for (int b = 0; b < ng; b++) {
+        const uint8_t *pb = p + b * 32;
+        float *d = dst + b * 64;
+        float bs = sc[b];
+        for (int k = 0; k < 32; k++) {
+            d[k]      = (float)((int)(pb[k] & 0xF) - 8) * bs;
+            d[k + 32] = (float)((int)(pb[k] >> 4)  - 8) * bs;
+        }
+    }
+}
+#endif
+
+static void matmul_q4g64_k(float *y, const float *x, const uint8_t *packed, const float *scale,
+                           int I, int O, int mode, int exact) {
+    const int ng = I / 64;
+#if defined(__AVX2__)
+    if (mode == MOE_Q4_IDOT && I % 64 == 0 && I <= 8192) {
+        int nb = I / 32;
+        int8_t xi[8192]; float xs[256];
+        for (int b = 0; b < nb; b++) {
+            const float *xb = x + b * 32;
+            float am = 0.f; for (int i = 0; i < 32; i++) { float a = fabsf(xb[i]); if (a > am) am = a; }
+            float s = am / 127.f; if (s < 1e-12f) s = 1e-12f;
+            xs[b] = s; float inv = 1.f / s;
+            for (int i = 0; i < 32; i++) xi[b * 32 + i] = (int8_t)lrintf(xb[i] * inv);
+        }
+        const __m256i m4 = _mm256_set1_epi8(0x0F);
+        const __m256i b8 = _mm256_set1_epi8(8);
+        #pragma omp parallel for schedule(static)
+        for (int o = 0; o < O; o++) {
+            const uint8_t *w = packed + (int64_t)o * (I / 2);
+            const float *sc = scale + (int64_t)o * ng;
+            float acc = 0.f;
+            for (int b = 0; b < ng; b++) {
+                __m256i by = _mm256_loadu_si256((const __m256i*)(w + b * 32));
+                __m256i lo = _mm256_sub_epi8(_mm256_and_si256(by, m4), b8);
+                __m256i hi = _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(by, 4), m4), b8);
+                __m256i v0 = i8dot_block(_mm256_setzero_si256(),
+                                         _mm256_loadu_si256((const __m256i*)(xi + b * 64)), lo);
+                __m256i v1 = i8dot_block(_mm256_setzero_si256(),
+                                         _mm256_loadu_si256((const __m256i*)(xi + b * 64 + 32)), hi);
+                __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(v0), _mm256_extracti128_si256(v0, 1));
+                s0 = _mm_hadd_epi32(s0, s0); s0 = _mm_hadd_epi32(s0, s0);
+                __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(v1), _mm256_extracti128_si256(v1, 1));
+                s1 = _mm_hadd_epi32(s1, s1); s1 = _mm_hadd_epi32(s1, s1);
+                acc += (xs[2 * b] * (float)_mm_cvtsi128_si32(s0)
+                      + xs[2 * b + 1] * (float)_mm_cvtsi128_si32(s1)) * sc[b];
+            }
+            y[o] = acc;
+        }
+        return;
+    }
+#endif
+#if defined(__AVX512F__)
+    if (mode == MOE_Q4_F32 && !exact && I % 64 == 0) {
+        const __m128i m0f = _mm_set1_epi8(0x0F);
+        const __m512 v8 = _mm512_set1_ps(8.f);
+        #pragma omp parallel for schedule(static) if(O >= 512)
+        for (int o = 0; o < O; o++) {
+            const uint8_t *p = packed + (int64_t)o * (I / 2);
+            const float *sc = scale + (int64_t)o * ng;
+            __m512 acc = _mm512_setzero_ps();
+            for (int b = 0; b < ng; b++) {
+                __m128i b0 = _mm_loadu_si128((const __m128i*)(p + b * 32));
+                __m128i b1 = _mm_loadu_si128((const __m128i*)(p + b * 32 + 16));
+                __m512 bs  = _mm512_set1_ps(sc[b]);
+                __m512 f0  = _mm512_mul_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(b0, m0f))), v8), bs);
+                __m512 f1  = _mm512_mul_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(b1, m0f))), v8), bs);
+                __m512 f2  = _mm512_mul_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(b0, 4), m0f))), v8), bs);
+                __m512 f3  = _mm512_mul_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(b1, 4), m0f))), v8), bs);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + b * 64),      f0, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + b * 64 + 16), f1, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + b * 64 + 32), f2, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + b * 64 + 48), f3, acc);
+            }
+            y[o] = _mm512_reduce_add_ps(acc);
+        }
+        return;
+    }
+#else
+    if (mode == MOE_Q4_F32 && !exact && I % 64 == 0) {
+        moe_gemm_lanes(y, x, 1, I, O, packed, moe_rdeq_q4g64, scale, NULL);
+        return;
+    }
+#endif
+    #pragma omp parallel for schedule(static) if(O >= 512)
+    for (int o = 0; o < O; o++) {
+        const uint8_t *p = packed + (int64_t)o * (I / 2);
+        const float *sc = scale + (int64_t)o * ng;
+        double s = 0;
+        for (int b = 0; b < ng; b++) {
+            const uint8_t *pb = p + b * 32;
+            double sb = 0;
+            for (int k = 0; k < 32; k++) {
+                uint8_t by = pb[k];
+                sb += (double)x[b * 64 + k]      * ((int)(by & 0xF) - 8)
+                    + (double)x[b * 64 + 32 + k] * ((int)(by >> 4)  - 8);
+            }
+            s += sb * (double)sc[b];
+        }
+        y[o] = (float)s;
+    }
+}
+
+#if defined(__AVX512F__)
+static void moe_deq_q4g64(float *dst, const void *W, const void *aux, int64_t o, int n, int I) {
+    const int ng = I / 64;
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m512 v8 = _mm512_set1_ps(8.f);
+    for (int r = 0; r < n; r++) {
+        const uint8_t *p = (const uint8_t*)W + (o + r) * (I / 2);
+        const float *sc = (const float*)aux + (o + r) * ng;
+        float *d = dst + (int64_t)r * I;
+        for (int b = 0; b < ng; b++) {
+            __m128i b0 = _mm_loadu_si128((const __m128i*)(p + b * 32));
+            __m128i b1 = _mm_loadu_si128((const __m128i*)(p + b * 32 + 16));
+            __m512 bs  = _mm512_set1_ps(sc[b]);
+            _mm512_storeu_ps(d + b * 64,      _mm512_mul_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(b0, m0f))), v8), bs));
+            _mm512_storeu_ps(d + b * 64 + 16, _mm512_mul_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(b1, m0f))), v8), bs));
+            _mm512_storeu_ps(d + b * 64 + 32, _mm512_mul_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(b0, 4), m0f))), v8), bs));
+            _mm512_storeu_ps(d + b * 64 + 48, _mm512_mul_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_and_si128(_mm_srli_epi16(b1, 4), m0f))), v8), bs));
+        }
+    }
+}
+#endif
+
+static void matmul_q4g64_kb(float *y, const float *x, const uint8_t *packed, const float *scale,
+                            int S, int I, int O, int mode, int exact) {
+    if (S == 1) { matmul_q4g64_k(y, x, packed, scale, I, O, mode, exact); return; }
+#if defined(__AVX2__)
+    if (mode == MOE_Q4_IDOT && I % 64 == 0 && I <= 8192) {
+        const int ng = I / 64, nb = I / 32;
+        int8_t *xi = (int8_t*)malloc((size_t)S * I);
+        float  *xs = (float*)malloc((size_t)S * nb * sizeof(float));
+        for (int s = 0; s < S; s++) {
+            const float *xr = x + (int64_t)s * I;
+            for (int b = 0; b < nb; b++) {
+                const float *xb = xr + b * 32;
+                float am = 0.f; for (int i = 0; i < 32; i++) { float a = fabsf(xb[i]); if (a > am) am = a; }
+                float sc = am / 127.f; if (sc < 1e-12f) sc = 1e-12f;
+                xs[(int64_t)s * nb + b] = sc; float inv = 1.f / sc;
+                for (int i = 0; i < 32; i++) xi[(int64_t)s * I + b * 32 + i] = (int8_t)lrintf(xb[i] * inv);
+            }
+        }
+        const __m256i m4 = _mm256_set1_epi8(0x0F);
+        const __m256i b8 = _mm256_set1_epi8(8);
+        #pragma omp parallel for schedule(static)
+        for (int o = 0; o < O; o++) {
+            const uint8_t *w = packed + (int64_t)o * (I / 2);
+            const float *sc = scale + (int64_t)o * ng;
+            int8_t wq[8192];
+            for (int b = 0; b < ng; b++) {
+                __m256i by = _mm256_loadu_si256((const __m256i*)(w + b * 32));
+                _mm256_storeu_si256((__m256i*)(wq + b * 64),      _mm256_sub_epi8(_mm256_and_si256(by, m4), b8));
+                _mm256_storeu_si256((__m256i*)(wq + b * 64 + 32), _mm256_sub_epi8(_mm256_and_si256(_mm256_srli_epi16(by, 4), m4), b8));
+            }
+            for (int s = 0; s < S; s++) {
+                float acc = 0.f;
+                for (int b = 0; b < ng; b++) {
+                    __m256i v0 = i8dot_block(_mm256_setzero_si256(),
+                                             _mm256_loadu_si256((const __m256i*)(xi + (int64_t)s * I + b * 64)),
+                                             _mm256_loadu_si256((const __m256i*)(wq + b * 64)));
+                    __m256i v1 = i8dot_block(_mm256_setzero_si256(),
+                                             _mm256_loadu_si256((const __m256i*)(xi + (int64_t)s * I + b * 64 + 32)),
+                                             _mm256_loadu_si256((const __m256i*)(wq + b * 64 + 32)));
+                    __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(v0), _mm256_extracti128_si256(v0, 1));
+                    s0 = _mm_hadd_epi32(s0, s0); s0 = _mm_hadd_epi32(s0, s0);
+                    __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(v1), _mm256_extracti128_si256(v1, 1));
+                    s1 = _mm_hadd_epi32(s1, s1); s1 = _mm_hadd_epi32(s1, s1);
+                    acc += (xs[(int64_t)s * nb + 2 * b] * (float)_mm_cvtsi128_si32(s0)
+                          + xs[(int64_t)s * nb + 2 * b + 1] * (float)_mm_cvtsi128_si32(s1)) * sc[b];
+                }
+                y[(int64_t)s * O + o] = acc;
+            }
+        }
+        free(xi); free(xs);
+        return;
+    }
+#endif
+#if defined(__AVX512F__)
+    if (mode == MOE_Q4_F32 && !exact && I % 64 == 0) {
+        moe_gemm_tiled(y, x, S, I, O, packed, moe_deq_q4g64, scale, NULL);
+        return;
+    }
+#else
+    if (mode == MOE_Q4_F32 && !exact && I % 64 == 0) {
+        moe_gemm_lanes(y, x, S, I, O, packed, moe_rdeq_q4g64, scale, NULL);
+        return;
+    }
+#endif
+    for (int s = 0; s < S; s++)
+        matmul_q4g64_k(y + (int64_t)s * O, x + (int64_t)s * I, packed, scale, I, O, mode, exact);
+}
+
+/* ---------- OCP FP8 E4M3FN decode, native NVFP4, and native MXFP8 ----------
+ *
+ * Official thinkingmachines/Inkling-2 checkpoints ship layers 0..19 in NVFP4 and
+ * layers 20..23 in MXFP8. Reading them directly avoids a lossy re-quantization
+ * pass and lets `./inkling2` run official HF snapshots with zero conversion.
+ *
+ *   NVFP4  packed [O, I/2] U8 (e2m1, low=even, high=odd), sc [O, I/16] F8_E4M3,
+ *          per-matrix scalar alpha = amax[e] / outer_scale_denominator.
+ *   MXFP8  w [O, I] F8_E4M3, es [O, I/32] U8 (ue8m0). */
+static inline float moe_e4m3(uint8_t b) {
+    uint32_t u = b & 0x7Fu, sgn = (uint32_t)(b & 0x80u) << 24;
+    if (u == 0x7Fu) return 0.f;                                 /* NaN -> 0 (corrupt-file guard) */
+    if (u < 8u) { float v = (float)u * (1.f / 512.f); return (b & 0x80u) ? -v : v; }
+    uint32_t bits = sgn | ((u << 20) + (120u << 23));
+    float f; memcpy(&f, &bits, 4); return f;
+}
+
+typedef struct { const uint8_t *sc; float alpha; } moe_nvfp4_aux;
+
+#if !defined(__AVX512F__)
+static void moe_rdeq_nvfp4(float *dst, const void *W, const void *aux, int64_t o, int I) {
+    const moe_nvfp4_aux *a = (const moe_nvfp4_aux*)aux;
+    const uint8_t *p = (const uint8_t*)W + o * (I / 2);
+    const uint8_t *s = a->sc + o * (I / 16);
+    const float alpha = a->alpha;
+    for (int b = 0; b < I / 16; b++) {
+        float bs = moe_e4m3(s[b]) * alpha;
+        const uint8_t *pb = p + b * 8;
+        float *d = dst + b * 16;
+        for (int c = 0; c < 8; c++) {
+            d[2 * c]     = moe_fp4_lut[pb[c] & 0xF] * bs;
+            d[2 * c + 1] = moe_fp4_lut[pb[c] >> 4]  * bs;
+        }
+    }
+}
+#endif
+
+static void matmul_nvfp4_k(float *y, const float *x, const uint8_t *packed, const uint8_t *sc,
+                           float alpha, int I, int O, int exact) {
+#if defined(__AVX512F__)
+    if (!exact && I % 32 == 0) {
+        const __m512 lut = _mm512_loadu_ps(moe_fp4_lut);
+        const __m128i m0f = _mm_set1_epi8(0x0F);
+        #pragma omp parallel for schedule(static) if(O >= 512)
+        for (int o = 0; o < O; o++) {
+            const uint8_t *p = packed + (int64_t)o * (I / 2);
+            const uint8_t *s = sc + (int64_t)o * (I / 16);
+            __m512 acc = _mm512_setzero_ps();
+            for (int c = 0, b = 0; c + 16 <= I / 2; c += 16, b += 2) {
+                __m128i by = _mm_loadu_si128((const __m128i*)(p + c));
+                __m128i lo = _mm_and_si128(by, m0f);
+                __m128i hi = _mm_and_si128(_mm_srli_epi16(by, 4), m0f);
+                __m128i il0 = _mm_unpacklo_epi8(lo, hi);        /* cols 2c..2c+15  (block b)   */
+                __m128i il1 = _mm_unpackhi_epi8(lo, hi);        /* cols 2c+16..+31 (block b+1) */
+                __m512 bs0 = _mm512_set1_ps(moe_e4m3(s[b])     * alpha);
+                __m512 bs1 = _mm512_set1_ps(moe_e4m3(s[b + 1]) * alpha);
+                __m512 f0  = _mm512_mul_ps(_mm512_permutexvar_ps(_mm512_cvtepu8_epi32(il0), lut), bs0);
+                __m512 f1  = _mm512_mul_ps(_mm512_permutexvar_ps(_mm512_cvtepu8_epi32(il1), lut), bs1);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + 2 * c),      f0, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + 2 * c + 16), f1, acc);
+            }
+            y[o] = _mm512_reduce_add_ps(acc);
+        }
+        return;
+    }
+#else
+    if (!exact && I % 16 == 0) {
+        moe_nvfp4_aux aux = { sc, alpha };
+        moe_gemm_lanes(y, x, 1, I, O, packed, moe_rdeq_nvfp4, &aux, NULL);
+        return;
+    }
+#endif
+    #pragma omp parallel for schedule(static) if(O >= 512)
+    for (int o = 0; o < O; o++) {
+        const uint8_t *p = packed + (int64_t)o * (I / 2);
+        const uint8_t *s = sc + (int64_t)o * (I / 16);
+        double acc = 0;
+        for (int c = 0; c < I / 2; c++) {
+            uint8_t by = p[c];
+            double bs = (double)moe_e4m3(s[(2 * c) / 16]) * (double)alpha;
+            acc += ((double)x[2 * c] * moe_fp4_lut[by & 0xF]
+                  + (double)x[2 * c + 1] * moe_fp4_lut[by >> 4]) * bs;
+        }
+        y[o] = (float)acc;
+    }
+}
+
+#if defined(__AVX512F__)
+static void moe_deq_nvfp4(float *dst, const void *W, const void *aux, int64_t o, int n, int I) {
+    const moe_nvfp4_aux *a = (const moe_nvfp4_aux*)aux;
+    const __m512 lut = _mm512_loadu_ps(moe_fp4_lut);
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const float alpha = a->alpha;
+    for (int r = 0; r < n; r++) {
+        const uint8_t *p = (const uint8_t*)W + (o + r) * (I / 2);
+        const uint8_t *s = a->sc + (o + r) * (I / 16);
+        float *d = dst + (int64_t)r * I;
+        for (int c = 0, b = 0; c < I / 2; c += 16, b += 2) {
+            __m128i by = _mm_loadu_si128((const __m128i*)(p + c));
+            __m128i lo = _mm_and_si128(by, m0f);
+            __m128i hi = _mm_and_si128(_mm_srli_epi16(by, 4), m0f);
+            __m512 bs0 = _mm512_set1_ps(moe_e4m3(s[b])     * alpha);
+            __m512 bs1 = _mm512_set1_ps(moe_e4m3(s[b + 1]) * alpha);
+            _mm512_storeu_ps(d + 2 * c,      _mm512_mul_ps(_mm512_permutexvar_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi)), lut), bs0));
+            _mm512_storeu_ps(d + 2 * c + 16, _mm512_mul_ps(_mm512_permutexvar_ps(_mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo, hi)), lut), bs1));
+        }
+    }
+}
+#endif
+
+static void matmul_nvfp4_kb(float *y, const float *x, const uint8_t *packed, const uint8_t *sc,
+                            float alpha, int S, int I, int O, int exact) {
+#if defined(__AVX512F__)
+    if (!exact && I % 32 == 0 && S > 1) {
+        moe_nvfp4_aux aux = { sc, alpha };
+        moe_gemm_tiled(y, x, S, I, O, packed, moe_deq_nvfp4, &aux, NULL);
+        return;
+    }
+#else
+    if (!exact && I % 16 == 0) {
+        moe_nvfp4_aux aux = { sc, alpha };
+        moe_gemm_lanes(y, x, S, I, O, packed, moe_rdeq_nvfp4, &aux, NULL);
+        return;
+    }
+#endif
+    for (int s = 0; s < S; s++)
+        matmul_nvfp4_k(y + (int64_t)s * O, x + (int64_t)s * I, packed, sc, alpha, I, O, exact);
+}
+
+/* MXFP8: w [O, I] F8_E4M3 + es [O, I/32] U8 (ue8m0). */
+#if defined(__AVX512F__)
+/* Branchless 16-lane OCP FP8 E4M3FN -> f32; bit-identical to moe_e4m3() for all 256 byte values. */
+static inline __m512 moe_e4m3_avx512(__m128i raw) {
+    __m512i b   = _mm512_cvtepu8_epi32(raw);
+    __m512i u   = _mm512_and_si512(b, _mm512_set1_epi32(0x7F));
+    __m512i sgn = _mm512_slli_epi32(_mm512_and_si512(b, _mm512_set1_epi32(0x80)), 24);
+    __m512i nrm = _mm512_add_epi32(_mm512_slli_epi32(u, 20), _mm512_set1_epi32(120 << 23));
+    __m512  sub = _mm512_mul_ps(_mm512_cvtepi32_ps(u), _mm512_set1_ps(1.f / 512.f));
+    __mmask16 k_sub = _mm512_cmplt_epu32_mask(u, _mm512_set1_epi32(8));
+    __mmask16 k_nan = _mm512_cmpeq_epi32_mask(u, _mm512_set1_epi32(0x7F));
+    __m512  mag = _mm512_mask_blend_ps(k_sub, _mm512_castsi512_ps(nrm), sub);
+    __m512  val = _mm512_castsi512_ps(_mm512_xor_si512(_mm512_castps_si512(mag), sgn));
+    return _mm512_mask_blend_ps(k_nan, val, _mm512_setzero_ps());
+}
+
+static void moe_deq_mxfp8(float *dst, const void *W, const void *aux, int64_t o, int n, int I) {
+    for (int r = 0; r < n; r++) {
+        const uint8_t *p = (const uint8_t*)W + (o + r) * I;
+        const uint8_t *e = (const uint8_t*)aux + (o + r) * (I / 32);
+        float *d = dst + (int64_t)r * I;
+        for (int b = 0; b < I / 32; b++) {
+            __m512 bs = _mm512_set1_ps(moe_ue8m0(e[b]));
+            _mm512_storeu_ps(d + b * 32,      _mm512_mul_ps(moe_e4m3_avx512(_mm_loadu_si128((const __m128i*)(p + b * 32))), bs));
+            _mm512_storeu_ps(d + b * 32 + 16, _mm512_mul_ps(moe_e4m3_avx512(_mm_loadu_si128((const __m128i*)(p + b * 32 + 16))), bs));
+        }
+    }
+}
+#else
+static void moe_rdeq_mxfp8(float *dst, const void *W, const void *aux, int64_t o, int I) {
+    const uint8_t *p = (const uint8_t*)W + o * I;
+    const uint8_t *e = (const uint8_t*)aux + o * (I / 32);
+    for (int b = 0; b < I / 32; b++) {
+        float bs = moe_ue8m0(e[b]);
+        const uint8_t *pb = p + b * 32;
+        float *d = dst + b * 32;
+        for (int i = 0; i < 32; i++) d[i] = moe_e4m3(pb[i]) * bs;
+    }
+}
+#endif
+
+static void matmul_mxfp8_k(float *y, const float *x, const uint8_t *w, const uint8_t *es,
+                           int I, int O, int exact) {
+#if defined(__AVX512F__)
+    if (!exact && I % 32 == 0) {
+        #pragma omp parallel for schedule(static) if(O >= 512)
+        for (int o = 0; o < O; o++) {
+            const uint8_t *p = w + (int64_t)o * I;
+            const uint8_t *e = es + (int64_t)o * (I / 32);
+            __m512 acc = _mm512_setzero_ps();
+            for (int b = 0; b < I / 32; b++) {
+                __m512 bs = _mm512_set1_ps(moe_ue8m0(e[b]));
+                __m512 f0 = _mm512_mul_ps(moe_e4m3_avx512(_mm_loadu_si128((const __m128i*)(p + b * 32))), bs);
+                __m512 f1 = _mm512_mul_ps(moe_e4m3_avx512(_mm_loadu_si128((const __m128i*)(p + b * 32 + 16))), bs);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + b * 32),      f0, acc);
+                acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + b * 32 + 16), f1, acc);
+            }
+            y[o] = _mm512_reduce_add_ps(acc);
+        }
+        return;
+    }
+#else
+    if (!exact && I % 32 == 0) {
+        moe_gemm_lanes(y, x, 1, I, O, w, moe_rdeq_mxfp8, es, NULL);
+        return;
+    }
+#endif
+    #pragma omp parallel for schedule(static) if(O >= 512)
+    for (int o = 0; o < O; o++) {
+        const uint8_t *p = w + (int64_t)o * I;
+        const uint8_t *e = es + (int64_t)o * (I / 32);
+        double acc = 0;
+        for (int b = 0; b < I / 32; b++) {
+            double bs = moe_ue8m0(e[b]);
+            double sb = 0;
+            for (int i = 0; i < 32; i++) sb += (double)x[b * 32 + i] * moe_e4m3(p[b * 32 + i]);
+            acc += sb * bs;
+        }
+        y[o] = (float)acc;
+    }
+}
+
+static void matmul_mxfp8_kb(float *y, const float *x, const uint8_t *w, const uint8_t *es,
+                            int S, int I, int O, int exact) {
+#if defined(__AVX512F__)
+    if (!exact && I % 32 == 0 && S > 1) {
+        moe_gemm_tiled(y, x, S, I, O, w, moe_deq_mxfp8, es, NULL);
+        return;
+    }
+#else
+    if (!exact && I % 32 == 0) {
+        moe_gemm_lanes(y, x, S, I, O, w, moe_rdeq_mxfp8, es, NULL);
+        return;
+    }
+#endif
+    for (int s = 0; s < S; s++)
+        matmul_mxfp8_k(y + (int64_t)s * O, x + (int64_t)s * I, w, es, I, O, exact);
+}
+
 #endif

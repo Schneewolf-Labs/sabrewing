@@ -53,8 +53,11 @@
 #define MAXL 128
 
 static int g_exact = 0;        /* double-accumulate GEMMs: the oracle contract */
+static int g_idot = 0;         /* INK2_IDOT=1: int8-act VNNI for int4/int4-g64 experts */
 static int g_prof = 0;
 static double g_t_attn, g_t_moe, g_t_res, g_t_conv;
+
+enum { XF_F32 = 0, XF_Q4 = 1, XF_Q4G64 = 2, XF_NVFP4 = 3, XF_MXFP8 = 4 };
 
 /* ---------- config ---------- */
 typedef struct {
@@ -103,9 +106,12 @@ typedef struct {
     float *mq;                            /* attn_res.mlp_queries.i: [D] */
     float *lg_down[4], *lg_fgt[4], *lg_gain[4];  /* loop message gates: attn, k, v, mlp */
     float *router, *rbias;                /* [E, D], [E] */
-    float *e_gu, *e_dn;                   /* f32 experts: [E, 2I, D] (gate then up), [E, D, I] */
-    uint8_t *q_gu, *q_dn;                 /* int4 container: [E*2I, D/2], [E*D, I/2] */
-    float *s_gu, *s_dn;                   /* per-row int4 scales: [E*2I], [E*D] */
+    int xfmt;                             /* XF_F32 / XF_Q4 / XF_Q4G64 / XF_NVFP4 / XF_MXFP8 */
+    float *e_gu, *e_dn;                   /* XF_F32: [E, 2I, D] (gate then up), [E, D, I] */
+    uint8_t *q_gu, *q_dn;                 /* packed/fp8 weights: [E*2I, D/2|D], [E*D, I/2|I] */
+    float *s_gu, *s_dn;                   /* XF_Q4: [E*2I]/[E*D]; XF_Q4G64: [E*2I, D/64]/[E*D, I/64] */
+    uint8_t *bs_gu, *bs_dn;               /* XF_NVFP4: F8_E4M3 [..., /16]; XF_MXFP8: U8 ue8m0 [..., /32] */
+    float *al_gu, *al_dn;                 /* XF_NVFP4: per-expert amax[e] / outer_scale_denominator */
 } Layer;
 
 typedef struct {
@@ -116,7 +122,7 @@ typedef struct {
     float *embed_norm, *final_norm;
     float *out_query;                     /* [D] */
     float *loopq;                         /* [loop_e - loop_s][4][D]: q, k, v, mlp */
-    int xq;                               /* 1 = int4 routed-expert container */
+    int xq_mask;                          /* bitmask of (1 << L[i].xfmt) across layers */
 } Model;
 
 /* Per-state-layer KV and short-conv state. Sliding layers keep a fixed ring of
@@ -374,60 +380,136 @@ static inline const float *wt_row(Wt w, int64_t off, float *tmp, int n) {
     return tmp;
 }
 
+static uint8_t *load_raw_u8(Model *m, const char *name, int want_dtype, int64_t want_bytes) {
+    st_tensor *t = st_find(&m->S, name);
+    if (!t || (want_dtype >= 0 && t->dtype != want_dtype) || t->nbytes != want_bytes) {
+        fprintf(stderr, "%s: missing or unexpected dtype/size (got dt=%d nb=%lld, want dt=%d nb=%lld)\n",
+                name, t ? t->dtype : -1, t ? (long long)t->nbytes : -1LL, want_dtype, (long long)want_bytes);
+        exit(1);
+    }
+    uint8_t *p = malloc((size_t)want_bytes);
+    if (!p) { fprintf(stderr, "OOM for %s\n", name); exit(1); }
+    st_read_raw(&m->S, name, p, 1);
+    return p;
+}
+
+static void deinterleave_bytes(const uint8_t *src, uint8_t *dst, int E, int I, int64_t row_bytes) {
+    for (int e = 0; e < E; e++) {
+        const uint8_t *se = src + (int64_t)e * 2 * I * row_bytes;
+        uint8_t *de = dst + (int64_t)e * 2 * I * row_bytes;
+        for (int r = 0; r < I; r++) {
+            memcpy(de + (int64_t)r * row_bytes,       se + (int64_t)(2 * r) * row_bytes,     (size_t)row_bytes);
+            memcpy(de + (int64_t)(I + r) * row_bytes, se + (int64_t)(2 * r + 1) * row_bytes, (size_t)row_bytes);
+        }
+    }
+}
+
 static void load_experts(Model *m, Layer *L, int i) {
     Cfg *c = &m->c;
     const int E = c->E, I = c->moe_I, D = c->D;
-    char nm[256];
+    char nm[256], nms[256];
     snprintf(nm, sizeof(nm), "model.llm.layers.%d.mlp.experts.gate_up_proj", i);
     st_tensor *t = st_find(&m->S, nm);
-    if (t && t->dtype == 3) {                       /* int4 container (U8 + .qs) */
-        m->xq = 1;
+    if (t && t->dtype == 3) {                       /* int4 container: per-row OR planar g64 */
         if (D % 2 != 0 || I % 2 != 0) { fprintf(stderr, "int4 requires even D and I\n"); exit(1); }
-        if (t->nbytes != (int64_t)E * 2 * I * (D / 2)) { fprintf(stderr, "%s: wrong size\n", nm); exit(1); }
-        L->q_gu = malloc((size_t)t->nbytes);
-        if (!L->q_gu) { fprintf(stderr, "OOM for %s\n", nm); exit(1); }
-        st_read_raw(&m->S, nm, L->q_gu, 1);
-        snprintf(nm, sizeof(nm), "model.llm.layers.%d.mlp.experts.gate_up_proj.qs", i);
-        L->s_gu = load_f(m, nm, (int64_t)E * 2 * I);
-        snprintf(nm, sizeof(nm), "model.llm.layers.%d.mlp.experts.down_proj", i);
-        st_tensor *td = st_find(&m->S, nm);
-        if (!td || td->dtype != 3 || td->nbytes != (int64_t)E * D * (I / 2)) {
-            fprintf(stderr, "%s: missing or wrong size\n", nm); exit(1);
+        L->q_gu = load_raw_u8(m, nm, 3, (int64_t)E * 2 * I * (D / 2));
+        snprintf(nms, sizeof(nms), "model.llm.layers.%d.mlp.experts.gate_up_proj.qs", i);
+        st_tensor *qt = st_find(&m->S, nms);
+        if (!qt) { fprintf(stderr, "missing tensor %s\n", nms); exit(1); }
+        if (qt->ndim == 3 && D % 64 == 0 && I % 64 == 0 && qt->numel == (int64_t)E * 2 * I * (D / 64)) {
+            L->xfmt = XF_Q4G64;
+            L->s_gu = load_f(m, nms, (int64_t)E * 2 * I * (D / 64));
+        } else if (qt->ndim != 3 && qt->numel == (int64_t)E * 2 * I) {
+            L->xfmt = XF_Q4;
+            L->s_gu = load_f(m, nms, (int64_t)E * 2 * I);
+        } else {
+            fprintf(stderr, "%s: unexpected shape/count (ndim=%d numel=%lld; expected 2D %lld per-row or 3D %lld g64)\n",
+                    nms, qt->ndim, (long long)qt->numel, (long long)E * 2 * I, (long long)E * 2 * I * (D / 64));
+            exit(1);
         }
-        L->q_dn = malloc((size_t)td->nbytes);
-        if (!L->q_dn) { fprintf(stderr, "OOM for %s\n", nm); exit(1); }
-        st_read_raw(&m->S, nm, L->q_dn, 1);
-        snprintf(nm, sizeof(nm), "model.llm.layers.%d.mlp.experts.down_proj.qs", i);
-        L->s_dn = load_f(m, nm, (int64_t)E * D);
+        snprintf(nm, sizeof(nm), "model.llm.layers.%d.mlp.experts.down_proj", i);
+        L->q_dn = load_raw_u8(m, nm, 3, (int64_t)E * D * (I / 2));
+        snprintf(nms, sizeof(nms), "model.llm.layers.%d.mlp.experts.down_proj.qs", i);
+        L->s_dn = load_f(m, nms, L->xfmt == XF_Q4G64 ? (int64_t)E * D * (I / 64) : (int64_t)E * D);
+        m->xq_mask |= 1 << L->xfmt;
         return;
     }
     if (t) {                                        /* converted f32/bf16 container (gate then up) */
+        L->xfmt = XF_F32;
         L->e_gu = load_f(m, nm, (int64_t)E * 2 * I * D);
         snprintf(nm, sizeof(nm), "model.llm.layers.%d.mlp.experts.down_proj", i);
         L->e_dn = load_f(m, nm, (int64_t)E * D * I);
+        m->xq_mask |= 1 << XF_F32;
         return;
     }
-    /* raw HF save_pretrained / unquantized checkpoint: w13_weight (interleaved even=gate, odd=up) + w2_weight */
+    /* Official HF checkpoint: w13_weight (interleaved even=gate, odd=up) + w2_weight */
     snprintf(nm, sizeof(nm), "model.llm.layers.%d.mlp.experts.w13_weight", i);
     st_tensor *tw = st_find(&m->S, nm);
     if (!tw) { fprintf(stderr, "missing experts for layer %d\n", i); exit(1); }
-    if (tw->dtype == 3 || tw->dtype == 4) {
-        fprintf(stderr, "layer %d: %s is quantized (NVFP4/MXFP8); convert first with tools/convert_inkling2_int4.py\n", i, nm);
-        exit(1);
+    if (tw->dtype == 3) {                           /* native NVFP4: U8 + F8_E4M3 block-16 scales + amax/den */
+        if (D % 16 != 0 || I % 16 != 0) { fprintf(stderr, "NVFP4 requires D and I multiples of 16\n"); exit(1); }
+        L->xfmt = XF_NVFP4;
+        uint8_t *raw_w = load_raw_u8(m, nm, 3, (int64_t)E * 2 * I * (D / 2));
+        L->q_gu = malloc((size_t)E * 2 * I * (D / 2));
+        if (!L->q_gu) { fprintf(stderr, "OOM for %s\n", nm); exit(1); }
+        deinterleave_bytes(raw_w, L->q_gu, E, I, D / 2);
+        free(raw_w);
+        snprintf(nms, sizeof(nms), "model.llm.layers.%d.mlp.experts.w13_weight_scale", i);
+        uint8_t *raw_s = load_raw_u8(m, nms, 5, (int64_t)E * 2 * I * (D / 16));
+        L->bs_gu = malloc((size_t)E * 2 * I * (D / 16));
+        if (!L->bs_gu) { fprintf(stderr, "OOM for %s\n", nms); exit(1); }
+        deinterleave_bytes(raw_s, L->bs_gu, E, I, D / 16);
+        free(raw_s);
+        snprintf(nms, sizeof(nms), "model.llm.layers.%d.mlp.experts.w13_weight_amax", i);
+        L->al_gu = load_f(m, nms, E);
+        snprintf(nms, sizeof(nms), "model.llm.layers.%d.mlp.experts.w13_weight_outer_scale_denominator", i);
+        float *den1 = load_f(m, nms, 1);
+        for (int e = 0; e < E; e++) L->al_gu[e] = (float)((double)L->al_gu[e] / (double)den1[0]);
+        free(den1);
+
+        snprintf(nm, sizeof(nm), "model.llm.layers.%d.mlp.experts.w2_weight", i);
+        L->q_dn = load_raw_u8(m, nm, 3, (int64_t)E * D * (I / 2));
+        snprintf(nms, sizeof(nms), "model.llm.layers.%d.mlp.experts.w2_weight_scale", i);
+        L->bs_dn = load_raw_u8(m, nms, 5, (int64_t)E * D * (I / 16));
+        snprintf(nms, sizeof(nms), "model.llm.layers.%d.mlp.experts.w2_weight_amax", i);
+        L->al_dn = load_f(m, nms, E);
+        snprintf(nms, sizeof(nms), "model.llm.layers.%d.mlp.experts.w2_weight_outer_scale_denominator", i);
+        float *den2 = load_f(m, nms, 1);
+        for (int e = 0; e < E; e++) L->al_dn[e] = (float)((double)L->al_dn[e] / (double)den2[0]);
+        free(den2);
+        m->xq_mask |= 1 << XF_NVFP4;
+        return;
     }
+    if (tw->dtype == 5) {                           /* native MXFP8: F8_E4M3 + U8 ue8m0 block-32 scales */
+        if (D % 32 != 0 || I % 32 != 0) { fprintf(stderr, "MXFP8 requires D and I multiples of 32\n"); exit(1); }
+        L->xfmt = XF_MXFP8;
+        uint8_t *raw_w = load_raw_u8(m, nm, 5, (int64_t)E * 2 * I * D);
+        L->q_gu = malloc((size_t)E * 2 * I * D);
+        if (!L->q_gu) { fprintf(stderr, "OOM for %s\n", nm); exit(1); }
+        deinterleave_bytes(raw_w, L->q_gu, E, I, D);
+        free(raw_w);
+        snprintf(nms, sizeof(nms), "model.llm.layers.%d.mlp.experts.w13_weight_scale", i);
+        uint8_t *raw_s = load_raw_u8(m, nms, 3, (int64_t)E * 2 * I * (D / 32));
+        L->bs_gu = malloc((size_t)E * 2 * I * (D / 32));
+        if (!L->bs_gu) { fprintf(stderr, "OOM for %s\n", nms); exit(1); }
+        deinterleave_bytes(raw_s, L->bs_gu, E, I, D / 32);
+        free(raw_s);
+
+        snprintf(nm, sizeof(nm), "model.llm.layers.%d.mlp.experts.w2_weight", i);
+        L->q_dn = load_raw_u8(m, nm, 5, (int64_t)E * D * I);
+        snprintf(nms, sizeof(nms), "model.llm.layers.%d.mlp.experts.w2_weight_scale", i);
+        L->bs_dn = load_raw_u8(m, nms, 3, (int64_t)E * D * (I / 32));
+        m->xq_mask |= 1 << XF_MXFP8;
+        return;
+    }
+    L->xfmt = XF_F32;
     float *raw = load_f(m, nm, (int64_t)E * 2 * I * D);
     L->e_gu = falloc((int64_t)E * 2 * I * D);
-    for (int e = 0; e < E; e++) {
-        const float *src = raw + (int64_t)e * 2 * I * D;
-        float *dst = L->e_gu + (int64_t)e * 2 * I * D;
-        for (int r = 0; r < I; r++) {
-            memcpy(dst + (int64_t)r * D,       src + (int64_t)(2 * r) * D,     (size_t)D * sizeof(float));
-            memcpy(dst + (int64_t)(I + r) * D, src + (int64_t)(2 * r + 1) * D, (size_t)D * sizeof(float));
-        }
-    }
+    deinterleave_bytes((const uint8_t*)raw, (uint8_t*)L->e_gu, E, I, (int64_t)D * sizeof(float));
     free(raw);
     snprintf(nm, sizeof(nm), "model.llm.layers.%d.mlp.experts.w2_weight", i);
     L->e_dn = load_f(m, nm, (int64_t)E * D * I);
+    m->xq_mask |= 1 << XF_F32;
 }
 
 static void model_load(Model *m, const char *dir) {
@@ -854,21 +936,54 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
         const int *r = rows + start[e];
         for (int j = 0; j < ne; j++)
             memcpy(xg + (int64_t)j * D, x + (int64_t)(r[j] / K) * D, (size_t)D * sizeof(float));
-        if (m->xq)
+        const int qmode = g_idot ? MOE_Q4_IDOT : MOE_Q4_F32;
+        switch (L->xfmt) {
+        case XF_Q4:
             matmul_q4_kb(h, xg, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->s_gu + (int64_t)e * 2 * I,
-                         ne, D, 2 * I, MOE_Q4_F32, g_exact);
-        else
+                         ne, D, 2 * I, qmode, g_exact);
+            break;
+        case XF_Q4G64:
+            matmul_q4g64_kb(h, xg, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->s_gu + (int64_t)e * 2 * I * (D / 64),
+                            ne, D, 2 * I, qmode, g_exact);
+            break;
+        case XF_NVFP4:
+            matmul_nvfp4_kb(h, xg, L->q_gu + (int64_t)e * 2 * I * (D / 2), L->bs_gu + (int64_t)e * 2 * I * (D / 16),
+                            L->al_gu[e], ne, D, 2 * I, g_exact);
+            break;
+        case XF_MXFP8:
+            matmul_mxfp8_kb(h, xg, L->q_gu + (int64_t)e * 2 * I * D, L->bs_gu + (int64_t)e * 2 * I * (D / 32),
+                            ne, D, 2 * I, g_exact);
+            break;
+        default:
             matmul_f32(h, xg, L->e_gu + (int64_t)e * 2 * I * D, ne, D, 2 * I, g_exact);
+            break;
+        }
         for (int j = 0; j < ne; j++) {
             float *g = h + (int64_t)j * 2 * I, *u = g + I, *a = h + (int64_t)j * I;
             ink2_glu(c, g, u, I);
             if (a != g) memmove(a, g, (size_t)I * sizeof(float));
         }
-        if (m->xq)
+        switch (L->xfmt) {
+        case XF_Q4:
             matmul_q4_kb(yg, h, L->q_dn + (int64_t)e * D * (I / 2), L->s_dn + (int64_t)e * D,
-                         ne, I, D, MOE_Q4_F32, g_exact);
-        else
+                         ne, I, D, qmode, g_exact);
+            break;
+        case XF_Q4G64:
+            matmul_q4g64_kb(yg, h, L->q_dn + (int64_t)e * D * (I / 2), L->s_dn + (int64_t)e * D * (I / 64),
+                            ne, I, D, qmode, g_exact);
+            break;
+        case XF_NVFP4:
+            matmul_nvfp4_kb(yg, h, L->q_dn + (int64_t)e * D * (I / 2), L->bs_dn + (int64_t)e * D * (I / 16),
+                            L->al_dn[e], ne, I, D, g_exact);
+            break;
+        case XF_MXFP8:
+            matmul_mxfp8_kb(yg, h, L->q_dn + (int64_t)e * D * I, L->bs_dn + (int64_t)e * D * (I / 32),
+                            ne, I, D, g_exact);
+            break;
+        default:
             matmul_f32(yg, h, L->e_dn + (int64_t)e * D * I, ne, I, D, g_exact);
+            break;
+        }
         for (int j = 0; j < ne; j++) {
             float *o = out + (int64_t)(r[j] / K) * D, wt = w[r[j]];
             const float *y = yg + (int64_t)j * D;
@@ -1236,6 +1351,7 @@ int main(int argc, char **argv) {
     const char *snap = getenv("SNAP");
     if (!snap) { fprintf(stderr, "set SNAP=<snapshot directory>\n"); return 1; }
     if (getenv("EXACT")) g_exact = 1;
+    if (getenv("INK2_IDOT")) g_idot = 1;
     if (getenv("INK2_PROF")) g_prof = 1;
     const char *ref = NULL, *pfile = NULL, *prompt = NULL;
     int n_gen = 64;
@@ -1254,9 +1370,13 @@ int main(int argc, char **argv) {
     model_load(&m, snap);
     int nloc = 0;
     for (int i = 0; i < m.c.n_layers; i++) nloc += m.c.local[i];
+    char xtag[64] = "";
+    static const char *const xfn[5] = { "f32", "int4", "int4-g64", "nvfp4", "mxfp8" };
+    for (int f = 1; f < 5; f++)
+        if (m.xq_mask & (1 << f)) { strcat(xtag, xtag[0] ? "+" : " "); strcat(xtag, xfn[f]); }
     fprintf(stderr, "[inkling2] %d layers (%d local, %d global), loop %d..%d x%d (%d state), %d experts (top-%d)%s, loaded in %.1fs (rss %.1f GB)\n",
             m.c.n_layers, nloc, m.c.n_layers - nloc, m.c.loop_s, m.c.loop_e, m.c.loop_p, m.c.n_state,
-            m.c.E, m.c.K, m.xq ? " int4" : "", now_s() - t0, rss_gb());
+            m.c.E, m.c.K, xtag, now_s() - t0, rss_gb());
     if (ref) { g_exact = 1; return run_oracle(&m, ref); }
 
     char tkp[1024]; snprintf(tkp, sizeof(tkp), "%s/tokenizer.json", snap);

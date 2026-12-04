@@ -79,7 +79,7 @@ def main():
         qk_l2_clip_threshold=2.0,       # low, so the L2 clips bind
         rel_l2_clip_threshold=1.0,
         n_layers_per_attn_res_block=3,  # blocks at 0, 3, 6, 9 (two inside the loop)
-        moe_intermediate_size=32,
+        moe_intermediate_size=64,
         n_routed_experts=8,
         num_experts_per_tok=2,
         route_scale=2.0,
