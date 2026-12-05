@@ -811,11 +811,59 @@ static void state_reserve(const Model *m, State *s, int need) {
 }
 
 static void state_free(const Model *m, State *s) {
+    if (!s->l) { s->len = 0; return; }
     for (int v = 0; v < m->c.n_state; v++) {
         free(s->l[v].K); free(s->l[v].V);
         for (int b = 0; b < 4; b++) free(s->l[v].cs[b]);
     }
     free(s->l); s->l = NULL; s->len = 0;
+}
+
+static void state_clone(const Model *m, State *dst, const State *src) {
+    const Cfg *c = &m->c;
+    const int P = c->conv_k - 1;
+    dst->l = calloc((size_t)c->n_state, sizeof(LState));
+    if (!dst->l) { fprintf(stderr, "OOM state\n"); exit(1); }
+    dst->len = src->len;
+    for (int v = 0; v < c->n_state; v++) {
+        const int KV = L_KV(c, v), hd = L_HD(c, v), kvdim = KV * hd;
+        dst->l[v].cs[0] = falloc((int64_t)kvdim * P);
+        dst->l[v].cs[1] = falloc((int64_t)kvdim * P);
+        dst->l[v].cs[2] = falloc((int64_t)c->D * P);
+        dst->l[v].cs[3] = falloc((int64_t)c->D * P);
+        memcpy(dst->l[v].cs[0], src->l[v].cs[0], (size_t)kvdim * P * sizeof(float));
+        memcpy(dst->l[v].cs[1], src->l[v].cs[1], (size_t)kvdim * P * sizeof(float));
+        memcpy(dst->l[v].cs[2], src->l[v].cs[2], (size_t)c->D * P * sizeof(float));
+        memcpy(dst->l[v].cs[3], src->l[v].cs[3], (size_t)c->D * P * sizeof(float));
+        if (c->local[v]) {
+            const int cap = c->window;
+            dst->l[v].cap = cap;
+            if (src->len >= cap) {
+                dst->l[v].K = falloc((int64_t)KV * cap * hd);
+                dst->l[v].V = falloc((int64_t)KV * cap * hd);
+                memcpy(dst->l[v].K, src->l[v].K, (size_t)KV * cap * hd * sizeof(float));
+                memcpy(dst->l[v].V, src->l[v].V, (size_t)KV * cap * hd * sizeof(float));
+            } else {
+                dst->l[v].K = fzalloc((int64_t)KV * cap * hd);
+                dst->l[v].V = fzalloc((int64_t)KV * cap * hd);
+                if (src->len > 0) {
+                    for (int h = 0; h < KV; h++) {
+                        memcpy(dst->l[v].K + (int64_t)h * cap * hd, src->l[v].K + (int64_t)h * cap * hd, (size_t)src->len * hd * sizeof(float));
+                        memcpy(dst->l[v].V + (int64_t)h * cap * hd, src->l[v].V + (int64_t)h * cap * hd, (size_t)src->len * hd * sizeof(float));
+                    }
+                }
+            }
+        } else if (src->len > 0) {
+            const int cap = src->len, scap = src->l[v].cap;
+            dst->l[v].cap = cap;
+            dst->l[v].K = falloc((int64_t)KV * cap * hd);
+            dst->l[v].V = falloc((int64_t)KV * cap * hd);
+            for (int h = 0; h < KV; h++) {
+                memcpy(dst->l[v].K + (int64_t)h * cap * hd, src->l[v].K + (int64_t)h * scap * hd, (size_t)cap * hd * sizeof(float));
+                memcpy(dst->l[v].V + (int64_t)h * cap * hd, src->l[v].V + (int64_t)h * scap * hd, (size_t)cap * hd * sizeof(float));
+            }
+        }
+    }
 }
 
 /* ---------- short convolutions ---------- */
@@ -2051,23 +2099,25 @@ static void forward(const Model *m, State *s, const int *ids, int S, int pos0, f
     }
     for (int i = le; i < L; i++) run_layer(m, s, i, i, x, S, pos0, blocks, &B, maxb, NULL, &w);
 
-    float *outs[1] = { w.hq };
-    attn_res(c, m->out_query, 1, blocks, B, x, S, outs);
-    memcpy(x, w.hq, (size_t)SD * sizeof(float));
-
     if (pos0 + S > s->len) s->len = pos0 + S;
 
-    double th = g_prof ? now_s() : 0.0;
-    if (logits_all) {
-        for (int t = 0; t < S; t++) rmsnorm_row(w.nq + (int64_t)t * D, x + (int64_t)t * D, m->final_norm, D, c->eps);
-        mmw(logits, w.nq, m->lm_head, S, D, V);
-        ink2_head_post(c, logits, (int64_t)S * V);
-    } else {
-        rmsnorm_row(w.nq, x + (int64_t)(S - 1) * D, m->final_norm, D, c->eps);
-        mmw(logits, w.nq, m->lm_head, 1, D, V);
-        ink2_head_post(c, logits, V);
+    if (logits) {
+        float *outs[1] = { w.hq };
+        attn_res(c, m->out_query, 1, blocks, B, x, S, outs);
+        memcpy(x, w.hq, (size_t)SD * sizeof(float));
+
+        double th = g_prof ? now_s() : 0.0;
+        if (logits_all) {
+            for (int t = 0; t < S; t++) rmsnorm_row(w.nq + (int64_t)t * D, x + (int64_t)t * D, m->final_norm, D, c->eps);
+            mmw(logits, w.nq, m->lm_head, S, D, V);
+            ink2_head_post(c, logits, (int64_t)S * V);
+        } else {
+            rmsnorm_row(w.nq, x + (int64_t)(S - 1) * D, m->final_norm, D, c->eps);
+            mmw(logits, w.nq, m->lm_head, 1, D, V);
+            ink2_head_post(c, logits, V);
+        }
+        if (g_prof) g_t_head += now_s() - th;
     }
-    if (g_prof) g_t_head += now_s() - th;
 
     for (int b = 0; b < B; b++) free(blocks[b]);
     free(blocks); free(prevb); free(x);
@@ -2190,6 +2240,27 @@ static int is_eos(const Cfg *c, int t) {
     return 0;
 }
 
+/* Chunked prefill: keeps every chunk <= 768 (within moe_y's <= 1024 parallel-expert
+ * AVX-512 vdpbf16ps path and bounded O(512) scratch RAM), skips intermediate lm_head
+ * work, and polls CANCEL between chunks when cancel_id != NULL. Returns 1 if cancelled. */
+#define INK2_PF_CHUNK 512
+static int forward_chunked(const Model *m, State *s, const int *ids, int S, int pos0,
+                           float *logits, const char *cancel_id) {
+    for (int off = 0; off < S; ) {
+        int rem = S - off;
+        int ch = rem <= INK2_PF_CHUNK + INK2_PF_CHUNK / 2 ? rem : INK2_PF_CHUNK;
+        int last = (off + ch == S);
+        forward(m, s, ids + off, ch, pos0 + off, last ? logits : NULL, 0);
+        off += ch;
+        if (!last && cancel_id) {
+            while (stdin_readable()) {
+                if (serve_read_cmd(cancel_id) != 0) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static void generate(const Model *m, Tok *T, const char *text, int n_gen, float temp, float top_p) {
     const Cfg *c = &m->c;
     const int V = c->unpad_vocab;
@@ -2200,7 +2271,7 @@ static void generate(const Model *m, Tok *T, const char *text, int n_gen, float 
     float *lg = falloc(V);
     if (g_prof) prof_reset();
     double t0 = now_s();
-    forward(m, &s, ids, np, 0, lg, 0);
+    forward_chunked(m, &s, ids, np, 0, lg, NULL);
     double pre = now_s() - t0;
     fprintf(stderr, "[inkling2] prefill %d tok in %.2fs (%.1f tok/s)\n", np, pre, pre > 0 ? np / pre : 0.0);
     if (g_prof) { prof_print("prefill"); prof_reset(); }
@@ -2223,18 +2294,107 @@ static void generate(const Model *m, Tok *T, const char *text, int n_gen, float 
     state_free(m, &s); free(lg); free(ids);
 }
 
-static void serve_one(const Model *m, Tok *T, SReq *q) {
+/* 3-slot prefix cache for serve():
+ *   PC_SYS    — static system+tools prefix ending before the first <|message_user|>
+ *   PC_PROMPT — post-prefill state of the previous request (survives stripped thinking
+ *               or re-serialized tool-call JSON on the next turn)
+ *   PC_TURN   — post-decode state of the previous request (pure-extension fast path)
+ * Every slot stores the exact token sequence and final logits; reuse is allowed only on
+ * an exact prefix match (sconv and SWA ring buffers cannot be rewound arbitrarily). */
+enum { PC_SYS = 0, PC_PROMPT = 1, PC_TURN = 2, PC_SLOTS = 3 };
+typedef struct { State st; int *ids; float *lg; int len; } PCSlot;
+typedef struct { PCSlot s[PC_SLOTS]; int enabled; int user_tok; } PrefixCache;
+
+static void pc_slot_free(const Model *m, PCSlot *p) {
+    state_free(m, &p->st);
+    free(p->ids); p->ids = NULL;
+    free(p->lg);  p->lg = NULL;
+    p->len = 0;
+}
+
+static void pc_slot_save(const Model *m, PCSlot *p, const State *st, const int *ids, int len, const float *lg) {
+    pc_slot_free(m, p);
+    if (len <= 0) return;
+    state_clone(m, &p->st, st);
+    p->ids = malloc((size_t)len * sizeof(int));
+    if (!p->ids) { fprintf(stderr, "OOM cache ids\n"); exit(1); }
+    memcpy(p->ids, ids, (size_t)len * sizeof(int));
+    p->lg = falloc(m->c.unpad_vocab);
+    memcpy(p->lg, lg, (size_t)m->c.unpad_vocab * sizeof(float));
+    p->len = len;
+}
+
+static void pc_slot_take(const Model *m, PCSlot *p, State *st, int *ids, int len, float *lg) {
+    pc_slot_free(m, p);
+    if (len <= 0) { state_free(m, st); free(ids); free(lg); return; }
+    p->st = *st; st->l = NULL; st->len = 0;
+    p->ids = ids;
+    p->lg = lg;
+    p->len = len;
+}
+
+static int pc_match(const PrefixCache *pc, const int *ids, int np) {
+    if (!pc->enabled) return -1;
+    int best = -1, best_len = 0;
+    for (int k = 0; k < PC_SLOTS; k++) {
+        int l = pc->s[k].len;
+        if (l > best_len && l <= np && memcmp(pc->s[k].ids, ids, (size_t)l * sizeof(int)) == 0) {
+            best = k;
+            best_len = l;
+        }
+    }
+    return best;
+}
+
+static void serve_one(const Model *m, Tok *T, PrefixCache *pc, SReq *q) {
     const Cfg *c = &m->c;
     const int V = c->unpad_vocab;
     int cap = q->plen + 16, *ids = malloc((size_t)cap * sizeof(int));
+    if (!ids) { fprintf(stderr, "OOM ids\n"); exit(1); }
     int np = tok_encode(T, q->payload, q->plen, ids, cap);
     const char *bad = np <= 0 ? "empty prompt" : serve_fit(np, &q->max_tok, c->ctx_max);
     if (bad) { printf("ERROR %s %s\n", q->id, bad); fflush(stdout); free(ids); return; }
-    State s; state_init(m, &s);
-    float *lg = falloc(V);
+    int *hist = malloc((size_t)(np + q->max_tok) * sizeof(int));
+    if (!hist) { fprintf(stderr, "OOM hist\n"); exit(1); }
+    memcpy(hist, ids, (size_t)np * sizeof(int));
+    free(ids);
+
     double t0 = now_s();
-    forward(m, &s, ids, np, 0, lg, 0);
-    int gen = 0, limited = 1, cancelled = 0;
+    int best = pc_match(pc, hist, np);
+    int reuse = best >= 0 ? pc->s[best].len : 0;
+    State s = { NULL, 0 };
+    float *lg = falloc(V);
+    if (best >= 0) {
+        state_clone(m, &s, &pc->s[best].st);
+        if (reuse == np) memcpy(lg, pc->s[best].lg, (size_t)V * sizeof(float));
+    } else {
+        state_init(m, &s);
+    }
+
+    int sys_end = 0;
+    if (pc->enabled && pc->user_tok >= 0) {
+        for (int k = 0; k < np; k++) {
+            if (hist[k] == pc->user_tok) { sys_end = k; break; }
+        }
+    }
+    int cancelled = 0;
+    if (reuse < np) {
+        if (pc->enabled && sys_end >= 32 && sys_end < np && reuse < sys_end) {
+            cancelled = forward_chunked(m, &s, hist + reuse, sys_end - reuse, reuse, lg, q->id);
+            if (!cancelled) {
+                pc_slot_save(m, &pc->s[PC_SYS], &s, hist, sys_end, lg);
+                cancelled = forward_chunked(m, &s, hist + sys_end, np - sys_end, sys_end, lg, q->id);
+            }
+        } else {
+            cancelled = forward_chunked(m, &s, hist + reuse, np - reuse, reuse, lg, q->id);
+        }
+    }
+    if (!cancelled && pc->enabled && !(best == PC_PROMPT && reuse == np)) {
+        pc_slot_save(m, &pc->s[PC_PROMPT], &s, hist, np, lg);
+    }
+    double t1 = now_s(), t_pf = t1 - t0;
+
+    int gen = 0, limited = cancelled ? 0 : 1, hist_len = np;
     for (int i = 0; i < q->max_tok && !cancelled; i++) {
         int tk = q->temp > 0 ? sample_logits(lg, V, q->temp, q->top_p) : argmax_v(lg, V);
         if (is_eos(c, tk)) { limited = 0; break; }
@@ -2245,19 +2405,38 @@ static void serve_one(const Model *m, Tok *T, SReq *q) {
         printf("\n"); fflush(stdout);
         gen++;
         while (stdin_readable()) { int r = serve_read_cmd(q->id); if (r != 0) { cancelled = 1; limited = 0; break; } }
-        if (i + 1 < q->max_tok && !cancelled) forward(m, &s, &tk, 1, np + i, lg, 0);
+        if (i + 1 < q->max_tok && !cancelled) {
+            forward(m, &s, &tk, 1, np + i, lg, 0);
+            hist[hist_len++] = tk;
+        }
     }
-    double dt = now_s() - t0;
+    double t_end = now_s(), t_dec = t_end - t1, dt = t_end - t0;
     printf("DONE %s STAT %d %.3f %.1f %.2f %d %d\n",
            q->id, gen, dt > 0 ? gen / dt : 0.0, 100.0, rss_gb(), np, limited);
     fflush(stdout);
-    state_free(m, &s); free(lg); free(ids);
+    fprintf(stderr, "[inkling2] %s: reuse %d/%d tok, prefill %d in %.2fs, gen %d in %.2fs (%.2f tok/s), rss %.1f GB\n",
+            q->id, reuse, np, np - reuse, t_pf, gen, t_dec, gen > 0 && t_dec > 0 ? gen / t_dec : 0.0, rss_gb());
+
+    if (pc->enabled && hist_len > np) {
+        pc_slot_take(m, &pc->s[PC_TURN], &s, hist, hist_len, lg);
+    } else {
+        state_free(m, &s); free(hist); free(lg);
+    }
 }
 
 static int serve(const Model *m, Tok *T) {
     setvbuf(stdin, NULL, _IONBF, 0);
     const char *sd = getenv("SEED");
     g_rng ^= sd ? (uint64_t)strtoull(sd, NULL, 10) : (uint64_t)time(NULL) * 2654435761u;
+    PrefixCache pc;
+    memset(&pc, 0, sizeof(pc));
+    const char *pce = getenv("INK2_PREFIX_CACHE");
+    pc.enabled = (!pce || strcmp(pce, "0") != 0);
+    pc.user_tok = -1;
+    if (pc.enabled) {
+        int ut[4];
+        if (tok_encode(T, "<|message_user|>", 16, ut, 4) == 1) pc.user_tok = ut[0];
+    }
     fputs("\x01\x01READY\x01\x01\n", stdout);
     printf("STAT 0 0.0 0.0 %.2f 0 0\n", rss_gb());
     fflush(stdout);
@@ -2267,9 +2446,10 @@ static int serve(const Model *m, Tok *T) {
         memmove(g_q, g_q + 1, (size_t)(--g_qn) * sizeof(SReq));
         if (serve_take_cancel(q.id)) {
             printf("DONE %s STAT 0 0.000 100.0 %.2f 0 0\n", q.id, rss_gb()); fflush(stdout);
-        } else serve_one(m, T, &q);
+        } else serve_one(m, T, &pc, &q);
         free(q.payload);
     }
+    for (int k = 0; k < PC_SLOTS; k++) pc_slot_free(m, &pc.s[k]);
     return 0;
 }
 
