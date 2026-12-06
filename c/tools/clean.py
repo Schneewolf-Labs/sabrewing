@@ -19,7 +19,7 @@ FILES = [
     "laguna", "laguna.exe", "inkling", "inkling.exe", "inkling2", "inkling2.exe",
     "deepseek", "deepseek.exe", "glm53", "glm53.exe",
     "kernel-check", "kernel-check.exe",
-    "backend_cuda.o", "backend_loader.o",
+    "backend_cuda.o", "backend_cuda_ink.o", "backend_cuda_laguna.o", "backend_cuda_ink2.o", "backend_loader.o",
     "backend_cuda_test", "backend_cuda_test.exe",
     "backend_cuda_bench", "backend_cuda_bench.exe",
     "backend_metal.o", "backend_metal_test",

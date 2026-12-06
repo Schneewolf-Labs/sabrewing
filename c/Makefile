@@ -198,6 +198,7 @@ LDFLAGS  += -L$(CUDA_HOME)/lib64 -Wl,-rpath,$(CUDA_HOME)/lib64 -lcudart -lstdc++
 CUDA_OBJ  = backend_cuda.o
 INK_CUDA_OBJ = backend_cuda_ink.o   # inkling's own direct-linked CUDA object (fork)
 LAG_CUDA_OBJ = backend_cuda_laguna.o  # laguna's own direct-linked CUDA object (fork)
+INK2_CUDA_OBJ = backend_cuda_ink2.o  # inkling2's full-GPU + partial-offload CUDA backend
 endif
 
 # METAL=1 adds an opt-in Apple-GPU backend (macOS only). The shader is compiled at
@@ -267,6 +268,11 @@ backend_cuda_laguna.o: backend_cuda_laguna.cu backend_cuda_laguna.h .build-confi
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_laguna.cu -o $@
 
+# inkling2's full-GPU + partial-offload CUDA backend, direct-linked
+backend_cuda_ink2.o: backend_cuda_ink2.cu backend_cuda_ink2.h .build-config
+	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
+	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_ink2.cu -o $@
+
 backend_metal.o: backend_metal.mm backend_metal.h
 	$(METALXX) -c backend_metal.mm -o $@
 
@@ -307,8 +313,8 @@ glm53$(EXE): glm53.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h moe_quan
 	$(CC) $(CFLAGS) glm53.c $(LAG_CUDA_OBJ) -o glm53$(EXE) $(LDFLAGS)
 
 # Inkling-2-Mini (inkling2_loop) + plain Inkling-2 (inkling2): looped MoE, per-pass KV/conv state.
-inkling2$(EXE): inkling2.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h moe_quant.h moe_sample.h moe_serve.h moe_util.h $(LAG_CUDA_OBJ)
-	$(CC) $(CFLAGS) inkling2.c $(LAG_CUDA_OBJ) -o inkling2$(EXE) $(LDFLAGS)
+inkling2$(EXE): inkling2.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h moe_quant.h moe_sample.h moe_serve.h moe_util.h $(INK2_CUDA_OBJ)
+	$(CC) $(CFLAGS) inkling2.c $(INK2_CUDA_OBJ) -o inkling2$(EXE) $(LDFLAGS)
 
 # Inkling-2-Mini & plain Inkling-2 oracles vs transformers (needs torch + HF transformers PR #51050)
 inkling2-test: inkling2$(EXE)
