@@ -52,6 +52,7 @@
 #include "moe_hc.h"            /* mHC, shared with deepseek.c */
 #include "moe_linattn.h"       /* linattn_conv_span, linattn_l2norm */
 #include "moe_serve.h"         /* SUBMIT/CANCEL protocol for the gateway */
+#include "moe_oracle.h"        /* unified 3-gate oracle runner */
 #ifdef COLI_CUDA
 #include "backend_cuda_laguna.h"   /* lag_cuda_matmul_bf16: arch-generic resident GEMM */
 #endif
@@ -265,12 +266,6 @@ static void cfg_load(Cfg *c, const char *dir) {
 }
 
 /* ---------- weight loading ---------- */
-static float *fzalloc(int64_t n) {
-    float *p = calloc((size_t)(n > 0 ? n : 1), sizeof(float));
-    if (!p) { fprintf(stderr, "OOM %lld floats\n", (long long)n); exit(1); }
-    return p;
-}
-
 /* The checkpoint nests the text model under the multimodal wrapper
  * (`model.language_model.`); a text-only export does not. Probed once at load. */
 static const char *tn(Model *m, char *buf, size_t cap, const char *fmt, ...) {
@@ -994,105 +989,24 @@ static void forward(Model *m, State *s, const int *ids, int n, int pos0, float *
 }
 
 /* ---------- oracle ---------- */
-static char *read_file(const char *p, long *len) {
-    FILE *f = fopen(p, "rb");
-    if (!f) { fprintf(stderr, "cannot open %s\n", p); exit(1); }
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    char *b = malloc(n + 1);
-    if (fread(b, 1, n, f) != (size_t)n) { fprintf(stderr, "short read %s\n", p); exit(1); }
-    b[n] = 0; fclose(f); *len = n; return b;
+static void *glm53_ora_new(void *ctx, int max_ctx) {
+    (void)max_ctx;
+    State *s = malloc(sizeof(State));
+    if (!s) { fprintf(stderr, "OOM\n"); exit(1); }
+    state_init((Model *)ctx, s);
+    return s;
 }
-static int argmax_v(const float *l, int n) { int a = 0; for (int i = 1; i < n; i++) if (l[i] > l[a]) a = i; return a; }
+static void glm53_ora_free(void *ctx, void *st) { state_free((Model *)ctx, (State *)st); free(st); }
+static void glm53_ora_fwd(void *ctx, void *st, const int *ids, int S, int pos0, float *logits, int all) {
+    forward((Model *)ctx, (State *)st, ids, S, pos0, logits, all);
+}
 
-/* Three gates, all required: teacher-forced argmax + logits of the last row (HF runs this
- * prefill through the CHUNKED KDA form), incremental greedy (the RECURRENT form plus every
- * cache), and a split prefill that must land where one shot does. */
 static int run_oracle(Model *m, const char *ref_path) {
-    long rn; char *rbuf = read_file(ref_path, &rn);
-    jval *r = json_parse_checked(rbuf);
-    jval *pj = r ? json_get(r, "prompt_ids") : NULL, *fj = r ? json_get(r, "full_ids") : NULL;
-    jval *tj = r ? json_get(r, "tf_pred") : NULL;
-    if (!pj || !fj || !tj || pj->t != J_ARR || fj->t != J_ARR || tj->t != J_ARR) {
-        fprintf(stderr, "ref json missing keys\n"); return 1; }
-    int np = pj->len, nf = fj->len, V = m->c.V;
-    int *prompt = calloc(np + 1, sizeof(int)), *full = calloc(nf + 1, sizeof(int)), *tf = calloc(tj->len + 1, sizeof(int));
-    for (int i = 0; i < np; i++) prompt[i] = (int)pj->kids[i]->num;
-    for (int i = 0; i < nf; i++) full[i] = (int)fj->kids[i]->num;
-    for (int i = 0; i < tj->len; i++) tf[i] = (int)tj->kids[i]->num;
-    double ppl_ref = jnum(r, "ppl_ref", 0);
-
-    State s; state_init(m, &s);
-    float *lg = falloc((int64_t)nf * V);
-    forward(m, &s, full, nf, 0, lg, 1);
-    int tf_ok = 0; double nll = 0;
-    for (int t = 0; t < nf; t++) {
-        const float *l = lg + (int64_t)t * V;
-        int arg = argmax_v(l, V);
-        if (t < tj->len && arg == tf[t]) tf_ok++;
-        else if (getenv("GLM53_TF") && t < tj->len) fprintf(stderr, "  tf mismatch at %d: ref %d got %d\n", t, tf[t], arg);
-        if (t + 1 < nf) {
-            float mx = l[0]; for (int i = 1; i < V; i++) if (l[i] > mx) mx = l[i];
-            double sum = 0; for (int i = 0; i < V; i++) sum += exp((double)l[i] - mx);
-            nll -= ((double)l[full[t + 1]] - mx) - log(sum);
-        }
-    }
-    double ppl = exp(nll / (nf - 1));
-    int num_ok = 1;
-    jval *lj = json_get(r, "logits_last");
-    if (lj && lj->t == J_ARR && lj->len == V) {
-        const float *l = lg + (int64_t)(nf - 1) * V;
-        double scale = 1e-6, md = 0;
-        for (int i = 0; i < V; i++) { double a = fabs(lj->kids[i]->num); if (a > scale) scale = a; }
-        for (int i = 0; i < V; i++) { double d = fabs((double)l[i] - lj->kids[i]->num); if (d > md) md = d; }
-        num_ok = md / scale < 1e-3;
-        printf("logits: max|diff| %.3e over %d (rel %.2e vs ref scale %.3f) — %s\n",
-               md, V, md / scale, scale, num_ok ? "ok" : "TOO LARGE");
-    }
-    state_free(m, &s); free(lg);
-
-    State s2; state_init(m, &s2);
-    float *l1 = falloc(V);
-    int ngen = nf - np, gen_ok = 0, *got = calloc(ngen + 1, sizeof(int));
-    forward(m, &s2, prompt, np, 0, l1, 0);
-    for (int i = 0; i < ngen; i++) {
-        int arg = argmax_v(l1, V);
-        got[i] = arg;
-        if (arg == full[np + i]) gen_ok++;
-        if (i + 1 < ngen) forward(m, &s2, &arg, 1, np + i, l1, 0);
-    }
-    state_free(m, &s2);
-
-    int split_ok = 1;
-    if (np >= 4) {
-        int cut = np / 2 + 1;                   /* odd cut: splits a pool and a conv window */
-        State a, b; state_init(m, &a); state_init(m, &b);
-        float *la = falloc(V), *lb = falloc(V);
-        forward(m, &a, prompt, np, 0, la, 0);
-        forward(m, &b, prompt, cut, 0, lb, 0);
-        forward(m, &b, prompt + cut, np - cut, cut, lb, 0);
-        double sc = 1e-6, md = 0;
-        for (int i = 0; i < V; i++) { double v = fabs(la[i]); if (v > sc) sc = v; }
-        for (int i = 0; i < V; i++) { double d = fabs((double)la[i] - lb[i]); if (d > md) md = d; }
-        split_ok = md / sc < 1e-4;
-        printf("split prefill (%d+%d): max|diff| %.3e — %s\n", cut, np - cut, md, split_ok ? "ok" : "DIVERGED");
-        state_free(m, &a); state_free(m, &b); free(la); free(lb);
-    }
-    printf("teacher forcing: %d/%d   greedy: %d/%d   ppl %.4f (ref %.4f, %+.2f%%)\n",
-           tf_ok, (int)tj->len, gen_ok, ngen, ppl, ppl_ref, ppl_ref > 0 ? (ppl - ppl_ref) / ppl_ref * 100 : 0);
-    if (gen_ok != ngen) {
-        printf("  ref: "); for (int i = 0; i < ngen; i++) printf("%d ", full[np + i]);
-        printf("\n  got: "); for (int i = 0; i < ngen; i++) printf("%d ", got[i]);
-        printf("\n");
-    }
-    int ok = tf_ok == (int)tj->len && gen_ok == ngen && num_ok && split_ok;
-    printf("%s\n", ok ? "ORACLE PASS" : "ORACLE FAIL");
-    json_free(r); free(rbuf); free(prompt); free(full); free(tf); free(l1); free(got);
-    return !ok;
+    const MoeOracleOps ops = { m, m->c.V, 1, "GLM53_TF", glm53_ora_new, glm53_ora_free, glm53_ora_fwd };
+    return moe_oracle_run(&ops, ref_path);
 }
 
 /* ---------- generation ---------- */
-static int is_eos(const Cfg *c, int t) { for (int e = 0; e < c->n_eos; e++) if (t == c->eos[e]) return 1; return 0; }
-
 static void generate(Model *m, Tok *T, const char *text, int n_gen, float temp, float top_p) {
     Cfg *c = &m->c;
     int cap = (int)strlen(text) + 16, *ids = malloc(sizeof(int) * cap);
@@ -1107,8 +1021,8 @@ static void generate(Model *m, Tok *T, const char *text, int n_gen, float temp, 
     double td = now_s();
     int ngen = 0;
     for (int i = 0; i < n_gen; i++) {
-        int tk = temp > 0 ? sample_logits(lg, c->V, temp, top_p) : argmax_v(lg, c->V);
-        if (is_eos(c, tk)) break;
+        int tk = temp > 0 ? sample_logits(lg, c->V, temp, top_p) : moe_argmax(lg, c->V);
+        if (moe_is_eos(c->eos, c->n_eos, tk)) break;
         char buf[512];
         int bl = tok_decode(T, &tk, 1, buf, sizeof(buf) - 1);
         if (bl > 0) { fwrite(buf, 1, bl, stdout); fflush(stdout); }
@@ -1136,39 +1050,31 @@ static void serve_one(Model *m, Tok *T, SReq *q) {
     forward(m, &s, ids, np, 0, lg, 0);
     int gen = 0, limited = 1, cancelled = 0;
     for (int i = 0; i < q->max_tok && !cancelled; i++) {
-        int tk = q->temp > 0 ? sample_logits(lg, c->V, q->temp, q->top_p) : argmax_v(lg, c->V);
-        if (is_eos(c, tk)) { limited = 0; break; }
+        int tk = q->temp > 0 ? sample_logits(lg, c->V, q->temp, q->top_p) : moe_argmax(lg, c->V);
+        if (moe_is_eos(c->eos, c->n_eos, tk)) { limited = 0; break; }
         char buf[512];
         int bl = tok_decode(T, &tk, 1, buf, sizeof(buf) - 1);
-        printf("DATA %s %d\n", q->id, bl > 0 ? bl : 0);
-        if (bl > 0) fwrite(buf, 1, bl, stdout);
-        printf("\n"); fflush(stdout);
+        moe_serve_emit_data(q->id, buf, bl);
         gen++;
         while (stdin_readable()) { int r = serve_read_cmd(q->id); if (r != 0) { cancelled = 1; limited = 0; break; } }
         if (i + 1 < q->max_tok && !cancelled) forward(m, &s, &tk, 1, np + i, lg, 0);
     }
     double dt = now_s() - t0;
-    printf("DONE %s STAT %d %.3f %.1f %.2f %d %d\n", q->id, gen, dt > 0 ? gen / dt : 0.0, 100.0, rss_gb(), np, limited);
-    fflush(stdout);
+    moe_serve_emit_done(q->id, gen, dt, 100.0, rss_gb(), np, limited);
     state_free(m, &s); free(lg); free(ids);
 }
 
+typedef struct { Model *m; Tok *T; } Glm53ServeCtx;
+static void glm53_serve_req(void *ctx, SReq *q) {
+    Glm53ServeCtx *sc = (Glm53ServeCtx *)ctx;
+    serve_one(sc->m, sc->T, q);
+}
+
 static int serve(Model *m, Tok *T) {
-    setvbuf(stdin, NULL, _IONBF, 0);
     const char *sd = getenv("SEED");
     g_rng ^= sd ? (uint64_t)strtoull(sd, NULL, 10) : (uint64_t)time(NULL) * 2654435761u;
-    fputs("\x01\x01READY\x01\x01\n", stdout);            /* the sentinel + first STAT the gateway waits for */
-    printf("STAT 0 0.0 0.0 %.2f 0 0\n", rss_gb());
-    fflush(stdout);
-    for (;;) {
-        if (!g_qn) { if (serve_read_cmd(NULL) < 0) break; continue; }
-        SReq q = g_q[0];
-        memmove(g_q, g_q + 1, (size_t)(--g_qn) * sizeof(SReq));
-        if (serve_take_cancel(q.id)) {
-            printf("DONE %s STAT 0 0.000 100.0 %.2f 0 0\n", q.id, rss_gb()); fflush(stdout);
-        } else serve_one(m, T, &q);
-        free(q.payload);
-    }
+    Glm53ServeCtx sctx = { m, T };
+    moe_serve_loop(&sctx, rss_gb(), glm53_serve_req);
     return 0;
 }
 
@@ -1203,7 +1109,7 @@ int main(int argc, char **argv) {
     Tok T; tok_load(&T, tkp);
     if (getenv("SERVE")) return serve(&m, &T);
     char *txt = NULL;
-    if (pfile) { long n; txt = read_file(pfile, &n); }
+    if (pfile) txt = moe_read_file(pfile, NULL);
     else if (prompt) txt = strdup(prompt);
     else { fprintf(stderr, "usage: %s -p \"prompt\" | -f prompt.txt [-n N] [-t temp] | <ref.json> | SERVE=1\n", argv[0]); return 1; }
     generate(&m, &T, txt, n_gen, temp, top_p);

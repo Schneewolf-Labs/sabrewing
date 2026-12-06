@@ -13,7 +13,49 @@
 #endif
 #include "json.h"
 
-static float *falloc(int64_t n) { float *p = malloc(n * sizeof(float)); if (!p) { fprintf(stderr, "OOM %lld\n", (long long)n); exit(1); } return p; }
+static float *falloc(int64_t n) { float *p = malloc((size_t)(n > 0 ? n : 1) * sizeof(float)); if (!p) { fprintf(stderr, "OOM %lld\n", (long long)n); exit(1); } return p; }
+static float *fzalloc(int64_t n) { float *p = calloc((size_t)(n > 0 ? n : 1), sizeof(float)); if (!p) { fprintf(stderr, "OOM %lld floats\n", (long long)n); exit(1); } return p; }
+static uint16_t *u16alloc(int64_t n) { uint16_t *p = malloc((size_t)(n > 0 ? n : 1) * sizeof(uint16_t)); if (!p) { fprintf(stderr, "OOM %lld bf16\n", (long long)n); exit(1); } return p; }
+static uint16_t *u16zalloc(int64_t n) { uint16_t *p = calloc((size_t)(n > 0 ? n : 1), sizeof(uint16_t)); if (!p) { fprintf(stderr, "OOM %lld bf16\n", (long long)n); exit(1); } return p; }
+
+/* Read an entire binary/text file into a NUL-terminated malloc'd buffer. */
+static char *moe_read_file(const char *path, long *len_out) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); exit(1); }
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *b = malloc((size_t)(n > 0 ? n : 0) + 1);
+    if (!b || (n > 0 && fread(b, 1, (size_t)n, f) != (size_t)n)) {
+        fprintf(stderr, "short read %s\n", path);
+        exit(1);
+    }
+    b[n > 0 ? n : 0] = 0;
+    fclose(f);
+    if (len_out) *len_out = n;
+    return b;
+}
+
+static int moe_argmax(const float *x, int n) {
+    int best = 0;
+    for (int i = 1; i < n; i++) if (x[i] > x[best]) best = i;
+    return best;
+}
+
+static int moe_is_eos(const int *eos, int n_eos, int tok) {
+    for (int e = 0; e < n_eos; e++) if (tok == eos[e]) return 1;
+    return 0;
+}
+
+#ifdef _OPENMP
+static inline int moe_omp_tid(void)  { return omp_get_thread_num(); }
+static inline int moe_omp_nth(void)  { return omp_get_num_threads(); }
+static inline int moe_omp_maxt(void) { return omp_get_max_threads(); }
+#else
+static inline int moe_omp_tid(void)  { return 0; }
+static inline int moe_omp_nth(void)  { return 1; }
+static inline int moe_omp_maxt(void) { return 1; }
+#endif
 
 /* config number with default: jnum(cfg, "key", fallback) */
 static double jnum(jval *o, const char *k, double d) { jval *v = json_get(o, k); return (v && v->t == J_NUM) ? v->num : d; }

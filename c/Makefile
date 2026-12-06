@@ -259,17 +259,17 @@ backend_cuda.o: backend_cuda.cu backend_cuda.h .build-config
 	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda.cu -o $@
 
 # inkling's own CUDA backend (fork), direct-linked
-backend_cuda_ink.o: backend_cuda_ink.cu backend_cuda_ink.h .build-config
+backend_cuda_ink.o: backend_cuda_ink.cu backend_cuda_ink.h cuda_common.cuh .build-config
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_ink.cu -o $@
 
 # laguna's own CUDA backend (fork), direct-linked
-backend_cuda_laguna.o: backend_cuda_laguna.cu backend_cuda_laguna.h .build-config
+backend_cuda_laguna.o: backend_cuda_laguna.cu backend_cuda_laguna.h cuda_common.cuh .build-config
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_laguna.cu -o $@
 
 # inkling2's full-GPU + partial-offload CUDA backend, direct-linked
-backend_cuda_ink2.o: backend_cuda_ink2.cu backend_cuda_ink2.h .build-config
+backend_cuda_ink2.o: backend_cuda_ink2.cu backend_cuda_ink2.h cuda_common.cuh .build-config
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_ink2.cu -o $@
 
@@ -298,22 +298,22 @@ inkling$(EXE): inkling.c st.h lora.h tok.h json.h compat.h $(INK_CUDA_OBJ)
 	$(CC) $(CFLAGS) inkling.c $(INK_CUDA_OBJ) -o inkling$(EXE) $(LDFLAGS)
 
 # laguna (fork): Poolside Laguna 118B/8B MoE coding engine — Stage-A f32 oracle
-laguna$(EXE): laguna.c st.h tok.h json.h compat.h $(LAG_CUDA_OBJ)
+laguna$(EXE): laguna.c st.h tok.h json.h compat.h moe_util.h moe_serve.h $(LAG_CUDA_OBJ)
 	$(CC) $(CFLAGS) laguna.c $(LAG_CUDA_OBJ) -o laguna$(EXE) $(LDFLAGS)
 
 # Qwen3.5-MoE: gated-delta-net linear attention on 3/4 of layers. CPU only for now.
-qwen35$(EXE): qwen35.c st.h tok.h json.h compat.h moe_linattn.h moe_attn.h moe_quant.h $(LAG_CUDA_OBJ)
+qwen35$(EXE): qwen35.c st.h tok.h json.h compat.h moe_linattn.h moe_attn.h moe_quant.h moe_util.h moe_serve.h moe_oracle.h $(LAG_CUDA_OBJ)
 	$(CC) $(CFLAGS) qwen35.c $(LAG_CUDA_OBJ) -o qwen35$(EXE) $(LDFLAGS)
 
 # DeepSeek-V4-Flash: mHC hyper-connections + CSA/HCA compressed attention. Stage-A f32 CPU.
-deepseek$(EXE): deepseek.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h moe_quant.h moe_sample.h moe_util.h moe_hc.h $(LAG_CUDA_OBJ)
+deepseek$(EXE): deepseek.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h moe_quant.h moe_sample.h moe_util.h moe_hc.h moe_oracle.h $(LAG_CUDA_OBJ)
 	$(CC) $(CFLAGS) deepseek.c $(LAG_CUDA_OBJ) -o deepseek$(EXE) $(LDFLAGS)
 
-glm53$(EXE): glm53.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h moe_quant.h moe_sample.h moe_util.h moe_hc.h moe_linattn.h moe_serve.h $(LAG_CUDA_OBJ)
+glm53$(EXE): glm53.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h moe_quant.h moe_sample.h moe_util.h moe_hc.h moe_linattn.h moe_serve.h moe_oracle.h $(LAG_CUDA_OBJ)
 	$(CC) $(CFLAGS) glm53.c $(LAG_CUDA_OBJ) -o glm53$(EXE) $(LDFLAGS)
 
 # Inkling-2-Mini (inkling2_loop) + plain Inkling-2 (inkling2): looped MoE, per-pass KV/conv state.
-inkling2$(EXE): inkling2.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h moe_quant.h moe_sample.h moe_serve.h moe_util.h $(INK2_CUDA_OBJ)
+inkling2$(EXE): inkling2.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h moe_quant.h moe_sample.h moe_serve.h moe_simd.h moe_util.h moe_oracle.h $(INK2_CUDA_OBJ)
 	$(CC) $(CFLAGS) inkling2.c $(INK2_CUDA_OBJ) -o inkling2$(EXE) $(LDFLAGS)
 
 # Inkling-2-Mini & plain Inkling-2 oracles vs transformers (needs torch + HF transformers PR #51050)
