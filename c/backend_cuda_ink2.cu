@@ -6,172 +6,42 @@
  * hybrid sliding/global GQA with learned relative-position bias + sink logit +
  * log-length scaling + sigmoid output gate, static/dynamic causal short-convs,
  * Block AttnRes, and looped cross-pass rank-r message controllers. */
-#include <cuda_runtime.h>
-#include <cuda_bf16.h>
+#include "cuda_common.cuh"
 #include <mma.h>
-#include <math.h>
-#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
-#include <time.h>
 #include "backend_cuda_ink2.h"
 
 using namespace nvcuda;
 
-/* ---------------- device state & branchless FP4/FP8 decoders ---------------- */
+/* ---------------- device state & scratch arena helpers ---------------- */
 static cudaStream_t g_st = nullptr;
 static int g_ok = 0;
-
-static float host_e4m3(uint8_t b) {
-    float sign = (b & 0x80) ? -1.f : 1.f;
-    int exp = (b >> 3) & 0xF;
-    int mant = b & 0x7;
-    if (exp == 15 && mant == 7) return 0.f;
-    if (exp == 0) return sign * ldexpf((float)mant, -9);
-    return sign * ldexpf((float)(8 + mant), exp - 10);
-}
-
-static float host_ue8m0(uint8_t e) {
-    if (e == 0xFF) return 0.f;
-    if (e == 0) return 5.8774717541114375e-39f;
-    uint32_t u = (uint32_t)e << 23;
-    float f;
-    memcpy(&f, &u, 4);
-    return f;
-}
-
-/* Zero-serialization ALU decoders (eliminates __constant__ broadcast cache replay). */
-__device__ __forceinline__ float dev_fp4(uint32_t nib) {
-    uint32_t s = (nib & 8u) << 28;
-    uint32_t e = (nib >> 1) & 3u;
-    uint32_t m = nib & 1u;
-    uint32_t u = e ? (((e + 126u) << 23) | (m << 22)) : (m ? 0x3F000000u : 0u);
-    return __uint_as_float(s | u);
-}
-
-__device__ __forceinline__ float dev_e4m3(uint32_t b) {
-    uint32_t s = (b & 0x80u) << 24;
-    uint32_t e = (b >> 3) & 0xFu;
-    uint32_t m = b & 0x7u;
-    if (e == 15u && m == 7u) return 0.f;
-    if (e == 0u) return m ? __uint_as_float(s | __float_as_uint((float)m * (1.f / 512.f))) : 0.f;
-    return __uint_as_float(s | ((e + 120u) << 23) | (m << 20));
-}
-
-__device__ __forceinline__ float dev_ue8m0(uint32_t e) {
-    if (e == 0xFFu) return 0.f;
-    if (e == 0u) return 5.8774717541114375e-39f;
-    return __uint_as_float(e << 23);
-}
-
-static double host_now_s(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
-}
-
-extern "C" int ink2_cuda_init(int dev) {
-    if (g_ok) return 0;
-    cudaSetDeviceFlags(cudaDeviceScheduleSpin);
-    if (cudaSetDevice(dev) != cudaSuccess) return -1;
-    if (cudaStreamCreate(&g_st) != cudaSuccess) return -1;
-    void *probe = nullptr;
-    if (cudaMalloc(&probe, 1 << 20) != cudaSuccess) return -1;
-    cudaFree(probe);
-    g_ok = 1;
-    return 0;
-}
-
-extern "C" size_t ink2_cuda_free_bytes(void) {
-    size_t fr = 0, to = 0;
-    if (cudaMemGetInfo(&fr, &to) != cudaSuccess) return 0;
-    return fr;
-}
-
-extern "C" size_t ink2_cuda_total_bytes(void) {
-    size_t fr = 0, to = 0;
-    if (cudaMemGetInfo(&fr, &to) != cudaSuccess) return 0;
-    return to;
-}
-
-extern "C" void *ink2_cuda_upload(const void *h, size_t n) {
-    if (!g_ok || n == 0) return nullptr;
-    void *d = nullptr;
-    if (cudaMalloc(&d, n) != cudaSuccess) return nullptr;
-    if (cudaMemcpy(d, h, n, cudaMemcpyHostToDevice) != cudaSuccess) {
-        cudaFree(d);
-        return nullptr;
-    }
-    return d;
-}
-
-extern "C" void ink2_cuda_free(void *d) {
-    if (d) cudaFree(d);
-}
-
-/* ---------------- scratch arena helpers ---------------- */
 static uint64_t g_ws_gen = 1;
 
+static inline double host_now_s(void) { return cuda_common_now_s(); }
+
+extern "C" int ink2_cuda_init(int dev) { return cuda_common_init(dev, &g_st, &g_ok); }
+extern "C" size_t ink2_cuda_free_bytes(void) { return cuda_common_free_bytes(); }
+extern "C" size_t ink2_cuda_total_bytes(void) { return cuda_common_total_bytes(); }
+extern "C" void *ink2_cuda_upload(const void *h, size_t n) { return g_ok ? cuda_common_upload(h, n) : nullptr; }
+extern "C" void ink2_cuda_free(void *d) { cuda_common_free(d); }
+
 static int grow_dev(void **p, size_t *cap, size_t need) {
-    if (need <= *cap) return 0;
-    cudaFree(*p);
-    *p = nullptr;
-    *cap = 0;
-    size_t alloc_n = need + (need >> 2) + 4096;
-    if (cudaMalloc(p, alloc_n) != cudaSuccess) {
-        *p = nullptr;
-        return -1;
-    }
-    *cap = alloc_n;
-    g_ws_gen++;
-    return 0;
+    return cuda_common_grow_dev(p, cap, need, &g_ws_gen);
 }
 
 static int grow_pinned(void **p, size_t *cap, size_t need) {
-    if (need <= *cap) return 0;
-    cudaFreeHost(*p);
-    *p = nullptr;
-    *cap = 0;
-    size_t alloc_n = need + (need >> 2) + 4096;
-    if (cudaMallocHost(p, alloc_n) != cudaSuccess) {
-        *p = nullptr;
-        return -1;
-    }
-    *cap = alloc_n;
-    g_ws_gen++;
-    return 0;
+    return cuda_common_grow_pinned(p, cap, need, &g_ws_gen);
 }
 
-/* ---------------- common device helpers ---------------- */
-__device__ __forceinline__ float warp_sum(float v) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
-    return v;
-}
-
-__device__ __forceinline__ float warp_all_sum(float v) {
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-    return v;
-}
-
+/* ---------------- Inkling-2 device activation helpers ---------------- */
 __device__ __forceinline__ float ink2_sigmoid(float x) {
     return 1.f / (1.f + expf(-x));
 }
 
 __device__ __forceinline__ float ink2_glu_scalar(float g, float u, float gc, float uc) {
     return tanhf(g / gc) * gc * ink2_sigmoid(g) * (tanhf(u / uc) * uc);
-}
-
-/* 8 bf16 values packed in uint4 dotted with 8 f32 values in two float4s */
-__device__ __forceinline__ float dot8_bf16_f32(uint4 w, float4 x0, float4 x1) {
-    const __nv_bfloat162 *wb = reinterpret_cast<const __nv_bfloat162 *>(&w);
-    float2 f0 = __bfloat1622float2(wb[0]);
-    float2 f1 = __bfloat1622float2(wb[1]);
-    float2 f2 = __bfloat1622float2(wb[2]);
-    float2 f3 = __bfloat1622float2(wb[3]);
-    float s = f0.x * x0.x + f0.y * x0.y + f1.x * x0.z + f1.y * x0.w;
-    s += f2.x * x1.x + f2.y * x1.y + f3.x * x1.z + f3.y * x1.w;
-    return s;
 }
 
 /* ---------------- elementwise / norm / conv / attn_res kernels ---------------- */
@@ -577,26 +447,41 @@ __global__ void sconv_dynamic_multi_kernel(float * __restrict__ out, const float
 }
 
 /* ---------------- dense GEMV (S=1, small S) & Tensor Core GEMM (S>1) ---------------- */
-/* Small-O S=1 BF16 GEMV (O <= 256: router O=128, loop_gate down O=64): 1 row/block (4 warps) */
-__global__ void gemv_bf16_smallo_s1_kernel(const __nv_bfloat16 * __restrict__ W,
-                                           const float * __restrict__ x,
-                                           float * __restrict__ y, int I, int O,
-                                           float logit_cap) {
+/* Small-O S=1 GEMV (O <= 256: router O=128, loop_gate down O=64): 1 row/block (4 warps) */
+template<int IS_BF16>
+__global__ void gemv_smallo_s1_kernel(const void * __restrict__ W_raw,
+                                      const float * __restrict__ x,
+                                      float * __restrict__ y, int I, int O,
+                                      float logit_cap) {
     int o = blockIdx.x;
     if (o >= O) return;
     int tid = threadIdx.x;
     int wid = tid >> 5, lane = tid & 31;
-    const __nv_bfloat16 *w = W + (size_t)o * I;
     float acc = 0.f;
-    if ((I & 7) == 0) {
-        int n8 = I >> 3;
-        const uint4 *wv = reinterpret_cast<const uint4 *>(w);
-        const float4 *xv = reinterpret_cast<const float4 *>(x);
-        for (int i = tid; i < n8; i += blockDim.x) {
-            acc += dot8_bf16_f32(wv[i], xv[i * 2], xv[i * 2 + 1]);
+    if constexpr (IS_BF16) {
+        const __nv_bfloat16 *w = (const __nv_bfloat16 *)W_raw + (size_t)o * I;
+        if ((I & 7) == 0) {
+            int n8 = I >> 3;
+            const uint4 *wv = reinterpret_cast<const uint4 *>(w);
+            const float4 *xv = reinterpret_cast<const float4 *>(x);
+            for (int i = tid; i < n8; i += blockDim.x)
+                acc += dot8_bf16_f32(wv[i], xv[i * 2], xv[i * 2 + 1]);
+        } else {
+            for (int i = tid; i < I; i += blockDim.x) acc += __bfloat162float(w[i]) * x[i];
         }
     } else {
-        for (int i = tid; i < I; i += blockDim.x) acc += __bfloat162float(w[i]) * x[i];
+        const float *w = (const float *)W_raw + (size_t)o * I;
+        if ((I & 3) == 0) {
+            int n4 = I >> 2;
+            const float4 *wv = reinterpret_cast<const float4 *>(w);
+            const float4 *xv = reinterpret_cast<const float4 *>(x);
+            for (int i = tid; i < n4; i += blockDim.x) {
+                float4 a = wv[i], b = __ldg(xv + i);
+                acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+            }
+        } else {
+            for (int i = tid; i < I; i += blockDim.x) acc += w[i] * __ldg(x + i);
+        }
     }
     acc = warp_sum(acc);
     __shared__ float sm[4];
@@ -612,117 +497,63 @@ __global__ void gemv_bf16_smallo_s1_kernel(const __nv_bfloat16 * __restrict__ W,
     }
 }
 
-__global__ void gemv_bf16_vec_kernel(const __nv_bfloat16 * __restrict__ W,
-                                     const float * __restrict__ x,
-                                     float * __restrict__ y, int I, int O,
-                                     float logit_cap) {
+template<int IS_BF16>
+__global__ void gemv_vec_kernel(const void * __restrict__ W_raw,
+                                const float * __restrict__ x,
+                                float * __restrict__ y, int I, int O,
+                                float logit_cap) {
     int warp_id = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     int o0 = warp_id * 2;
     if (o0 >= O) return;
     int o1 = o0 + 1;
     int has1 = (o1 < O);
-    const __nv_bfloat16 *w0 = W + (size_t)o0 * I;
-    const __nv_bfloat16 *w1 = has1 ? (W + (size_t)o1 * I) : nullptr;
     float acc0 = 0.f, acc1 = 0.f;
-
-    if ((I & 7) == 0) {
-        int n8 = I >> 3;
-        const uint4 *w0v = reinterpret_cast<const uint4 *>(w0);
-        const uint4 *w1v = reinterpret_cast<const uint4 *>(w1);
-        const float4 *xv = reinterpret_cast<const float4 *>(x);
-        for (int i = lane; i < n8; i += 32) {
-            float4 x0 = __ldg(xv + i * 2);
-            float4 x1 = __ldg(xv + i * 2 + 1);
-            acc0 += dot8_bf16_f32(w0v[i], x0, x1);
-            if (has1) acc1 += dot8_bf16_f32(w1v[i], x0, x1);
-        }
-    } else {
-        for (int i = lane; i < I; i += 32) {
-            float xv = __ldg(x + i);
-            acc0 += __bfloat162float(w0[i]) * xv;
-            if (has1) acc1 += __bfloat162float(w1[i]) * xv;
-        }
-    }
-    acc0 = warp_sum(acc0);
-    if (has1) acc1 = warp_sum(acc1);
-    if (!lane) {
-        if (logit_cap > 0.f) {
-            acc0 = tanhf(acc0 / logit_cap) * logit_cap;
-            if (has1) acc1 = tanhf(acc1 / logit_cap) * logit_cap;
-        }
-        y[o0] = acc0;
-        if (has1) y[o1] = acc1;
-    }
-}
-
-__global__ void gemv_f32_smallo_s1_kernel(const float * __restrict__ W,
-                                          const float * __restrict__ x,
-                                          float * __restrict__ y, int I, int O,
-                                          float logit_cap) {
-    int o = blockIdx.x;
-    if (o >= O) return;
-    int tid = threadIdx.x;
-    int wid = tid >> 5, lane = tid & 31;
-    const float *w = W + (size_t)o * I;
-    float acc = 0.f;
-    if ((I & 3) == 0) {
-        int n4 = I >> 2;
-        const float4 *wv = reinterpret_cast<const float4 *>(w);
-        const float4 *xv = reinterpret_cast<const float4 *>(x);
-        for (int i = tid; i < n4; i += blockDim.x) {
-            float4 a = wv[i], b = __ldg(xv + i);
-            acc += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
-        }
-    } else {
-        for (int i = tid; i < I; i += blockDim.x) acc += w[i] * __ldg(x + i);
-    }
-    acc = warp_sum(acc);
-    __shared__ float sm[4];
-    if (!lane) sm[wid] = acc;
-    __syncthreads();
-    if (wid == 0) {
-        float t = (lane < (blockDim.x >> 5)) ? sm[lane] : 0.f;
-        t = warp_sum(t);
-        if (!lane) {
-            if (logit_cap > 0.f) t = tanhf(t / logit_cap) * logit_cap;
-            y[o] = t;
-        }
-    }
-}
-
-__global__ void gemv_f32_vec_kernel(const float * __restrict__ W,
-                                    const float * __restrict__ x,
-                                    float * __restrict__ y, int I, int O,
-                                    float logit_cap) {
-    int warp_id = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-    int lane = threadIdx.x & 31;
-    int o0 = warp_id * 2;
-    if (o0 >= O) return;
-    int o1 = o0 + 1;
-    int has1 = (o1 < O);
-    const float *w0 = W + (size_t)o0 * I;
-    const float *w1 = has1 ? (W + (size_t)o1 * I) : nullptr;
-    float acc0 = 0.f, acc1 = 0.f;
-    if ((I & 3) == 0) {
-        int n4 = I >> 2;
-        const float4 *w0v = reinterpret_cast<const float4 *>(w0);
-        const float4 *w1v = reinterpret_cast<const float4 *>(w1);
-        const float4 *xv = reinterpret_cast<const float4 *>(x);
-        for (int i = lane; i < n4; i += 32) {
-            float4 x0 = xv[i];
-            float4 a = w0v[i];
-            acc0 += a.x * x0.x + a.y * x0.y + a.z * x0.z + a.w * x0.w;
-            if (has1) {
-                float4 b = w1v[i];
-                acc1 += b.x * x0.x + b.y * x0.y + b.z * x0.z + b.w * x0.w;
+    if constexpr (IS_BF16) {
+        const __nv_bfloat16 *W = (const __nv_bfloat16 *)W_raw;
+        const __nv_bfloat16 *w0 = W + (size_t)o0 * I;
+        const __nv_bfloat16 *w1 = has1 ? (W + (size_t)o1 * I) : nullptr;
+        if ((I & 7) == 0) {
+            int n8 = I >> 3;
+            const uint4 *w0v = reinterpret_cast<const uint4 *>(w0);
+            const uint4 *w1v = reinterpret_cast<const uint4 *>(w1);
+            const float4 *xv = reinterpret_cast<const float4 *>(x);
+            for (int i = lane; i < n8; i += 32) {
+                float4 x0 = __ldg(xv + i * 2);
+                float4 x1 = __ldg(xv + i * 2 + 1);
+                acc0 += dot8_bf16_f32(w0v[i], x0, x1);
+                if (has1) acc1 += dot8_bf16_f32(w1v[i], x0, x1);
+            }
+        } else {
+            for (int i = lane; i < I; i += 32) {
+                float xv = __ldg(x + i);
+                acc0 += __bfloat162float(w0[i]) * xv;
+                if (has1) acc1 += __bfloat162float(w1[i]) * xv;
             }
         }
     } else {
-        for (int i = lane; i < I; i += 32) {
-            float xv = x[i];
-            acc0 += w0[i] * xv;
-            if (has1) acc1 += w1[i] * xv;
+        const float *W = (const float *)W_raw;
+        const float *w0 = W + (size_t)o0 * I;
+        const float *w1 = has1 ? (W + (size_t)o1 * I) : nullptr;
+        if ((I & 3) == 0) {
+            int n4 = I >> 2;
+            const float4 *w0v = reinterpret_cast<const float4 *>(w0);
+            const float4 *w1v = reinterpret_cast<const float4 *>(w1);
+            const float4 *xv = reinterpret_cast<const float4 *>(x);
+            for (int i = lane; i < n4; i += 32) {
+                float4 x0 = xv[i], a = w0v[i];
+                acc0 += a.x * x0.x + a.y * x0.y + a.z * x0.z + a.w * x0.w;
+                if (has1) {
+                    float4 b = w1v[i];
+                    acc1 += b.x * x0.x + b.y * x0.y + b.z * x0.z + b.w * x0.w;
+                }
+            }
+        } else {
+            for (int i = lane; i < I; i += 32) {
+                float xv = x[i];
+                acc0 += w0[i] * xv;
+                if (has1) acc1 += w1[i] * xv;
+            }
         }
     }
     acc0 = warp_sum(acc0);
@@ -1086,6 +917,155 @@ __global__ void attn_prep_kernel(float * __restrict__ q, float * __restrict__ k,
  * Reads t < tb from KV cache, t >= tb from current chunk's k/v, computes learned
  * relative bias via smem_rl (when ext <= 2048) or direct dot, includes sink logit
  * and global log-length scaling tau, and applies sigmoid(gt) output gate. */
+/* ---------------- shared SDPA device helpers ---------------- */
+__device__ __forceinline__ float sdpa_tau(int local, int qpos, double log_floor, float log_alpha) {
+    if (!local && log_floor > 0.0) {
+        double en = (double)(qpos + 1) / log_floor;
+        if (en > 1.0) return 1.f + log_alpha * (float)log(en);
+    }
+    return 1.f;
+}
+
+__device__ __forceinline__ void sdpa_load_q_regs(const float * __restrict__ qv,
+                                                 float qr[8], float orv[8],
+                                                 int hd, int lane, int vec4, int R) {
+    if (vec4) {
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            int d = (lane + r * 32) * 4;
+            if (r < R && d < hd) {
+                float4 q4 = *reinterpret_cast<const float4 *>(qv + d);
+                qr[r * 4 + 0] = q4.x; qr[r * 4 + 1] = q4.y; qr[r * 4 + 2] = q4.z; qr[r * 4 + 3] = q4.w;
+            } else {
+                qr[r * 4 + 0] = qr[r * 4 + 1] = qr[r * 4 + 2] = qr[r * 4 + 3] = 0.f;
+            }
+            orv[r * 4 + 0] = orv[r * 4 + 1] = orv[r * 4 + 2] = orv[r * 4 + 3] = 0.f;
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            int d = lane + r * 32;
+            qr[r] = (r < R && d < hd) ? qv[d] : 0.f;
+            orv[r] = 0.f;
+        }
+    }
+}
+
+template<int KV_BF16>
+__device__ __forceinline__ float sdpa_kv_dot_load(const void *kp_raw, const void *vp_raw,
+                                                  const float qr[8], float vr[8],
+                                                  int hd, int lane, int vec4, int R) {
+    float dp = 0.f;
+    if (vec4) {
+        if constexpr (KV_BF16) {
+            const __nv_bfloat16 *kp = (const __nv_bfloat16 *)kp_raw;
+            const __nv_bfloat16 *vp = (const __nv_bfloat16 *)vp_raw;
+            #pragma unroll
+            for (int r = 0; r < 2; r++) {
+                int d = (lane + r * 32) * 4;
+                if (r < R && d < hd) {
+                    uint2 ku = *reinterpret_cast<const uint2 *>(kp + d);
+                    uint2 vu = *reinterpret_cast<const uint2 *>(vp + d);
+                    __nv_bfloat162 k0, k1, v0, v1;
+                    memcpy(&k0, &ku.x, 4); memcpy(&k1, &ku.y, 4);
+                    memcpy(&v0, &vu.x, 4); memcpy(&v1, &vu.y, 4);
+                    float2 kf0 = __bfloat1622float2(k0), kf1 = __bfloat1622float2(k1);
+                    float2 vf0 = __bfloat1622float2(v0), vf1 = __bfloat1622float2(v1);
+                    dp += qr[r * 4 + 0] * kf0.x + qr[r * 4 + 1] * kf0.y
+                        + qr[r * 4 + 2] * kf1.x + qr[r * 4 + 3] * kf1.y;
+                    vr[r * 4 + 0] = vf0.x; vr[r * 4 + 1] = vf0.y;
+                    vr[r * 4 + 2] = vf1.x; vr[r * 4 + 3] = vf1.y;
+                } else {
+                    vr[r * 4 + 0] = vr[r * 4 + 1] = vr[r * 4 + 2] = vr[r * 4 + 3] = 0.f;
+                }
+            }
+        } else {
+            const float *kp = (const float *)kp_raw;
+            const float *vp = (const float *)vp_raw;
+            #pragma unroll
+            for (int r = 0; r < 2; r++) {
+                int d = (lane + r * 32) * 4;
+                if (r < R && d < hd) {
+                    float4 k4 = *reinterpret_cast<const float4 *>(kp + d);
+                    float4 v4 = *reinterpret_cast<const float4 *>(vp + d);
+                    dp += qr[r * 4 + 0] * k4.x + qr[r * 4 + 1] * k4.y
+                        + qr[r * 4 + 2] * k4.z + qr[r * 4 + 3] * k4.w;
+                    vr[r * 4 + 0] = v4.x; vr[r * 4 + 1] = v4.y;
+                    vr[r * 4 + 2] = v4.z; vr[r * 4 + 3] = v4.w;
+                } else {
+                    vr[r * 4 + 0] = vr[r * 4 + 1] = vr[r * 4 + 2] = vr[r * 4 + 3] = 0.f;
+                }
+            }
+        }
+    } else {
+        if constexpr (KV_BF16) {
+            const __nv_bfloat16 *kp = (const __nv_bfloat16 *)kp_raw;
+            const __nv_bfloat16 *vp = (const __nv_bfloat16 *)vp_raw;
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                int d = lane + r * 32;
+                if (r < R && d < hd) {
+                    dp += qr[r] * __bfloat162float(kp[d]);
+                    vr[r] = __bfloat162float(vp[d]);
+                } else {
+                    vr[r] = 0.f;
+                }
+            }
+        } else {
+            const float *kp = (const float *)kp_raw;
+            const float *vp = (const float *)vp_raw;
+            #pragma unroll
+            for (int r = 0; r < 8; r++) {
+                int d = lane + r * 32;
+                if (r < R && d < hd) {
+                    dp += qr[r] * kp[d];
+                    vr[r] = vp[d];
+                } else {
+                    vr[r] = 0.f;
+                }
+            }
+        }
+    }
+    return warp_all_sum(dp);
+}
+
+__device__ __forceinline__ void sdpa_online_update(float lg, float &mw, float &lw,
+                                                   float orv[8], const float vr[8],
+                                                   int vec4, int R) {
+    float m_new = fmaxf(mw, lg);
+    float alpha = (lw > 0.f) ? expf(mw - m_new) : 0.f;
+    float p = expf(lg - m_new);
+    lw = lw * alpha + p;
+    if (vec4) {
+        #pragma unroll
+        for (int r = 0; r < 8; r++) orv[r] = orv[r] * alpha + p * vr[r];
+    } else {
+        #pragma unroll
+        for (int r = 0; r < 8; r++) if (r < R) orv[r] = orv[r] * alpha + p * vr[r];
+    }
+    mw = m_new;
+}
+
+__device__ __forceinline__ void sdpa_store_warp_smem(float s_o_row[256], const float orv[8],
+                                                     int hd, int lane, int vec4, int R) {
+    if (vec4) {
+        #pragma unroll
+        for (int r = 0; r < 2; r++) {
+            int d = (lane + r * 32) * 4;
+            if (r < R && d < hd) {
+                s_o_row[d + 0] = orv[r * 4 + 0]; s_o_row[d + 1] = orv[r * 4 + 1];
+                s_o_row[d + 2] = orv[r * 4 + 2]; s_o_row[d + 3] = orv[r * 4 + 3];
+            }
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < 8; r++) {
+            int d = lane + r * 32;
+            if (r < R && d < hd) s_o_row[d] = orv[r];
+        }
+    }
+}
+
 template<int KV_BF16>
 __global__ void sdpa_kernel(const float * __restrict__ q,
                             const void * __restrict__ k_cur, const void * __restrict__ v_cur,
@@ -1112,11 +1092,7 @@ __global__ void sdpa_kernel(const float * __restrict__ q,
     const int n = qpos - t0 + 1;
     const int n_rel = n < ext ? n : ext;
 
-    float tau = 1.f;
-    if (!local && log_floor > 0.0) {
-        double en = (double)(qpos + 1) / log_floor;
-        if (en > 1.0) tau = 1.f + log_alpha * (float)log(en);
-    }
+    const float tau = sdpa_tau(local, qpos, log_floor, log_alpha);
     const float scale = rsqrtf((float)hd);
 
     /* Cache rv[dr] and precompute rel_logits[0..n_rel) in shared memory (up to 1024) */
@@ -1136,137 +1112,29 @@ __global__ void sdpa_kernel(const float * __restrict__ q,
         __syncthreads();
     }
 
-    /* Each lane holds up to 8 elements of q and output accumulator (supports hd <= 256).
-     * When hd is a multiple of 4, pack 4 contiguous elements per lane (uint2/float4 loads). */
     const float *qv = q + (size_t)s * qdim + h * hd;
     float qr[8], orv[8];
     const int vec4 = ((hd & 3) == 0 && (hd >> 2) <= 64);
     const int R = vec4 ? ((hd + 127) >> 7) : ((hd + 31) >> 5);
-    if (vec4) {
-        #pragma unroll
-        for (int r = 0; r < 2; r++) {
-            int d = (lane + r * 32) * 4;
-            if (r < R && d < hd) {
-                float4 q4 = *reinterpret_cast<const float4 *>(qv + d);
-                qr[r * 4 + 0] = q4.x; qr[r * 4 + 1] = q4.y; qr[r * 4 + 2] = q4.z; qr[r * 4 + 3] = q4.w;
-            } else {
-                qr[r * 4 + 0] = qr[r * 4 + 1] = qr[r * 4 + 2] = qr[r * 4 + 3] = 0.f;
-            }
-            orv[r * 4 + 0] = orv[r * 4 + 1] = orv[r * 4 + 2] = orv[r * 4 + 3] = 0.f;
-        }
-    } else {
-        #pragma unroll
-        for (int r = 0; r < 8; r++) {
-            int d = lane + r * 32;
-            qr[r] = (r < R && d < hd) ? qv[d] : 0.f;
-            orv[r] = 0.f;
-        }
-    }
+    sdpa_load_q_regs(qv, qr, orv, hd, lane, vec4, R);
 
     float mw = -1e30f;
     float lw = 0.f;
-
-    const __nv_bfloat16 *Khb = KV_BF16 ? ((const __nv_bfloat16 *)K_cache + (size_t)g * stride * hd) : nullptr;
-    const __nv_bfloat16 *Vhb = KV_BF16 ? ((const __nv_bfloat16 *)V_cache + (size_t)g * stride * hd) : nullptr;
-    const __nv_bfloat16 *Kbb = KV_BF16 ? ((const __nv_bfloat16 *)k_cur + (size_t)g * hd) : nullptr;
-    const __nv_bfloat16 *Vbb = KV_BF16 ? ((const __nv_bfloat16 *)v_cur + (size_t)g * hd) : nullptr;
-
-    const float *Khf = !KV_BF16 ? ((const float *)K_cache + (size_t)g * stride * hd) : nullptr;
-    const float *Vhf = !KV_BF16 ? ((const float *)V_cache + (size_t)g * stride * hd) : nullptr;
-    const float *Kbf = !KV_BF16 ? ((const float *)k_cur + (size_t)g * hd) : nullptr;
-    const float *Vbf = !KV_BF16 ? ((const float *)v_cur + (size_t)g * hd) : nullptr;
+    const size_t elem_sz = KV_BF16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    const char *Kh = (const char *)K_cache + (size_t)g * stride * hd * elem_sz;
+    const char *Vh = (const char *)V_cache + (size_t)g * stride * hd * elem_sz;
+    const char *Kb = (const char *)k_cur + (size_t)g * hd * elem_sz;
+    const char *Vb = (const char *)v_cur + (size_t)g * hd * elem_sz;
 
     for (int t = t0 + wid; t <= qpos; t += 4) {
         const int dist = qpos - t;
-        float dp = 0.f;
+        const size_t slot = (size_t)(local ? (t % stride) : t);
+        const void *kp = (t < tb) ? (const void *)(Kh + slot * hd * elem_sz)
+                                  : (const void *)(Kb + (size_t)(t - pos0) * kvdim * elem_sz);
+        const void *vp = (t < tb) ? (const void *)(Vh + slot * hd * elem_sz)
+                                  : (const void *)(Vb + (size_t)(t - pos0) * kvdim * elem_sz);
         float vr[8];
-        if (vec4) {
-            if (KV_BF16) {
-                const __nv_bfloat16 *kp = (t < tb)
-                    ? (Khb + (size_t)(local ? (t % stride) : t) * hd)
-                    : (Kbb + (size_t)(t - pos0) * kvdim);
-                const __nv_bfloat16 *vp = (t < tb)
-                    ? (Vhb + (size_t)(local ? (t % stride) : t) * hd)
-                    : (Vbb + (size_t)(t - pos0) * kvdim);
-                #pragma unroll
-                for (int r = 0; r < 2; r++) {
-                    int d = (lane + r * 32) * 4;
-                    if (r < R && d < hd) {
-                        uint2 ku = *reinterpret_cast<const uint2 *>(kp + d);
-                        uint2 vu = *reinterpret_cast<const uint2 *>(vp + d);
-                        __nv_bfloat162 k0, k1, v0, v1;
-                        memcpy(&k0, &ku.x, 4); memcpy(&k1, &ku.y, 4);
-                        memcpy(&v0, &vu.x, 4); memcpy(&v1, &vu.y, 4);
-                        float2 kf0 = __bfloat1622float2(k0), kf1 = __bfloat1622float2(k1);
-                        float2 vf0 = __bfloat1622float2(v0), vf1 = __bfloat1622float2(v1);
-                        dp += qr[r * 4 + 0] * kf0.x + qr[r * 4 + 1] * kf0.y
-                            + qr[r * 4 + 2] * kf1.x + qr[r * 4 + 3] * kf1.y;
-                        vr[r * 4 + 0] = vf0.x; vr[r * 4 + 1] = vf0.y;
-                        vr[r * 4 + 2] = vf1.x; vr[r * 4 + 3] = vf1.y;
-                    } else {
-                        vr[r * 4 + 0] = vr[r * 4 + 1] = vr[r * 4 + 2] = vr[r * 4 + 3] = 0.f;
-                    }
-                }
-            } else {
-                const float *kp = (t < tb)
-                    ? (Khf + (size_t)(local ? (t % stride) : t) * hd)
-                    : (Kbf + (size_t)(t - pos0) * kvdim);
-                const float *vp = (t < tb)
-                    ? (Vhf + (size_t)(local ? (t % stride) : t) * hd)
-                    : (Vbf + (size_t)(t - pos0) * kvdim);
-                #pragma unroll
-                for (int r = 0; r < 2; r++) {
-                    int d = (lane + r * 32) * 4;
-                    if (r < R && d < hd) {
-                        float4 k4 = *reinterpret_cast<const float4 *>(kp + d);
-                        float4 v4 = *reinterpret_cast<const float4 *>(vp + d);
-                        dp += qr[r * 4 + 0] * k4.x + qr[r * 4 + 1] * k4.y
-                            + qr[r * 4 + 2] * k4.z + qr[r * 4 + 3] * k4.w;
-                        vr[r * 4 + 0] = v4.x; vr[r * 4 + 1] = v4.y;
-                        vr[r * 4 + 2] = v4.z; vr[r * 4 + 3] = v4.w;
-                    } else {
-                        vr[r * 4 + 0] = vr[r * 4 + 1] = vr[r * 4 + 2] = vr[r * 4 + 3] = 0.f;
-                    }
-                }
-            }
-        } else {
-            if (KV_BF16) {
-                const __nv_bfloat16 *kp = (t < tb)
-                    ? (Khb + (size_t)(local ? (t % stride) : t) * hd)
-                    : (Kbb + (size_t)(t - pos0) * kvdim);
-                const __nv_bfloat16 *vp = (t < tb)
-                    ? (Vhb + (size_t)(local ? (t % stride) : t) * hd)
-                    : (Vbb + (size_t)(t - pos0) * kvdim);
-                #pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    int d = lane + r * 32;
-                    if (r < R && d < hd) {
-                        dp += qr[r] * __bfloat162float(kp[d]);
-                        vr[r] = __bfloat162float(vp[d]);
-                    } else {
-                        vr[r] = 0.f;
-                    }
-                }
-            } else {
-                const float *kp = (t < tb)
-                    ? (Khf + (size_t)(local ? (t % stride) : t) * hd)
-                    : (Kbf + (size_t)(t - pos0) * kvdim);
-                const float *vp = (t < tb)
-                    ? (Vhf + (size_t)(local ? (t % stride) : t) * hd)
-                    : (Vbf + (size_t)(t - pos0) * kvdim);
-                #pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    int d = lane + r * 32;
-                    if (r < R && d < hd) {
-                        dp += qr[r] * kp[d];
-                        vr[r] = vp[d];
-                    } else {
-                        vr[r] = 0.f;
-                    }
-                }
-            }
-        }
-        dp = warp_all_sum(dp);
+        float dp = sdpa_kv_dot_load<KV_BF16>(kp, vp, qr, vr, hd, lane, vec4, R);
 
         float rel = 0.f;
         if (dist < ext) {
@@ -1276,40 +1144,13 @@ __global__ void sdpa_kernel(const float * __restrict__ q,
                 for (int d = 0; d < dr; d++) rel += rv[d] * relp[(size_t)d * ext + dist];
             }
         }
-        float lg = tau * (dp * scale + rel);
-        float m_new = fmaxf(mw, lg);
-        float alpha = (lw > 0.f) ? expf(mw - m_new) : 0.f;
-        float p = expf(lg - m_new);
-        lw = lw * alpha + p;
-        if (vec4) {
-            #pragma unroll
-            for (int r = 0; r < 8; r++) orv[r] = orv[r] * alpha + p * vr[r];
-        } else {
-            #pragma unroll
-            for (int r = 0; r < 8; r++) if (r < R) orv[r] = orv[r] * alpha + p * vr[r];
-        }
-        mw = m_new;
+        sdpa_online_update(tau * (dp * scale + rel), mw, lw, orv, vr, vec4, R);
     }
 
     /* Merge 4 warps + sink_h in shared memory */
     __shared__ float s_m[4], s_l[4], s_o[4][256];
     if (!lane) { s_m[wid] = mw; s_l[wid] = lw; }
-    if (vec4) {
-        #pragma unroll
-        for (int r = 0; r < 2; r++) {
-            int d = (lane + r * 32) * 4;
-            if (r < R && d < hd) {
-                s_o[wid][d + 0] = orv[r * 4 + 0]; s_o[wid][d + 1] = orv[r * 4 + 1];
-                s_o[wid][d + 2] = orv[r * 4 + 2]; s_o[wid][d + 3] = orv[r * 4 + 3];
-            }
-        }
-    } else {
-        #pragma unroll
-        for (int r = 0; r < 8; r++) {
-            int d = lane + r * 32;
-            if (r < R && d < hd) s_o[wid][d] = orv[r];
-        }
-    }
+    sdpa_store_warp_smem(s_o[wid], orv, hd, lane, vec4, R);
     __syncthreads();
 
     if (wid == 0) {
@@ -1393,11 +1234,7 @@ __global__ void sdpa_s1_splitk_kernel(const float * __restrict__ q,
 
     const int group = H / KV;
     const int g = h / group;
-    float tau = 1.f;
-    if (!local && log_floor > 0.0) {
-        double en = (double)(pos0 + 1) / log_floor;
-        if (en > 1.0) tau = 1.f + log_alpha * (float)log(en);
-    }
+    const float tau = sdpa_tau(local, pos0, log_floor, log_alpha);
     const float scale = rsqrtf((float)hd);
 
     __shared__ float s_rv[64];
@@ -1424,109 +1261,23 @@ __global__ void sdpa_s1_splitk_kernel(const float * __restrict__ q,
     float qr[8], orv[8];
     const int vec4 = ((hd & 3) == 0 && (hd >> 2) <= 64);
     const int R = vec4 ? ((hd + 127) >> 7) : ((hd + 31) >> 5);
-
-    if (vec4) {
-        /* 32 lanes x 4 floats = 128 floats per R-step (1 step for hd=128, 2 steps for hd=256!) */
-        #pragma unroll
-        for (int r = 0; r < 2; r++) {
-            int d = (lane + r * 32) * 4;
-            if (r < R && d < hd) {
-                float4 q4 = *reinterpret_cast<const float4 *>(qv + d);
-                qr[r * 4 + 0] = q4.x; qr[r * 4 + 1] = q4.y; qr[r * 4 + 2] = q4.z; qr[r * 4 + 3] = q4.w;
-            } else {
-                qr[r * 4 + 0] = qr[r * 4 + 1] = qr[r * 4 + 2] = qr[r * 4 + 3] = 0.f;
-            }
-            orv[r * 4 + 0] = orv[r * 4 + 1] = orv[r * 4 + 2] = orv[r * 4 + 3] = 0.f;
-        }
-    } else {
-        #pragma unroll
-        for (int r = 0; r < 8; r++) {
-            int d = lane + r * 32;
-            qr[r] = (r < R && d < hd) ? qv[d] : 0.f;
-            orv[r] = 0.f;
-        }
-    }
+    sdpa_load_q_regs(qv, qr, orv, hd, lane, vec4, R);
 
     float mw = -1e30f;
     float lw = 0.f;
-
-    const __nv_bfloat16 *Khb = KV_BF16 ? ((const __nv_bfloat16 *)K_cache + (size_t)g * stride * hd) : nullptr;
-    const __nv_bfloat16 *Vhb = KV_BF16 ? ((const __nv_bfloat16 *)V_cache + (size_t)g * stride * hd) : nullptr;
-    const __nv_bfloat16 *Kbb = KV_BF16 ? ((const __nv_bfloat16 *)k_cur + (size_t)g * hd) : nullptr;
-    const __nv_bfloat16 *Vbb = KV_BF16 ? ((const __nv_bfloat16 *)v_cur + (size_t)g * hd) : nullptr;
-
-    const float *Khf = !KV_BF16 ? ((const float *)K_cache + (size_t)g * stride * hd) : nullptr;
-    const float *Vhf = !KV_BF16 ? ((const float *)V_cache + (size_t)g * stride * hd) : nullptr;
-    const float *Kbf = !KV_BF16 ? ((const float *)k_cur + (size_t)g * hd) : nullptr;
-    const float *Vbf = !KV_BF16 ? ((const float *)v_cur + (size_t)g * hd) : nullptr;
+    const size_t elem_sz = KV_BF16 ? sizeof(__nv_bfloat16) : sizeof(float);
+    const char *Kh = (const char *)K_cache + (size_t)g * stride * hd * elem_sz;
+    const char *Vh = (const char *)V_cache + (size_t)g * stride * hd * elem_sz;
+    const void *Kb = (const char *)k_cur + (size_t)g * hd * elem_sz;
+    const void *Vb = (const char *)v_cur + (size_t)g * hd * elem_sz;
 
     for (int t = ts + wid; t < te; t += 4) {
         const int dist = pos0 - t;
-        float dp = 0.f;
+        const size_t slot = (size_t)(local ? (t % stride) : t);
+        const void *kp = (t < pos0) ? (const void *)(Kh + slot * hd * elem_sz) : Kb;
+        const void *vp = (t < pos0) ? (const void *)(Vh + slot * hd * elem_sz) : Vb;
         float vr[8];
-        if (vec4) {
-            if (KV_BF16) {
-                const __nv_bfloat16 *kp = (t < pos0) ? (Khb + (size_t)(local ? (t % stride) : t) * hd) : Kbb;
-                const __nv_bfloat16 *vp = (t < pos0) ? (Vhb + (size_t)(local ? (t % stride) : t) * hd) : Vbb;
-                #pragma unroll
-                for (int r = 0; r < 2; r++) {
-                    int d = (lane + r * 32) * 4;
-                    if (r < R && d < hd) {
-                        uint2 ku = *reinterpret_cast<const uint2 *>(kp + d);
-                        uint2 vu = *reinterpret_cast<const uint2 *>(vp + d);
-                        __nv_bfloat162 k0, k1, v0, v1;
-                        memcpy(&k0, &ku.x, 4); memcpy(&k1, &ku.y, 4);
-                        memcpy(&v0, &vu.x, 4); memcpy(&v1, &vu.y, 4);
-                        float2 kf0 = __bfloat1622float2(k0), kf1 = __bfloat1622float2(k1);
-                        float2 vf0 = __bfloat1622float2(v0), vf1 = __bfloat1622float2(v1);
-                        dp += qr[r * 4 + 0] * kf0.x + qr[r * 4 + 1] * kf0.y
-                            + qr[r * 4 + 2] * kf1.x + qr[r * 4 + 3] * kf1.y;
-                        vr[r * 4 + 0] = vf0.x; vr[r * 4 + 1] = vf0.y;
-                        vr[r * 4 + 2] = vf1.x; vr[r * 4 + 3] = vf1.y;
-                    } else {
-                        vr[r * 4 + 0] = vr[r * 4 + 1] = vr[r * 4 + 2] = vr[r * 4 + 3] = 0.f;
-                    }
-                }
-            } else {
-                const float *kp = (t < pos0) ? (Khf + (size_t)(local ? (t % stride) : t) * hd) : Kbf;
-                const float *vp = (t < pos0) ? (Vhf + (size_t)(local ? (t % stride) : t) * hd) : Vbf;
-                #pragma unroll
-                for (int r = 0; r < 2; r++) {
-                    int d = (lane + r * 32) * 4;
-                    if (r < R && d < hd) {
-                        float4 k4 = *reinterpret_cast<const float4 *>(kp + d);
-                        float4 v4 = *reinterpret_cast<const float4 *>(vp + d);
-                        dp += qr[r * 4 + 0] * k4.x + qr[r * 4 + 1] * k4.y
-                            + qr[r * 4 + 2] * k4.z + qr[r * 4 + 3] * k4.w;
-                        vr[r * 4 + 0] = v4.x; vr[r * 4 + 1] = v4.y;
-                        vr[r * 4 + 2] = v4.z; vr[r * 4 + 3] = v4.w;
-                    } else {
-                        vr[r * 4 + 0] = vr[r * 4 + 1] = vr[r * 4 + 2] = vr[r * 4 + 3] = 0.f;
-                    }
-                }
-            }
-        } else {
-            if (KV_BF16) {
-                const __nv_bfloat16 *kp = (t < pos0) ? (Khb + (size_t)(local ? (t % stride) : t) * hd) : Kbb;
-                const __nv_bfloat16 *vp = (t < pos0) ? (Vhb + (size_t)(local ? (t % stride) : t) * hd) : Vbb;
-                #pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    int d = lane + r * 32;
-                    if (r < R && d < hd) { dp += qr[r] * __bfloat162float(kp[d]); vr[r] = __bfloat162float(vp[d]); }
-                    else vr[r] = 0.f;
-                }
-            } else {
-                const float *kp = (t < pos0) ? (Khf + (size_t)(local ? (t % stride) : t) * hd) : Kbf;
-                const float *vp = (t < pos0) ? (Vhf + (size_t)(local ? (t % stride) : t) * hd) : Vbf;
-                #pragma unroll
-                for (int r = 0; r < 8; r++) {
-                    int d = lane + r * 32;
-                    if (r < R && d < hd) { dp += qr[r] * kp[d]; vr[r] = vp[d]; }
-                    else vr[r] = 0.f;
-                }
-            }
-        }
-        dp = warp_all_sum(dp);
+        float dp = sdpa_kv_dot_load<KV_BF16>(kp, vp, qr, vr, hd, lane, vec4, R);
 
         /* Use coalesced precomputed s_rl when active; fallback to warp dot for huge splits */
         float rel = 0.f;
@@ -1542,39 +1293,12 @@ __global__ void sdpa_s1_splitk_kernel(const float * __restrict__ q,
                 rel = warp_all_sum(rpart);
             }
         }
-        float lg = tau * (dp * scale + rel);
-        float m_new = fmaxf(mw, lg);
-        float alpha = (lw > 0.f) ? expf(mw - m_new) : 0.f;
-        float p = expf(lg - m_new);
-        lw = lw * alpha + p;
-        if (vec4) {
-            #pragma unroll
-            for (int r = 0; r < 8; r++) orv[r] = orv[r] * alpha + p * vr[r];
-        } else {
-            #pragma unroll
-            for (int r = 0; r < 8; r++) if (r < R) orv[r] = orv[r] * alpha + p * vr[r];
-        }
-        mw = m_new;
+        sdpa_online_update(tau * (dp * scale + rel), mw, lw, orv, vr, vec4, R);
     }
 
     __shared__ float s_m[4], s_l[4], s_o[4][256];
     if (!lane) { s_m[wid] = mw; s_l[wid] = lw; }
-    if (vec4) {
-        #pragma unroll
-        for (int r = 0; r < 2; r++) {
-            int d = (lane + r * 32) * 4;
-            if (r < R && d < hd) {
-                s_o[wid][d + 0] = orv[r * 4 + 0]; s_o[wid][d + 1] = orv[r * 4 + 1];
-                s_o[wid][d + 2] = orv[r * 4 + 2]; s_o[wid][d + 3] = orv[r * 4 + 3];
-            }
-        }
-    } else {
-        #pragma unroll
-        for (int r = 0; r < 8; r++) {
-            int d = lane + r * 32;
-            if (r < R && d < hd) s_o[wid][d] = orv[r];
-        }
-    }
+    sdpa_store_warp_smem(s_o[wid], orv, hd, lane, vec4, R);
     __syncthreads();
 
     if (wid == 0) {
@@ -1763,58 +1487,7 @@ __global__ void gather_rows_f32_and_bf16_kernel(float * __restrict__ xg_f32,
     if (write_bf16) xg_bf16[idx] = __float2bfloat16_rn(v);
 }
 
-/* ---------------- MoE S=1 fused kernels (ALL 5 expert formats, pure ALU + smem x) ---------------- */
-__device__ __forceinline__ float dot_u32_q4(uint32_t w, float4 x0, float4 x1) {
-    return x0.x * (float)((int)(w & 0xFu) - 8)
-         + x0.y * (float)((int)((w >> 4) & 0xFu) - 8)
-         + x0.z * (float)((int)((w >> 8) & 0xFu) - 8)
-         + x0.w * (float)((int)((w >> 12) & 0xFu) - 8)
-         + x1.x * (float)((int)((w >> 16) & 0xFu) - 8)
-         + x1.y * (float)((int)((w >> 20) & 0xFu) - 8)
-         + x1.z * (float)((int)((w >> 24) & 0xFu) - 8)
-         + x1.w * (float)((int)((w >> 28) & 0xFu) - 8);
-}
-
-__device__ __forceinline__ float dot_u32_q4g64(uint32_t w, float4 xlo, float4 xhi) {
-    return xlo.x * (float)((int)(w & 0xFu) - 8)
-         + xhi.x * (float)((int)((w >> 4) & 0xFu) - 8)
-         + xlo.y * (float)((int)((w >> 8) & 0xFu) - 8)
-         + xhi.y * (float)((int)((w >> 12) & 0xFu) - 8)
-         + xlo.z * (float)((int)((w >> 16) & 0xFu) - 8)
-         + xhi.z * (float)((int)((w >> 20) & 0xFu) - 8)
-         + xlo.w * (float)((int)((w >> 24) & 0xFu) - 8)
-         + xhi.w * (float)((int)((w >> 28) & 0xFu) - 8);
-}
-
-__device__ __forceinline__ float dot_u32_fp4(uint32_t w, float4 x0, float4 x1) {
-    return x0.x * dev_fp4(w & 0xFu)
-         + x0.y * dev_fp4((w >> 4) & 0xFu)
-         + x0.z * dev_fp4((w >> 8) & 0xFu)
-         + x0.w * dev_fp4((w >> 12) & 0xFu)
-         + x1.x * dev_fp4((w >> 16) & 0xFu)
-         + x1.y * dev_fp4((w >> 20) & 0xFu)
-         + x1.z * dev_fp4((w >> 24) & 0xFu)
-         + x1.w * dev_fp4((w >> 28) & 0xFu);
-}
-
-__device__ __forceinline__ float dot_u32_fp4_shfl(uint32_t w, float4 x0, float4 x1, float lut) {
-    return x0.x * __shfl_sync(0xffffffffu, lut, (int)(w & 0xFu))
-         + x0.y * __shfl_sync(0xffffffffu, lut, (int)((w >> 4) & 0xFu))
-         + x0.z * __shfl_sync(0xffffffffu, lut, (int)((w >> 8) & 0xFu))
-         + x0.w * __shfl_sync(0xffffffffu, lut, (int)((w >> 12) & 0xFu))
-         + x1.x * __shfl_sync(0xffffffffu, lut, (int)((w >> 16) & 0xFu))
-         + x1.y * __shfl_sync(0xffffffffu, lut, (int)((w >> 20) & 0xFu))
-         + x1.z * __shfl_sync(0xffffffffu, lut, (int)((w >> 24) & 0xFu))
-         + x1.w * __shfl_sync(0xffffffffu, lut, (int)((w >> 28) & 0xFu));
-}
-
-__device__ __forceinline__ float dot_u32_e4m3(uint32_t w, float4 x0) {
-    return x0.x * dev_e4m3(w & 0xFFu)
-         + x0.y * dev_e4m3((w >> 8) & 0xFFu)
-         + x0.z * dev_e4m3((w >> 16) & 0xFFu)
-         + x0.w * dev_e4m3((w >> 24) & 0xFFu);
-}
-
+/* ---------------- MoE S=1 fused kernels (ALL 5 expert formats, pure ALU + __ldg) ---------------- */
 template<int FMT>
 __device__ __forceinline__ float dot_expert_row(const void * __restrict__ Q,
                                                 const void * __restrict__ S_ptr,
@@ -2605,18 +2278,15 @@ static void launch_mmw(float *y, const float *x, Ink2CudaWt W, int S, int I, int
                        int f32_act, float logit_cap, const __nv_bfloat16 *xh_preconv) {
     if (S == 1) {
         if (W.is_bf16) {
-            if (O <= 256) {
-                gemv_bf16_smallo_s1_kernel<<<(unsigned)O, 128, 0, g_st>>>((const __nv_bfloat16 *)W.d, x, y, I, O, logit_cap);
-            } else {
-                /* 8 warps/block, 2 rows/warp = 16 rows/block (reuses s_x across 16 rows) */
-                gemv_bf16_vec_kernel<<<(unsigned)((O + 15) / 16), 256, 0, g_st>>>((const __nv_bfloat16 *)W.d, x, y, I, O, logit_cap);
-            }
+            if (O <= 256)
+                gemv_smallo_s1_kernel<1><<<(unsigned)O, 128, 0, g_st>>>(W.d, x, y, I, O, logit_cap);
+            else
+                gemv_vec_kernel<1><<<(unsigned)((O + 15) / 16), 256, 0, g_st>>>(W.d, x, y, I, O, logit_cap);
         } else {
-            if (O <= 256) {
-                gemv_f32_smallo_s1_kernel<<<(unsigned)O, 128, 0, g_st>>>((const float *)W.d, x, y, I, O, logit_cap);
-            } else {
-                gemv_f32_vec_kernel<<<(unsigned)((O + 7) / 8), 128, 0, g_st>>>((const float *)W.d, x, y, I, O, logit_cap);
-            }
+            if (O <= 256)
+                gemv_smallo_s1_kernel<0><<<(unsigned)O, 128, 0, g_st>>>(W.d, x, y, I, O, logit_cap);
+            else
+                gemv_vec_kernel<0><<<(unsigned)((O + 7) / 8), 128, 0, g_st>>>(W.d, x, y, I, O, logit_cap);
         }
         return;
     }

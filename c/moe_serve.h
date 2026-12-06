@@ -104,4 +104,41 @@ static const char *serve_fit(int np, int *max_tok, int ctx_max) {
     return NULL;
 }
 
+static void moe_serve_emit_data(const char *id, const char *buf, int len) {
+    printf("DATA %s %d\n", id, len > 0 ? len : 0);
+    if (len > 0) fwrite(buf, 1, (size_t)len, stdout);
+    printf("\n");
+    fflush(stdout);
+}
+
+static void moe_serve_emit_done(const char *id, int gen, double dt, double hit_pct,
+                                double rss, int np, int limited) {
+    printf("DONE %s STAT %d %.3f %.1f %.2f %d %d\n",
+           id, gen, dt > 0 ? gen / dt : 0.0, hit_pct, rss, np, limited);
+    fflush(stdout);
+}
+
+/* Shared serial serve loop: unbuffers stdin, emits READY + initial STAT, drains
+ * SUBMIT/CANCEL requests, and dispatches each non-cancelled request to `on_req`. */
+static void moe_serve_loop(void *ctx, double init_rss, void (*on_req)(void *ctx, SReq *q)) {
+    setvbuf(stdin, NULL, _IONBF, 0);
+    fputs("\x01\x01READY\x01\x01\n", stdout);
+    printf("STAT 0 0.0 0.0 %.2f 0 0\n", init_rss);
+    fflush(stdout);
+    for (;;) {
+        if (!g_qn) {
+            if (serve_read_cmd(NULL) < 0) break;
+            continue;
+        }
+        SReq q = g_q[0];
+        memmove(g_q, g_q + 1, (size_t)(--g_qn) * sizeof(SReq));
+        if (serve_take_cancel(q.id)) {
+            moe_serve_emit_done(q.id, 0, 0.0, 100.0, init_rss, 0, 0);
+        } else {
+            on_req(ctx, &q);
+        }
+        free(q.payload);
+    }
+}
+
 #endif

@@ -1185,17 +1185,16 @@ static void serve_one(Model *m, Tok *T, SReq *q) {
     int gen = 0, limited = 1, pos = np, cancelled = 0;
     for (int s = 0; s < q->max_tok && !cancelled; s++) {
         int tk = sample_logits(lg, c->vocab, q->temp, q->top_p);
-        int is_eos = 0; for (int e = 0; e < c->n_eos; e++) if (tk == c->eos[e]) is_eos = 1;
-        if (is_eos) { limited = 0; break; }
+        if (moe_is_eos(c->eos, c->n_eos, tk)) { limited = 0; break; }
         int nb = tok_decode(T, &tk, 1, buf, sizeof(buf) - 1);
-        printf("DATA %s %d\n", q->id, nb); fwrite(buf, 1, (size_t)nb, stdout); fputc('\n', stdout); fflush(stdout);
+        moe_serve_emit_data(q->id, buf, nb);
         gen++;
         forward(m, &kv, &tk, 1, pos, Hd); pos++;
         compute_logits(m, Hd, lg);
         while (stdin_readable()) { int r = serve_read_cmd(q->id); if (r < 0) { free(ids); free(lg); free(Hd); kv_free(&kv, c->n_layers); return; } if (r > 0) { cancelled = 1; limited = 0; } }
     }
     double dt = now_s() - t0;
-    printf("DONE %s STAT %d %.3f %.1f %.2f %d %d\n", q->id, gen, dt > 0 ? gen / dt : 0.0, 100.0, rss_gb(), np, limited);
+    moe_serve_emit_done(q->id, gen, dt, 100.0, rss_gb(), np, limited);
     printf("PROF %.3f %d %d 0.000 0.000 %.3f 0.000 0.000 %d\n", dt, np, gen, dt, gen + 1);
     fflush(stdout);
     free(ids); free(lg); free(Hd); kv_free(&kv, c->n_layers);
@@ -1537,18 +1536,17 @@ drain:
     free(S); free(Hd); free(lg); free(kvs); free(ids); free(of);
 }
 
+typedef struct { Model *m; Tok *T; } LagServeCtx;
+static void lag_serve_req(void *ctx, SReq *q) {
+    LagServeCtx *sc = (LagServeCtx *)ctx;
+    serve_one(sc->m, sc->T, q);
+}
+
 static void serve_loop(Model *m, Tok *T) {
-    serve_banner();
-    for (;;) {
-        while (!g_qn) if (serve_read_cmd(NULL) < 0) return;
-        SReq q = g_q[0];
-        memmove(g_q, g_q + 1, (size_t)(--g_qn) * sizeof(SReq));
-        /* a CANCEL that arrived while this one was still queued (the old loop ran it anyway) */
-        if (serve_take_cancel(q.id)) {
-            printf("DONE %s STAT 0 0.000 100.0 %.2f 0 0\n", q.id, rss_gb()); fflush(stdout);
-        } else serve_one(m, T, &q);
-        free(q.payload);
-    }
+    const char *sd = getenv("SEED");
+    g_rng ^= sd ? (uint64_t)strtoull(sd, NULL, 10) : (uint64_t)time(NULL) * 2654435761u;
+    LagServeCtx sctx = { m, T };
+    moe_serve_loop(&sctx, rss_gb(), lag_serve_req);
 }
 
 /* ---------- oracle harness ---------- */

@@ -1355,4 +1355,151 @@ static void moe_gemm_vnni_q4_tiled_st(float *y, const int8_t *xi, const float *x
 }
 #endif
 
+/* ---------- unified multi-format expert bank dispatchers ----------
+ * Collapses repeated per-format switch blocks (F32, Q4, Q4G64, NVFP4, MXFP8)
+ * into zero-overhead static inline calls with identical pointer math. */
+enum {
+    MOE_XF_F32   = 0,
+    MOE_XF_Q4    = 1,
+    MOE_XF_Q4G64 = 2,
+    MOE_XF_NVFP4 = 3,
+    MOE_XF_MXFP8 = 4
+};
+
+typedef struct {
+    int fmt;
+    const float *f32;
+    const uint8_t *q;
+    const float *sf;
+    const uint8_t *bs;
+    const float *al;
+    int O;
+    int I;
+} MoeExpertBank;
+
+#if defined(MOE_HAS_TILED)
+static inline void moe_xbank_gemv_range(const MoeExpertBank *b, int e, float *y,
+                                        const float *x, int o0, int o1) {
+    const int64_t I = b->I, O = b->O;
+    switch (b->fmt) {
+    case MOE_XF_Q4:
+        moe_q4_gemv_range(y, x, b->q + (int64_t)e * O * (I / 2), b->sf + (int64_t)e * O, (int)I, o0, o1);
+        break;
+    case MOE_XF_Q4G64:
+        moe_q4g64_gemv_range(y, x, b->q + (int64_t)e * O * (I / 2), b->sf + (int64_t)e * O * (I / 64), (int)I, o0, o1);
+        break;
+    case MOE_XF_NVFP4:
+        moe_nvfp4_gemv_range(y, x, b->q + (int64_t)e * O * (I / 2), b->bs + (int64_t)e * O * (I / 16), b->al[e], (int)I, o0, o1);
+        break;
+    case MOE_XF_MXFP8:
+        moe_mxfp8_gemv_range(y, x, b->q + (int64_t)e * O * I, b->bs + (int64_t)e * O * (I / 32), (int)I, o0, o1);
+        break;
+    default:
+        moe_f32_gemv_range(y, x, b->f32 + (int64_t)e * O * I, (int)I, o0, o1);
+        break;
+    }
+}
+
+static inline void moe_xbank_gemm_f32_st(const MoeExpertBank *b, int e, float *y,
+                                         const float *x, int S, float *wf) {
+    const int64_t I = b->I, O = b->O;
+    switch (b->fmt) {
+    case MOE_XF_Q4:
+        moe_gemm_tiled_st(y, x, S, (int)I, (int)O, b->q + (int64_t)e * O * (I / 2),
+                          moe_deq_q4, NULL, b->sf + (int64_t)e * O, wf);
+        break;
+    case MOE_XF_Q4G64:
+        moe_gemm_tiled_st(y, x, S, (int)I, (int)O, b->q + (int64_t)e * O * (I / 2),
+                          moe_deq_q4g64, b->sf + (int64_t)e * O * (I / 64), NULL, wf);
+        break;
+    case MOE_XF_NVFP4: {
+        moe_nvfp4_aux aux = { b->bs + (int64_t)e * O * (I / 16), b->al[e] };
+        moe_gemm_tiled_st(y, x, S, (int)I, (int)O, b->q + (int64_t)e * O * (I / 2),
+                          moe_deq_nvfp4, &aux, NULL, wf);
+        break;
+    }
+    case MOE_XF_MXFP8:
+        moe_gemm_tiled_st(y, x, S, (int)I, (int)O, b->q + (int64_t)e * O * I,
+                          moe_deq_mxfp8, b->bs + (int64_t)e * O * (I / 32), NULL, wf);
+        break;
+    default:
+        moe_gemm_tiled_st(y, x, S, (int)I, (int)O, b->f32 + (int64_t)e * O * I, NULL, NULL, NULL, NULL);
+        break;
+    }
+}
+#endif
+
+#if defined(__AVX512BF16__)
+static inline void moe_xbank_gemm_bf16_st(const MoeExpertBank *b, int e, float *y,
+                                          const uint16_t *xh, int S, uint16_t *wb) {
+    const int64_t I = b->I, O = b->O;
+    switch (b->fmt) {
+    case MOE_XF_Q4:
+        moe_gemm_bf16_tiled_st(y, xh, S, (int)I, (int)O, b->q + (int64_t)e * O * (I / 2),
+                               moe_deq_q4_bf16, NULL, b->sf + (int64_t)e * O, wb);
+        break;
+    case MOE_XF_Q4G64:
+        moe_gemm_bf16_tiled_st(y, xh, S, (int)I, (int)O, b->q + (int64_t)e * O * (I / 2),
+                               moe_deq_q4g64_bf16, b->sf + (int64_t)e * O * (I / 64), NULL, wb);
+        break;
+    case MOE_XF_NVFP4: {
+        moe_nvfp4_aux aux = { b->bs + (int64_t)e * O * (I / 16), b->al[e] };
+        moe_gemm_bf16_tiled_st(y, xh, S, (int)I, (int)O, b->q + (int64_t)e * O * (I / 2),
+                               moe_deq_nvfp4_bf16, &aux, NULL, wb);
+        break;
+    }
+    case MOE_XF_MXFP8:
+        moe_gemm_bf16_tiled_st(y, xh, S, (int)I, (int)O, b->q + (int64_t)e * O * I,
+                               moe_deq_mxfp8_bf16, b->bs + (int64_t)e * O * (I / 32), NULL, wb);
+        break;
+    default:
+        break;
+    }
+}
+#endif
+
+static inline void moe_xbank_matmul_k(const MoeExpertBank *b, int e, float *y,
+                                      const float *x, int qmode, int exact) {
+    const int64_t I = b->I, O = b->O;
+    switch (b->fmt) {
+    case MOE_XF_Q4:
+        matmul_q4_k(y, x, b->q + (int64_t)e * O * (I / 2), b->sf + (int64_t)e * O, (int)I, (int)O, qmode, exact);
+        break;
+    case MOE_XF_Q4G64:
+        matmul_q4g64_k(y, x, b->q + (int64_t)e * O * (I / 2), b->sf + (int64_t)e * O * (I / 64), (int)I, (int)O, qmode, exact);
+        break;
+    case MOE_XF_NVFP4:
+        matmul_nvfp4_k(y, x, b->q + (int64_t)e * O * (I / 2), b->bs + (int64_t)e * O * (I / 16), b->al[e], (int)I, (int)O, exact);
+        break;
+    case MOE_XF_MXFP8:
+        matmul_mxfp8_k(y, x, b->q + (int64_t)e * O * I, b->bs + (int64_t)e * O * (I / 32), (int)I, (int)O, exact);
+        break;
+    default:
+        matmul_f32(y, x, b->f32 + (int64_t)e * O * I, 1, (int)I, (int)O, exact);
+        break;
+    }
+}
+
+static inline void moe_xbank_matmul_kb(const MoeExpertBank *b, int e, float *y,
+                                       const float *x, int S, int qmode, int exact) {
+    const int64_t I = b->I, O = b->O;
+    switch (b->fmt) {
+    case MOE_XF_Q4:
+        matmul_q4_kb(y, x, b->q + (int64_t)e * O * (I / 2), b->sf + (int64_t)e * O, S, (int)I, (int)O, qmode, exact);
+        break;
+    case MOE_XF_Q4G64:
+        matmul_q4g64_kb(y, x, b->q + (int64_t)e * O * (I / 2), b->sf + (int64_t)e * O * (I / 64), S, (int)I, (int)O, qmode, exact);
+        break;
+    case MOE_XF_NVFP4:
+        matmul_nvfp4_kb(y, x, b->q + (int64_t)e * O * (I / 2), b->bs + (int64_t)e * O * (I / 16), b->al[e], S, (int)I, (int)O, exact);
+        break;
+    case MOE_XF_MXFP8:
+        matmul_mxfp8_kb(y, x, b->q + (int64_t)e * O * I, b->bs + (int64_t)e * O * (I / 32), S, (int)I, (int)O, exact);
+        break;
+    default:
+        matmul_f32(y, x, b->f32 + (int64_t)e * O * I, S, (int)I, (int)O, exact);
+        break;
+    }
+}
+
 #endif

@@ -46,7 +46,9 @@
 #include "moe_attn.h"
 #include "moe_linattn.h"
 #include "moe_sample.h"
+#include "moe_util.h"
 #include "moe_serve.h"
+#include "moe_oracle.h"
 #include "st.h"
 #include "tok.h"
 
@@ -121,27 +123,11 @@ typedef struct {
     int len;
 } State;
 
-static float *falloc(int64_t n) {
-    float *p = malloc((size_t)n * sizeof(float));
-    if (!p) { fprintf(stderr, "OOM %lld floats\n", (long long)n); exit(1); }
-    return p;
-}
-
 /* ---------- loading ---------- */
-static double jnum(jval *o, const char *k, double dflt) {
-    jval *v = json_get(o, k);
-    return (v && v->t == J_NUM) ? v->num : dflt;
-}
-
 static void cfg_load(Cfg *c, const char *dir) {
     char path[1024];
     snprintf(path, sizeof(path), "%s/config.json", dir);
-    FILE *f = fopen(path, "rb");
-    if (!f) { fprintf(stderr, "cannot open %s\n", path); exit(1); }
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    char *buf = malloc(n + 1);
-    if (fread(buf, 1, n, f) != (size_t)n) { fprintf(stderr, "short read config\n"); exit(1); }
-    buf[n] = 0; fclose(f);
+    char *buf = moe_read_file(path, NULL);
     char *arena = NULL;
     jval *root = json_parse(buf, &arena);
     /* multimodal checkpoints nest the text config; the tiny oracle does not */
@@ -1108,86 +1094,20 @@ static void forward(Model *m, State *s, const int *ids, int n, int pos0, float *
 }
 
 /* ---------- oracle ---------- */
-static char *read_file(const char *p, long *len) {
-    FILE *f = fopen(p, "rb");
-    if (!f) { fprintf(stderr, "cannot open %s\n", p); exit(1); }
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    char *b = malloc(n + 1);
-    if (fread(b, 1, n, f) != (size_t)n) { fprintf(stderr, "short read %s\n", p); exit(1); }
-    b[n] = 0; fclose(f); *len = n; return b;
+static void *qw_ora_new(void *ctx, int max_ctx) {
+    State *s = malloc(sizeof(State));
+    if (!s) { fprintf(stderr, "OOM\n"); exit(1); }
+    state_init((Model *)ctx, s, max_ctx);
+    return s;
+}
+static void qw_ora_free(void *ctx, void *st) { state_free((Model *)ctx, (State *)st); free(st); }
+static void qw_ora_fwd(void *ctx, void *st, const int *ids, int S, int pos0, float *logits, int all) {
+    forward((Model *)ctx, (State *)st, ids, S, pos0, logits, all);
 }
 
 static int run_oracle(Model *m, const char *ref_path) {
-    long rn;
-    char *rbuf = read_file(ref_path, &rn);
-    char *arena = NULL;
-    jval *r = json_parse(rbuf, &arena);
-    jval *pj = json_get(r, "prompt_ids"), *fj = json_get(r, "full_ids"), *tj = json_get(r, "tf_pred");
-    if (!pj || !fj || !tj) { fprintf(stderr, "ref json missing keys\n"); return 1; }
-    int np = pj->len, nf = fj->len;
-    int *prompt = malloc(sizeof(int) * np), *full = malloc(sizeof(int) * nf);
-    int *tf = malloc(sizeof(int) * tj->len);
-    for (int i = 0; i < np; i++) prompt[i] = (int)pj->kids[i]->num;
-    for (int i = 0; i < nf; i++) full[i] = (int)fj->kids[i]->num;
-    for (int i = 0; i < tj->len; i++) tf[i] = (int)tj->kids[i]->num;
-    double ppl_ref = jnum(r, "ppl_ref", 0);
-
-    Cfg *c = &m->c;
-    int V = c->V;
-
-    /* 1. teacher forcing: argmax at every position, plus perplexity */
-    State s; state_init(m, &s, nf + 8);
-    float *lg = falloc((int64_t)nf * V);
-    forward(m, &s, full, nf, 0, lg, 1);
-    int tf_ok = 0;
-    double nll = 0;
-    for (int t = 0; t < nf; t++) {
-        const float *l = lg + (int64_t)t * V;
-        int arg = 0;
-        for (int i = 1; i < V; i++) if (l[i] > l[arg]) arg = i;
-        if (t < tj->len && arg == tf[t]) tf_ok++;
-        else if (getenv("QW_TF") && t < tj->len)
-            fprintf(stderr, "  tf mismatch at pos %d: ref %d got %d\n", t, tf[t], arg);
-        if (t + 1 < nf) {
-            float mx = l[0];
-            for (int i = 1; i < V; i++) if (l[i] > mx) mx = l[i];
-            double sum = 0;
-            for (int i = 0; i < V; i++) sum += exp((double)l[i] - mx);
-            nll -= ((double)l[full[t + 1]] - mx) - log(sum);
-        }
-    }
-    double ppl = exp(nll / (nf - 1));
-    state_free(m, &s);
-    free(lg);
-
-    /* 2. greedy generation with the KV/recurrent state, which must reproduce full_ids —
-     * this is the check that the incremental path agrees with the one-shot path. */
-    State s2; state_init(m, &s2, nf + 8);
-    float *l1 = falloc(V);
-    int gen_ok = 0, ngen = nf - np;
-    forward(m, &s2, prompt, np, 0, l1, 0);
-    int *got = malloc(sizeof(int) * ngen);
-    for (int i = 0; i < ngen; i++) {
-        int arg = 0;
-        for (int v = 1; v < V; v++) if (l1[v] > l1[arg]) arg = v;
-        got[i] = arg;
-        if (arg == full[np + i]) gen_ok++;
-        if (i + 1 < ngen) forward(m, &s2, &arg, 1, np + i, l1, 0);
-    }
-    state_free(m, &s2);
-
-    printf("teacher forcing: %d/%d   greedy: %d/%d   ppl %.4f (ref %.4f, %+.2f%%)\n",
-           tf_ok, (int)tj->len, gen_ok, ngen, ppl, ppl_ref,
-           ppl_ref > 0 ? (ppl - ppl_ref) / ppl_ref * 100 : 0);
-    if (gen_ok != ngen) {
-        printf("  ref: "); for (int i = 0; i < ngen; i++) printf("%d ", full[np + i]);
-        printf("\n  got: "); for (int i = 0; i < ngen; i++) printf("%d ", got[i]);
-        printf("\n");
-    }
-    int ok = (tf_ok == (int)tj->len) && (gen_ok == ngen);
-    printf("%s\n", ok ? "ORACLE PASS" : "ORACLE FAIL");
-    free(rbuf); free(arena); free(prompt); free(full); free(tf); free(l1); free(got);
-    return !ok;
+    const MoeOracleOps ops = { m, m->c.V, 1, "QW_TF", qw_ora_new, qw_ora_free, qw_ora_fwd };
+    return moe_oracle_run(&ops, ref_path);
 }
 
 /* ---------- serve mode: the openai_server.py gateway protocol ----------
@@ -1219,12 +1139,9 @@ static void serve_one(Model *m, Tok *T, SReq *q) {
     int gen = 0, limited = 1, pos = np, cancelled = 0;
     for (int i = 0; i < q->max_tok && !cancelled; i++) {
         int tk = sample_logits(lg, c->V, q->temp, q->top_p);
-        int is_eos = 0;
-        for (int e = 0; e < c->n_eos; e++) if (tk == c->eos[e]) is_eos = 1;
-        if (is_eos) { limited = 0; break; }
+        if (moe_is_eos(c->eos, c->n_eos, tk)) { limited = 0; break; }
         int nb = tok_decode(T, &tk, 1, buf, sizeof(buf) - 1);
-        printf("DATA %s %d\n", q->id, nb);
-        fwrite(buf, 1, (size_t)nb, stdout); fputc('\n', stdout); fflush(stdout);
+        moe_serve_emit_data(q->id, buf, nb);
         gen++;
         forward(m, &s, &tk, 1, pos, lg, 0); pos++;
         while (stdin_readable()) {
@@ -1234,8 +1151,7 @@ static void serve_one(Model *m, Tok *T, SReq *q) {
         }
     }
     double dt = now_s() - t0;
-    printf("DONE %s STAT %d %.3f %.1f %.2f %d %d\n", q->id, gen,
-           dt > 0 ? gen / dt : 0.0, 100.0, rss_gb(), np, limited);
+    moe_serve_emit_done(q->id, gen, dt, 100.0, rss_gb(), np, limited);
     printf("PROF %.3f %d %d 0.000 0.000 %.3f 0.000 0.000 %d\n", dt, np, gen, dt, gen + 1);
     fflush(stdout);
     free(ids); free(lg); state_free(m, &s);
@@ -1406,22 +1322,17 @@ done:
     free(S); free(lg); free(sp); free(pos); free(tk); free(map);
 }
 
+typedef struct { Model *m; Tok *T; } QwServeCtx;
+static void qw_serve_req(void *ctx, SReq *q) {
+    QwServeCtx *sc = (QwServeCtx *)ctx;
+    serve_one(sc->m, sc->T, q);
+}
+
 static void serve_loop(Model *m, Tok *T) {
-    setvbuf(stdin, NULL, _IONBF, 0);
     const char *sd = getenv("SEED");
     g_rng ^= sd ? (uint64_t)strtoull(sd, NULL, 10) : (uint64_t)time(NULL) * 2654435761u;
-    fputs("\x01\x01READY\x01\x01\n", stdout);
-    printf("STAT 0 0.0 0.0 %.2f 0 0\n", rss_gb());
-    fflush(stdout);
-    for (;;) {
-        while (!g_qn) if (serve_read_cmd(NULL) < 0) return;
-        SReq q = g_q[0];
-        memmove(g_q, g_q + 1, (size_t)(--g_qn) * sizeof(SReq));
-        if (serve_take_cancel(q.id)) {
-            printf("DONE %s STAT 0 0.000 100.0 %.2f 0 0\n", q.id, rss_gb()); fflush(stdout);
-        } else serve_one(m, T, &q);
-        free(q.payload);
-    }
+    QwServeCtx sctx = { m, T };
+    moe_serve_loop(&sctx, rss_gb(), qw_serve_req);
 }
 
 /* ---------- main ---------- */
@@ -1502,8 +1413,9 @@ int main(int argc, char **argv) {
         snprintf(tpb, sizeof(tpb), "%s/tokenizer.json", snap);
         tok_load(&Tb, tpb);
         long tnb = 0;
-        char *txt = pfile ? read_file(pfile, &tnb) : (prompt ? strdup(prompt) : NULL);
+        char *txt = pfile ? moe_read_file(pfile, &tnb) : (prompt ? strdup(prompt) : NULL);
         if (!txt) { fprintf(stderr, "BATCH needs -f or -p\n"); return 1; }
+        if (!pfile) tnb = (long)strlen(txt);
         int capb = (int)tnb + 16;
         int *pids = malloc(sizeof(int) * capb);
         int npb = tok_encode(&Tb, txt, (int)tnb, pids, capb);
@@ -1588,7 +1500,7 @@ int main(int argc, char **argv) {
     tok_load(&T, tp);
     char *text = NULL;
     long tn = 0;
-    if (pfile) text = read_file(pfile, &tn);
+    if (pfile) text = moe_read_file(pfile, &tn);
     else if (prompt) { text = strdup(prompt); tn = strlen(text); }
     else { fprintf(stderr, "give -f <file> or -p <prompt>, or a ref .json for the oracle\n"); return 1; }
 

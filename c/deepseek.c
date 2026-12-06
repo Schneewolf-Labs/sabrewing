@@ -68,6 +68,7 @@
 #include "moe_sample.h"
 #include "moe_util.h"     /* moe_omp_autotune: cap the OpenMP team to physical cores */
 #include "moe_hc.h"       /* mHC: shared with glm53.c */
+#include "moe_oracle.h"   /* unified 3-gate oracle runner */
 #ifdef COLI_CUDA
 #include "backend_cuda_laguna.h"
 #endif
@@ -166,12 +167,6 @@ typedef struct {
 } LState;
 
 typedef struct { LState *l; int len; } State;
-
-static float *fzalloc(int64_t n) {
-    float *p = calloc((size_t)n, sizeof(float));
-    if (!p) { fprintf(stderr, "OOM %lld floats\n", (long long)n); exit(1); }
-    return p;
-}
 
 /* ---------- config loading ---------- */
 
@@ -1167,10 +1162,7 @@ static void attn_forward(Model *m, Layer *L, State *s, int li, const float *xn, 
     float *acc = falloc((int64_t)H * hd);
     /* Per-THREAD logit scratch (not per-head): the head loop below runs in parallel,
      * and threads are capped at the core count while H is 64. */
-    int nth = 1;
-#ifdef _OPENMP
-    nth = omp_get_max_threads();
-#endif
+    int nth = moe_omp_maxt();
     int64_t lcap = nk + (ncomp > 0 ? ncomp : 1);
     float *lgs = falloc((int64_t)nth * lcap);
     int *srcs = malloc(sizeof(int) * (size_t)nth * lcap);
@@ -1182,10 +1174,7 @@ static void attn_forward(Model *m, Layer *L, State *s, int li, const float *xn, 
          * pure parallelisation: no numerics change from the schedule. */
         #pragma omp parallel for schedule(static)
         for (int h = 0; h < H; h++) {
-            int tid = 0;
-#ifdef _OPENMP
-            tid = omp_get_thread_num();
-#endif
+            int tid = moe_omp_tid();
             float *lg = lgs + (int64_t)tid * lcap;
             int *src = srcs + (int64_t)tid * lcap;
             const float *qh = q + ((int64_t)t * H + h) * hd;
@@ -1316,134 +1305,24 @@ static void forward(Model *m, State *s, const int *ids, int n, int pos0, float *
 }
 
 /* ---------- oracle ---------- */
-static char *read_file(const char *p, long *len) {
-    FILE *f = fopen(p, "rb");
-    if (!f) { fprintf(stderr, "cannot open %s\n", p); exit(1); }
-    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
-    char *b = malloc(n + 1);
-    if (fread(b, 1, n, f) != (size_t)n) { fprintf(stderr, "short read %s\n", p); exit(1); }
-    b[n] = 0; fclose(f); *len = n; return b;
+static void *ds_ora_new(void *ctx, int max_ctx) {
+    (void)max_ctx;
+    State *s = malloc(sizeof(State));
+    if (!s) { fprintf(stderr, "OOM\n"); exit(1); }
+    state_init((Model *)ctx, s);
+    return s;
+}
+static void ds_ora_free(void *ctx, void *st) { state_free((Model *)ctx, (State *)st); free(st); }
+static void ds_ora_fwd(void *ctx, void *st, const int *ids, int S, int pos0, float *logits, int all) {
+    forward((Model *)ctx, (State *)st, ids, S, pos0, logits, all);
 }
 
 static int run_oracle(Model *m, const char *ref_path) {
-    long rn;
-    char *rbuf = read_file(ref_path, &rn);
-    char *arena = NULL;
-    jval *r = json_parse(rbuf, &arena);
-    jval *pj = json_get(r, "prompt_ids"), *fj = json_get(r, "full_ids"), *tj = json_get(r, "tf_pred");
-    if (!pj || !fj || !tj) { fprintf(stderr, "ref json missing keys\n"); return 1; }
-    int np = pj->len, nf = fj->len;
-    int *prompt = calloc(np > 0 ? np : 1, sizeof(int)), *full = calloc(nf > 0 ? nf : 1, sizeof(int));
-    int *tf = calloc(tj->len > 0 ? tj->len : 1, sizeof(int));
-    for (int i = 0; i < np; i++) prompt[i] = (int)pj->kids[i]->num;
-    for (int i = 0; i < nf; i++) full[i] = (int)fj->kids[i]->num;
-    for (int i = 0; i < tj->len; i++) tf[i] = (int)tj->kids[i]->num;
-    double ppl_ref = jnum(r, "ppl_ref", 0);
-    int V = m->c.V;
-
-    /* 1. teacher forcing in one pass: argmax everywhere, plus perplexity */
-    State s; state_init(m, &s);
-    float *lg = falloc((int64_t)nf * V);
-    forward(m, &s, full, nf, 0, lg, 1);
-    int tf_ok = 0; double nll = 0;
-    for (int t = 0; t < nf; t++) {
-        const float *l = lg + (int64_t)t * V;
-        int arg = 0;
-        for (int i = 1; i < V; i++) if (l[i] > l[arg]) arg = i;
-        if (t < tj->len && arg == tf[t]) tf_ok++;
-        else if (getenv("DS_TF") && t < tj->len)
-            fprintf(stderr, "  tf mismatch at pos %d: ref %d got %d\n", t, tf[t], arg);
-        if (t + 1 < nf) {
-            float mx = l[0];
-            for (int i = 1; i < V; i++) if (l[i] > mx) mx = l[i];
-            double sum = 0;
-            for (int i = 0; i < V; i++) sum += exp((double)l[i] - mx);
-            nll -= ((double)l[full[t + 1]] - mx) - log(sum);
-        }
-    }
-    double ppl = exp(nll / (nf - 1));
-
-    /* Optional numeric gate. The transformers oracle ships argmaxes only; the pure-Python
-     * reference (tools/dsv4_ref.py) also ships the final logit row, which catches drift
-     * that argmax rounds away. */
-    int num_ok = 1; double maxdiff = 0;
-    jval *lj = json_get(r, "logits_last");
-    if (lj && lj->t == J_ARR && lj->len == V) {
-        const float *l = lg + (int64_t)(nf - 1) * V;
-        double scale = 0;
-        for (int i = 0; i < V; i++) { double a = fabs(lj->kids[i]->num); if (a > scale) scale = a; }
-        if (scale < 1e-6) scale = 1e-6;
-        for (int i = 0; i < V; i++) {
-            double d = fabs((double)l[i] - lj->kids[i]->num);
-            if (d > maxdiff) maxdiff = d;
-        }
-        num_ok = maxdiff / scale < 1e-3;
-        printf("logits: max|diff| %.3e over %d (rel %.2e vs ref scale %.3f) — %s\n",
-               maxdiff, V, maxdiff / scale, scale, num_ok ? "ok" : "TOO LARGE");
-    }
-    state_free(m, &s); free(lg);
-
-    /* 2. incremental greedy generation: the compressor buffers, the sliding ring and the
-     * indexer state all have to agree with the one-shot pass */
-    State s2; state_init(m, &s2);
-    float *l1 = falloc(V);
-    int gen_ok = 0, ngen = nf - np;
-    forward(m, &s2, prompt, np, 0, l1, 0);
-    int *got = malloc(sizeof(int) * (ngen > 0 ? ngen : 1));
-    for (int i = 0; i < ngen; i++) {
-        int arg = 0;
-        for (int v = 1; v < V; v++) if (l1[v] > l1[arg]) arg = v;
-        got[i] = arg;
-        if (arg == full[np + i]) gen_ok++;
-        if (i + 1 < ngen) forward(m, &s2, &arg, 1, np + i, l1, 0);
-    }
-    state_free(m, &s2);
-
-    /* 3. split prefill: the same prompt in two chunks must land on the same logits as one
-     * shot. Nothing upstream covers this — it is the only check on the compressor buffers
-     * and the CSA overlap slice being carried correctly across a call boundary with n > 1,
-     * which is exactly the state the window scheme is easiest to get wrong in. */
-    int split_ok = 1; double split_diff = 0;
-    if (np >= 4) {
-        int cut = np / 2;
-        State a, b;
-        state_init(m, &a); state_init(m, &b);
-        float *la = falloc(V), *lb = falloc(V);
-        forward(m, &a, prompt, np, 0, la, 0);
-        forward(m, &b, prompt, cut, 0, lb, 0);
-        forward(m, &b, prompt + cut, np - cut, cut, lb, 0);
-        double sc = 0;
-        for (int i = 0; i < V; i++) { double v = fabs(la[i]); if (v > sc) sc = v; }
-        if (sc < 1e-6) sc = 1e-6;
-        for (int i = 0; i < V; i++) {
-            double d = fabs((double)la[i] - lb[i]);
-            if (d > split_diff) split_diff = d;
-        }
-        split_ok = split_diff / sc < 1e-4;
-        printf("split prefill (%d+%d): max|diff| %.3e — %s\n",
-               cut, np - cut, split_diff, split_ok ? "ok" : "DIVERGED");
-        state_free(m, &a); state_free(m, &b); free(la); free(lb);
-    }
-
-    printf("teacher forcing: %d/%d   greedy: %d/%d   ppl %.4f (ref %.4f, %+.2f%%)\n",
-           tf_ok, (int)tj->len, gen_ok, ngen, ppl, ppl_ref,
-           ppl_ref > 0 ? (ppl - ppl_ref) / ppl_ref * 100 : 0);
-    if (gen_ok != ngen) {
-        printf("  ref: "); for (int i = 0; i < ngen; i++) printf("%d ", full[np + i]);
-        printf("\n  got: "); for (int i = 0; i < ngen; i++) printf("%d ", got[i]);
-        printf("\n");
-    }
-    int ok = (tf_ok == (int)tj->len) && (gen_ok == ngen) && num_ok && split_ok;
-    printf("%s\n", ok ? "ORACLE PASS" : "ORACLE FAIL");
-    free(rbuf); free(arena); free(prompt); free(full); free(tf); free(l1); free(got);
-    return !ok;
+    const MoeOracleOps ops = { m, m->c.V, 1, "DS_TF", ds_ora_new, ds_ora_free, ds_ora_fwd };
+    return moe_oracle_run(&ops, ref_path);
 }
 
 /* ---------- generation ---------- */
-static int argmax_logits(const float *l, int n) {
-    int a = 0; for (int i = 1; i < n; i++) if (l[i] > l[a]) a = i; return a;
-}
-
 static void generate(Model *m, Tok *T, const char *text, int n_gen, float temp, float top_p) {
     Cfg *c = &m->c;
     int cap = (int)strlen(text) + 16;
@@ -1461,10 +1340,8 @@ static void generate(Model *m, Tok *T, const char *text, int n_gen, float temp, 
     double td = now_s();
     int ngen = 0;
     for (int i = 0; i < n_gen; i++) {
-        int tk = temp > 0 ? sample_logits(lg, c->V, temp, top_p) : argmax_logits(lg, c->V);
-        int stop = 0;
-        for (int e = 0; e < c->n_eos; e++) if (tk == c->eos[e]) stop = 1;
-        if (stop) break;
+        int tk = temp > 0 ? sample_logits(lg, c->V, temp, top_p) : moe_argmax(lg, c->V);
+        if (moe_is_eos(c->eos, c->n_eos, tk)) break;
         char buf[512];
         int bl = tok_decode(T, &tk, 1, buf, sizeof(buf) - 1);
         if (bl > 0) { fwrite(buf, 1, bl, stdout); fflush(stdout); }
@@ -1607,8 +1484,7 @@ int main(int argc, char **argv) {
 
     if (ref) { g_exact = 1; return run_oracle(&m, ref); }
 
-    long tn = 0;
-    char *txt = pfile ? read_file(pfile, &tn) : (prompt ? strdup(prompt) : NULL);
+    char *txt = pfile ? moe_read_file(pfile, NULL) : (prompt ? strdup(prompt) : NULL);
     if (!txt) { fprintf(stderr, "usage: SNAP=dir %s [-f prompt.txt | -p text] [-n tokens] "
                                 "[-t temp] | <ref.json>\n", argv[0]); return 1; }
     char tkp[2048]; snprintf(tkp, sizeof(tkp), "%s/tokenizer.json", snap);
