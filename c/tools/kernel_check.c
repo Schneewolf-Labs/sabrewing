@@ -129,6 +129,32 @@ static int check_batched_bitexact(void) {
                 free(xh); free(wb); free(yr);
             }
 #endif
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+            if (I % 64 == 0 && S == 7 && O == 258) {
+                int8_t *xi = malloc((size_t)S * I);
+                float *xsc = malloc((size_t)S * 4), *yr = malloc((size_t)S * O * 4);
+                int32_t *xsum = malloc((size_t)S * 4);
+                uint8_t *wu = malloc((size_t)MOE_TO * I);
+                moe_quant_x_i8_rows(xi, xsc, xsum, x, S, I);
+                matmul_q4_kb(yr, x, pk, sc, S, I, O, MOE_Q4_F32, 0);
+                moe_gemm_vnni_q4_tiled_st(yb, xi, xsc, xsum, S, I, O, pk, sc, wu);
+                double num = 0, den = 0;
+                for (int64_t j = 0; j < (int64_t)S * O; j++) { double d = (double)yb[j] - yr[j]; num += d * d; den += (double)yr[j] * yr[j]; }
+                if (sqrt(num / (den + 1e-30)) >= 3e-2) {
+                    printf("  FAIL: q4_vnni I=%d O=%d S=%d L2rel=%.3e\n", I, O, S, sqrt(num / (den + 1e-30)));
+                    ok = 0;
+                }
+                for (int s = 0; s < S; s++) {
+                    moe_gemm_vnni_q4_tiled_st(y1, xi + (size_t)s * I, xsc + s, xsum + s, 1, I, O, pk, sc, wu);
+                    if (memcmp(y1, yb + (size_t)s * O, (size_t)O * 4)) {
+                        printf("  FAIL: q4_vnni I=%d O=%d S=%d row %d differs from S=1\n", I, O, S, s);
+                        ok = 0;
+                        break;
+                    }
+                }
+                free(xi); free(xsc); free(xsum); free(wu); free(yr);
+            }
+#endif
             free(x); free(yb); free(y1);
         }
         free(W); free(sc); free(sc64); free(Wb); free(pk); free(es); free(nvsc); free(fp8w);
@@ -324,6 +350,13 @@ int main(void) {
             for (int k = 0; k < 16; k++) raw[k] = (uint8_t)(b + k);
             _mm512_storeu_ps(got, moe_e4m3_avx512(_mm_loadu_si128((const __m128i*)raw)));
             for (int k = 0; k < 16; k++) if (got[k] != moe_e4m3(raw[k])) bad_e4++;
+        }
+#elif defined(__AVX2__) && defined(__FMA__)
+        for (int b = 0; b < 256; b += 8) {
+            uint8_t raw[8]; float got[8];
+            for (int k = 0; k < 8; k++) raw[k] = (uint8_t)(b + k);
+            _mm256_storeu_ps(got, moe_e4m3_avx2(_mm_loadl_epi64((const __m128i*)raw)));
+            for (int k = 0; k < 8; k++) if (got[k] != moe_e4m3(raw[k])) bad_e4++;
         }
 #endif
         printf("fp8 e4m3 decode (all 256 bytes): %s\n", bad_e4 ? "FAIL" : "OK");

@@ -66,7 +66,10 @@ static inline int ink2_omp_maxt(void) { return 1; }
 static int g_exact = 0;        /* double-accumulate GEMMs: the oracle contract */
 static int g_idot = 0;         /* INK2_IDOT=1: int8-act VNNI for int4/int4-g64 experts */
 static int g_f32_act = 0;      /* INK2_F32_ACT=1: force f32 activations (disable vdpbf16ps prefill) */
+static int g_f32_kv = 0;       /* INK2_F32_KV=1: force fp32 KV cache instead of bf16 */
+static int g_no_vnni = 0;      /* INK2_NO_VNNI=1: disable AVX-512 VNNI u8*s8 prefill for int4 experts */
 static int g_prof = 0;
+static inline int use_bf16_kv(void) { return !g_exact && !g_f32_kv; }
 static double g_t_res, g_t_lgate, g_t_aproj, g_t_sdpa, g_t_conv, g_t_moer, g_t_moee, g_t_head;
 static void prof_reset(void) {
     g_t_res = g_t_lgate = g_t_aproj = g_t_sdpa = g_t_conv = g_t_moer = g_t_moee = g_t_head = 0.0;
@@ -148,13 +151,47 @@ typedef struct {
  * `window` KV rows; global layers grow dynamically to `cap` rows. */
 typedef struct {
     float *K, *V;
+    uint16_t *Kb, *Vb;
     float *cs[4];                         /* k, v, attn, mlp conv states [C * (conv_k - 1)] */
     int cap;
+    int kv_bf16;                          /* 1 if KV stored in Kb/Vb (bf16), 0 if K/V (f32) */
 } LState;
 typedef struct { LState *l; int len; } State;
 
 /* ---------- math helpers ---------- */
 static inline float sigmoidf(float x) { return 1.f / (1.f + expf(-x)); }
+
+static inline void ink2_f32_to_bf16_vec(uint16_t *dst, const float *src, int64_t n) {
+    int64_t i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BF16__)
+    for (; i + 32 <= n; i += 32) {
+        __m512 a = _mm512_loadu_ps(src + i), b = _mm512_loadu_ps(src + i + 16);
+        _mm512_storeu_si512(dst + i, (__m512i)_mm512_cvtne2ps_pbh(b, a));
+    }
+#elif defined(__AVX512F__)
+    const __m512i v7fff = _mm512_set1_epi32(0x7FFF), v1 = _mm512_set1_epi32(1);
+    for (; i + 16 <= n; i += 16) {
+        __m512i u = _mm512_castps_si512(_mm512_loadu_ps(src + i));
+        __m512i b = _mm512_add_epi32(v7fff, _mm512_and_si512(_mm512_srli_epi32(u, 16), v1));
+        _mm256_storeu_si256((__m256i*)(dst + i), _mm512_cvtepi32_epi16(_mm512_srli_epi32(_mm512_add_epi32(u, b), 16)));
+    }
+#elif defined(__AVX2__)
+    const __m256i v7fff = _mm256_set1_epi32(0x7FFF), v1 = _mm256_set1_epi32(1);
+    for (; i + 8 <= n; i += 8) {
+        __m256i u = _mm256_castps_si256(_mm256_loadu_ps(src + i));
+        __m256i b = _mm256_add_epi32(v7fff, _mm256_and_si256(_mm256_srli_epi32(u, 16), v1));
+        __m256i r = _mm256_srli_epi32(_mm256_add_epi32(u, b), 16);
+        __m256i p = _mm256_packus_epi32(r, r);
+        p = _mm256_permute4x64_epi64(p, 0xD8);
+        _mm_storeu_si128((__m128i*)(dst + i), _mm256_castsi256_si128(p));
+    }
+#endif
+    for (; i < n; i++) {
+        uint32_t u; memcpy(&u, src + i, 4);
+        u += 0x7FFF + ((u >> 16) & 1);
+        dst[i] = (uint16_t)(u >> 16);
+    }
+}
 
 static inline float dot_exact(const float *a, const float *b, int n) {
     if (g_exact) {
@@ -168,6 +205,14 @@ static inline float dot_exact(const float *a, const float *b, int n) {
     for (; i + 16 <= n; i += 16)
         acc = _mm512_fmadd_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i), acc);
     float s = _mm512_reduce_add_ps(acc);
+    for (; i < n; i++) s += a[i] * b[i];
+    return s;
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc);
+    float s = moe_hsum256(acc);
     for (; i < n; i++) s += a[i] * b[i];
     return s;
 #else
@@ -199,6 +244,24 @@ static inline void unorm_row(float *out, const float *x, int n, float eps) {
         i = 0;
         for (; i + 16 <= n; i += 16)
             _mm512_storeu_ps(out + i, _mm512_mul_ps(_mm512_loadu_ps(x + i), vr));
+        for (; i < n; i++) out[i] = x[i] * r;
+        return;
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    if (!g_exact) {
+        __m256 acc = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 8 <= n; i += 8) {
+            __m256 v = _mm256_loadu_ps(x + i);
+            acc = _mm256_fmadd_ps(v, v, acc);
+        }
+        float ms = moe_hsum256(acc);
+        for (; i < n; i++) ms += x[i] * x[i];
+        float r = 1.f / sqrtf(ms / (float)n + eps);
+        __m256 vr = _mm256_set1_ps(r);
+        i = 0;
+        for (; i + 8 <= n; i += 8)
+            _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_loadu_ps(x + i), vr));
         for (; i < n; i++) out[i] = x[i] * r;
         return;
     }
@@ -244,6 +307,44 @@ static inline void l2clip_row(float *v, const float *s, int n, float thr) {
             i = 0;
             for (; i + 16 <= n; i += 16)
                 _mm512_storeu_ps(v + i, _mm512_mul_ps(_mm512_loadu_ps(v + i), vf));
+            for (; i < n; i++) v[i] *= f;
+        }
+        return;
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    if (!g_exact) {
+        __m256 acc = _mm256_setzero_ps();
+        int i = 0;
+        if (s) {
+            for (; i + 8 <= n; i += 8) {
+                __m256 vv = _mm256_mul_ps(_mm256_loadu_ps(v + i), _mm256_loadu_ps(s + i));
+                _mm256_storeu_ps(v + i, vv);
+                acc = _mm256_fmadd_ps(vv, vv, acc);
+            }
+            float ss = moe_hsum256(acc);
+            for (; i < n; i++) { v[i] *= s[i]; ss += v[i] * v[i]; }
+            float f = thr / (sqrtf(ss) + 1e-6f);
+            if (f < 1.f) {
+                __m256 vf = _mm256_set1_ps(f);
+                i = 0;
+                for (; i + 8 <= n; i += 8)
+                    _mm256_storeu_ps(v + i, _mm256_mul_ps(_mm256_loadu_ps(v + i), vf));
+                for (; i < n; i++) v[i] *= f;
+            }
+            return;
+        }
+        for (; i + 8 <= n; i += 8) {
+            __m256 vv = _mm256_loadu_ps(v + i);
+            acc = _mm256_fmadd_ps(vv, vv, acc);
+        }
+        float ss = moe_hsum256(acc);
+        for (; i < n; i++) ss += v[i] * v[i];
+        float f = thr / (sqrtf(ss) + 1e-6f);
+        if (f < 1.f) {
+            __m256 vf = _mm256_set1_ps(f);
+            i = 0;
+            for (; i + 8 <= n; i += 8)
+                _mm256_storeu_ps(v + i, _mm256_mul_ps(_mm256_loadu_ps(v + i), vf));
             for (; i < n; i++) v[i] *= f;
         }
         return;
@@ -296,6 +397,46 @@ static inline __m512 ink2_sigmoid512(__m512 x) {
     const __m512 v1 = _mm512_set1_ps(1.f);
     return _mm512_div_ps(v1, _mm512_add_ps(v1, ink2_exp512(_mm512_sub_ps(_mm512_setzero_ps(), x))));
 }
+#elif defined(__AVX2__) && defined(__FMA__)
+/* 1-ULP AVX2 expf / tanhf / sigmoidf for !g_exact fast paths. */
+static inline __m256 ink2_exp256(__m256 x) {
+    const __m256 m_lo = _mm256_cmp_ps(x, _mm256_set1_ps(-87.33654475f), _CMP_GE_OQ);
+    x = _mm256_max_ps(x, _mm256_set1_ps(-87.33654475f));
+    x = _mm256_min_ps(x, _mm256_set1_ps( 88.37626266f));
+    const __m256 log2e  = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    __m256 fx = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r  = _mm256_fnmadd_ps(fx, ln2_hi, x);
+    r = _mm256_fnmadd_ps(fx, ln2_lo, r);
+    __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+    p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.f)));
+    __m256i n = _mm256_add_epi32(_mm256_cvtps_epi32(fx), _mm256_set1_epi32(127));
+    return _mm256_and_ps(m_lo, _mm256_mul_ps(p, _mm256_castsi256_ps(_mm256_slli_epi32(n, 23))));
+}
+
+static inline __m256 ink2_tanh256(__m256 x) {
+    const __m256 sm = _mm256_set1_ps(-0.0f);
+    __m256 sgn = _mm256_and_ps(x, sm);
+    __m256 ax  = _mm256_andnot_ps(sm, x);
+    __m256 m_small = _mm256_cmp_ps(ax, _mm256_set1_ps(0.05f), _CMP_LT_OQ);
+    __m256 axc = _mm256_min_ps(ax, _mm256_set1_ps(10.0f));
+    __m256 e2  = ink2_exp256(_mm256_mul_ps(_mm256_set1_ps(-2.f), axc));
+    __m256 big = _mm256_div_ps(_mm256_sub_ps(_mm256_set1_ps(1.f), e2), _mm256_add_ps(_mm256_set1_ps(1.f), e2));
+    __m256 x2  = _mm256_mul_ps(ax, ax);
+    __m256 sml = _mm256_mul_ps(ax, _mm256_fnmadd_ps(x2, _mm256_set1_ps(1.f / 3.f), _mm256_set1_ps(1.f)));
+    return _mm256_or_ps(_mm256_blendv_ps(big, sml, m_small), sgn);
+}
+
+static inline __m256 ink2_sigmoid256(__m256 x) {
+    const __m256 v1 = _mm256_set1_ps(1.f);
+    return _mm256_div_ps(v1, _mm256_add_ps(v1, ink2_exp256(_mm256_sub_ps(_mm256_setzero_ps(), x))));
+}
 #endif
 
 static inline void ink2_glu(const Cfg *c, float *g, const float *u, int64_t n) {
@@ -311,6 +452,24 @@ static inline void ink2_glu(const Cfg *c, float *g, const float *u, int64_t n) {
             __m512 sg = ink2_sigmoid512(gi);
             __m512 tu = _mm512_mul_ps(ink2_tanh512(_mm512_mul_ps(ui, viuc)), vuc);
             _mm512_storeu_ps(g + i, _mm512_mul_ps(_mm512_mul_ps(tg, sg), tu));
+        }
+        for (; i < n; i++) {
+            const float gi = g[i], ui = u[i];
+            g[i] = tanhf(gi / gc) * gc * (1.f / (1.f + expf(-gi))) * (tanhf(ui / uc) * uc);
+        }
+        return;
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    if (!g_exact) {
+        const __m256 vgc = _mm256_set1_ps(gc), vigc = _mm256_set1_ps(1.f / gc);
+        const __m256 vuc = _mm256_set1_ps(uc), viuc = _mm256_set1_ps(1.f / uc);
+        int64_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            __m256 gi = _mm256_loadu_ps(g + i), ui = _mm256_loadu_ps(u + i);
+            __m256 tg = _mm256_mul_ps(ink2_tanh256(_mm256_mul_ps(gi, vigc)), vgc);
+            __m256 sg = ink2_sigmoid256(gi);
+            __m256 tu = _mm256_mul_ps(ink2_tanh256(_mm256_mul_ps(ui, viuc)), vuc);
+            _mm256_storeu_ps(g + i, _mm256_mul_ps(_mm256_mul_ps(tg, sg), tu));
         }
         for (; i < n; i++) {
             const float gi = g[i], ui = u[i];
@@ -335,6 +494,16 @@ static inline void ink2_head_post(const Cfg *c, float *lo, int64_t n) {
         #pragma omp parallel for schedule(static) if (n >= 4096)
         for (int64_t i = 0; i < nv; i += 16)
             _mm512_storeu_ps(lo + i, _mm512_mul_ps(ink2_tanh512(_mm512_mul_ps(_mm512_loadu_ps(lo + i), vic)), vc));
+        for (int64_t i = nv; i < n; i++) lo[i] = tanhf(lo[i] / cap) * cap;
+        return;
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    if (!g_exact) {
+        const __m256 vc = _mm256_set1_ps(cap), vic = _mm256_set1_ps(1.f / cap);
+        const int64_t nv = n & ~(int64_t)7;
+        #pragma omp parallel for schedule(static) if (n >= 4096)
+        for (int64_t i = 0; i < nv; i += 8)
+            _mm256_storeu_ps(lo + i, _mm256_mul_ps(ink2_tanh256(_mm256_mul_ps(_mm256_loadu_ps(lo + i), vic)), vc));
         for (int64_t i = nv; i < n; i++) lo[i] = tanhf(lo[i] / cap) * cap;
         return;
     }
@@ -473,6 +642,18 @@ static void cfg_load(Cfg *c, const char *dir) {
 static float *fzalloc(int64_t n) {
     float *p = calloc((size_t)(n > 0 ? n : 1), sizeof(float));
     if (!p) { fprintf(stderr, "OOM %lld floats\n", (long long)n); exit(1); }
+    return p;
+}
+
+static uint16_t *u16alloc(int64_t n) {
+    uint16_t *p = malloc((size_t)(n > 0 ? n : 1) * sizeof(uint16_t));
+    if (!p) { fprintf(stderr, "OOM %lld bf16\n", (long long)n); exit(1); }
+    return p;
+}
+
+static uint16_t *u16zalloc(int64_t n) {
+    uint16_t *p = calloc((size_t)(n > 0 ? n : 1), sizeof(uint16_t));
+    if (!p) { fprintf(stderr, "OOM %lld bf16\n", (long long)n); exit(1); }
     return p;
 }
 
@@ -772,19 +953,27 @@ static void model_load(Model *m, const char *dir) {
 static void state_init(const Model *m, State *s) {
     const Cfg *c = &m->c;
     const int P = c->conv_k - 1;
+    const int bf16 = use_bf16_kv();
     s->l = calloc((size_t)c->n_state, sizeof(LState));
     if (!s->l) { fprintf(stderr, "OOM state\n"); exit(1); }
     s->len = 0;
     for (int v = 0; v < c->n_state; v++) {
         const int kvdim = L_KV(c, v) * L_HD(c, v);
+        s->l[v].kv_bf16 = bf16;
         s->l[v].cs[0] = fzalloc((int64_t)kvdim * P);
         s->l[v].cs[1] = fzalloc((int64_t)kvdim * P);
         s->l[v].cs[2] = fzalloc((int64_t)c->D * P);
         s->l[v].cs[3] = fzalloc((int64_t)c->D * P);
         if (c->local[v]) {
             s->l[v].cap = c->window;
-            s->l[v].K = fzalloc((int64_t)L_KV(c, v) * c->window * L_HD(c, v));
-            s->l[v].V = fzalloc((int64_t)L_KV(c, v) * c->window * L_HD(c, v));
+            int64_t elems = (int64_t)L_KV(c, v) * c->window * L_HD(c, v);
+            if (bf16) {
+                s->l[v].Kb = u16zalloc(elems);
+                s->l[v].Vb = u16zalloc(elems);
+            } else {
+                s->l[v].K = fzalloc(elems);
+                s->l[v].V = fzalloc(elems);
+            }
         }
     }
 }
@@ -796,17 +985,31 @@ static void state_reserve(const Model *m, State *s, int need) {
         int ncap = s->l[v].cap ? s->l[v].cap : 64;
         while (ncap < need) ncap *= 2;
         const int KV = L_KV(c, v), hd = L_HD(c, v), old = s->l[v].cap;
-        float *nK = fzalloc((int64_t)KV * ncap * hd);
-        float *nV = fzalloc((int64_t)KV * ncap * hd);
-        if (old > 0 && s->len > 0) {
-            const int copy = s->len < old ? s->len : old;
-            for (int h = 0; h < KV; h++) {
-                memcpy(nK + (int64_t)h * ncap * hd, s->l[v].K + (int64_t)h * old * hd, (size_t)copy * hd * sizeof(float));
-                memcpy(nV + (int64_t)h * ncap * hd, s->l[v].V + (int64_t)h * old * hd, (size_t)copy * hd * sizeof(float));
+        if (s->l[v].kv_bf16) {
+            uint16_t *nK = u16zalloc((int64_t)KV * ncap * hd);
+            uint16_t *nV = u16zalloc((int64_t)KV * ncap * hd);
+            if (old > 0 && s->len > 0) {
+                const int copy = s->len < old ? s->len : old;
+                for (int h = 0; h < KV; h++) {
+                    memcpy(nK + (int64_t)h * ncap * hd, s->l[v].Kb + (int64_t)h * old * hd, (size_t)copy * hd * sizeof(uint16_t));
+                    memcpy(nV + (int64_t)h * ncap * hd, s->l[v].Vb + (int64_t)h * old * hd, (size_t)copy * hd * sizeof(uint16_t));
+                }
             }
+            free(s->l[v].Kb); free(s->l[v].Vb);
+            s->l[v].Kb = nK; s->l[v].Vb = nV; s->l[v].cap = ncap;
+        } else {
+            float *nK = fzalloc((int64_t)KV * ncap * hd);
+            float *nV = fzalloc((int64_t)KV * ncap * hd);
+            if (old > 0 && s->len > 0) {
+                const int copy = s->len < old ? s->len : old;
+                for (int h = 0; h < KV; h++) {
+                    memcpy(nK + (int64_t)h * ncap * hd, s->l[v].K + (int64_t)h * old * hd, (size_t)copy * hd * sizeof(float));
+                    memcpy(nV + (int64_t)h * ncap * hd, s->l[v].V + (int64_t)h * old * hd, (size_t)copy * hd * sizeof(float));
+                }
+            }
+            free(s->l[v].K); free(s->l[v].V);
+            s->l[v].K = nK; s->l[v].V = nV; s->l[v].cap = ncap;
         }
-        free(s->l[v].K); free(s->l[v].V);
-        s->l[v].K = nK; s->l[v].V = nV; s->l[v].cap = ncap;
     }
 }
 
@@ -814,6 +1017,7 @@ static void state_free(const Model *m, State *s) {
     if (!s->l) { s->len = 0; return; }
     for (int v = 0; v < m->c.n_state; v++) {
         free(s->l[v].K); free(s->l[v].V);
+        free(s->l[v].Kb); free(s->l[v].Vb);
         for (int b = 0; b < 4; b++) free(s->l[v].cs[b]);
     }
     free(s->l); s->l = NULL; s->len = 0;
@@ -827,6 +1031,8 @@ static void state_clone(const Model *m, State *dst, const State *src) {
     dst->len = src->len;
     for (int v = 0; v < c->n_state; v++) {
         const int KV = L_KV(c, v), hd = L_HD(c, v), kvdim = KV * hd;
+        const int bf16 = src->l[v].kv_bf16;
+        dst->l[v].kv_bf16 = bf16;
         dst->l[v].cs[0] = falloc((int64_t)kvdim * P);
         dst->l[v].cs[1] = falloc((int64_t)kvdim * P);
         dst->l[v].cs[2] = falloc((int64_t)c->D * P);
@@ -838,7 +1044,23 @@ static void state_clone(const Model *m, State *dst, const State *src) {
         if (c->local[v]) {
             const int cap = c->window;
             dst->l[v].cap = cap;
-            if (src->len >= cap) {
+            if (bf16) {
+                if (src->len >= cap) {
+                    dst->l[v].Kb = u16alloc((int64_t)KV * cap * hd);
+                    dst->l[v].Vb = u16alloc((int64_t)KV * cap * hd);
+                    memcpy(dst->l[v].Kb, src->l[v].Kb, (size_t)KV * cap * hd * sizeof(uint16_t));
+                    memcpy(dst->l[v].Vb, src->l[v].Vb, (size_t)KV * cap * hd * sizeof(uint16_t));
+                } else {
+                    dst->l[v].Kb = u16zalloc((int64_t)KV * cap * hd);
+                    dst->l[v].Vb = u16zalloc((int64_t)KV * cap * hd);
+                    if (src->len > 0) {
+                        for (int h = 0; h < KV; h++) {
+                            memcpy(dst->l[v].Kb + (int64_t)h * cap * hd, src->l[v].Kb + (int64_t)h * cap * hd, (size_t)src->len * hd * sizeof(uint16_t));
+                            memcpy(dst->l[v].Vb + (int64_t)h * cap * hd, src->l[v].Vb + (int64_t)h * cap * hd, (size_t)src->len * hd * sizeof(uint16_t));
+                        }
+                    }
+                }
+            } else if (src->len >= cap) {
                 dst->l[v].K = falloc((int64_t)KV * cap * hd);
                 dst->l[v].V = falloc((int64_t)KV * cap * hd);
                 memcpy(dst->l[v].K, src->l[v].K, (size_t)KV * cap * hd * sizeof(float));
@@ -856,11 +1078,20 @@ static void state_clone(const Model *m, State *dst, const State *src) {
         } else if (src->len > 0) {
             const int cap = src->len, scap = src->l[v].cap;
             dst->l[v].cap = cap;
-            dst->l[v].K = falloc((int64_t)KV * cap * hd);
-            dst->l[v].V = falloc((int64_t)KV * cap * hd);
-            for (int h = 0; h < KV; h++) {
-                memcpy(dst->l[v].K + (int64_t)h * cap * hd, src->l[v].K + (int64_t)h * scap * hd, (size_t)cap * hd * sizeof(float));
-                memcpy(dst->l[v].V + (int64_t)h * cap * hd, src->l[v].V + (int64_t)h * scap * hd, (size_t)cap * hd * sizeof(float));
+            if (bf16) {
+                dst->l[v].Kb = u16alloc((int64_t)KV * cap * hd);
+                dst->l[v].Vb = u16alloc((int64_t)KV * cap * hd);
+                for (int h = 0; h < KV; h++) {
+                    memcpy(dst->l[v].Kb + (int64_t)h * cap * hd, src->l[v].Kb + (int64_t)h * scap * hd, (size_t)cap * hd * sizeof(uint16_t));
+                    memcpy(dst->l[v].Vb + (int64_t)h * cap * hd, src->l[v].Vb + (int64_t)h * scap * hd, (size_t)cap * hd * sizeof(uint16_t));
+                }
+            } else {
+                dst->l[v].K = falloc((int64_t)KV * cap * hd);
+                dst->l[v].V = falloc((int64_t)KV * cap * hd);
+                for (int h = 0; h < KV; h++) {
+                    memcpy(dst->l[v].K + (int64_t)h * cap * hd, src->l[v].K + (int64_t)h * scap * hd, (size_t)cap * hd * sizeof(float));
+                    memcpy(dst->l[v].V + (int64_t)h * cap * hd, src->l[v].V + (int64_t)h * scap * hd, (size_t)cap * hd * sizeof(float));
+                }
             }
         }
     }
@@ -922,6 +1153,16 @@ static void sconv_dynamic(float *seq, const float *xin, int S, int C, int hd,
     if (dyn != dyn_stk) free(dyn);
 }
 
+#if defined(__AVX512F__)
+static inline __m512 ink2_load_bf16_512(const uint16_t *p) {
+    return _mm512_castsi512_ps(_mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm256_loadu_si256((const __m256i*)p)), 16));
+}
+#elif defined(__AVX2__) && defined(__FMA__)
+static inline __m256 ink2_load_bf16_256(const uint16_t *p) {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)p)), 16));
+}
+#endif
+
 /* ---------- attention ---------- */
 static void attention(const Model *m, const Layer *L, LState *st, int li,
                       const float *xq, const float *xk, const float *xv,
@@ -939,7 +1180,7 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
     float *ctx = (S == 1 && qdim <= 4096)   ? ctx_stk : falloc((int64_t)S * qdim);
     double t_p0 = g_prof ? now_s() : 0.0;
     int fused_proj = 0;
-#if defined(__AVX512F__)
+#if defined(MOE_HAS_TILED)
     if (S == 1 && !g_exact && !L->q.d && !L->k.d && !L->v.d && !L->r.d && !L->ag.d && !L->sink.d) {
         struct { float *y; const float *x; Wt w; int O; } ps[6] = {
             { q, xq, L->q, qdim }, { k, xk, L->k, kvdim }, { vv, xv, L->v, kvdim },
@@ -963,7 +1204,7 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
 #endif
 #if defined(__AVX512F__) && defined(__AVX512BF16__)
     if (!fused_proj && S > 1 && !g_exact && !g_f32_act && D % 32 == 0 &&
-        L->q.b && L->k.b && L->v.b && L->r.b && L->ag.b && L->sink.b &&
+        L->q.b && L->k.b && L->v.b && L->ag.b &&
         !L->q.d && !L->k.d && !L->v.d && !L->r.d && !L->ag.d && !L->sink.d) {
         uint16_t *xh_q = malloc((size_t)S * D * sizeof(uint16_t));
         uint16_t *xh_k = (xk == xq) ? xh_q : malloc((size_t)S * D * sizeof(uint16_t));
@@ -975,19 +1216,24 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
             if (xh_k != xh_q) moe_f32_to_bf16_rows(xh_k + (int64_t)s * D, xk + (int64_t)s * D, 1, D);
             if (xh_v != xh_q && xh_v != xh_k) moe_f32_to_bf16_rows(xh_v + (int64_t)s * D, xv + (int64_t)s * D, 1, D);
         }
-        struct { float *y; const uint16_t *xh; const uint16_t *W; int O; } ps[6] = {
-            { q, xh_q, L->q.b, qdim }, { k, xh_k, L->k.b, kvdim }, { vv, xh_v, L->v.b, kvdim },
-            { rr, xh_q, L->r.b, H * dr }, { gt, xh_q, L->ag.b, qdim }, { sk, xh_q, L->sink.b, H }
-        };
+        typedef struct { float *y; const uint16_t *xh; const uint16_t *W; int O; } BF16Proj;
+        BF16Proj ps[6];
+        int nps = 0;
+        ps[nps++] = (BF16Proj){ q,  xh_q, L->q.b,  qdim  };
+        ps[nps++] = (BF16Proj){ k,  xh_k, L->k.b,  kvdim };
+        ps[nps++] = (BF16Proj){ vv, xh_v, L->v.b,  kvdim };
+        if (L->r.b)    ps[nps++] = (BF16Proj){ rr, xh_q, L->r.b,    H * dr };
+        ps[nps++] = (BF16Proj){ gt, xh_q, L->ag.b, qdim  };
+        if (L->sink.b) ps[nps++] = (BF16Proj){ sk, xh_q, L->sink.b, H      };
         int off[7]; off[0] = 0;
-        for (int p = 0; p < 6; p++) off[p + 1] = off[p] + (ps[p].O + MOE_TO - 1) / MOE_TO;
-        const int tot = off[6];
-        const int ch = S <= 512 ? S : 256;
+        for (int p = 0; p < nps; p++) off[p + 1] = off[p] + (ps[p].O + MOE_TO - 1) / MOE_TO;
+        const int tot = off[nps];
+        const int ch = S <= 128 ? S : 128;
         #pragma omp parallel if (MOE_MM_PAR(S, qdim))
         {
             for (int s0 = 0; s0 < S; s0 += ch) {
                 const int sn = S - s0 < ch ? S - s0 : ch;
-                #pragma omp for schedule(static)
+                #pragma omp for schedule(static) nowait
                 for (int job = 0; job < tot; job++) {
                     int p = 0;
                     while (job >= off[p + 1]) p++;
@@ -1002,6 +1248,41 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
         if (xh_v != xh_q && xh_v != xh_k) free(xh_v);
         if (xh_k != xh_q) free(xh_k);
         free(xh_q);
+        if (!L->r.b)    mmw(rr, xq, L->r,    S, D, H * dr);
+        if (!L->sink.b) mmw(sk, xq, L->sink, S, D, H);
+        fused_proj = 1;
+    }
+#endif
+#if defined(MOE_HAS_TILED)
+    if (!fused_proj && S > 1 && !g_exact && !L->q.d && !L->k.d && !L->v.d && !L->r.d && !L->ag.d && !L->sink.d) {
+        struct { float *y; const float *x; Wt w; int O; } ps[6] = {
+            { q, xq, L->q, qdim }, { k, xk, L->k, kvdim }, { vv, xv, L->v, kvdim },
+            { rr, xq, L->r, H * dr }, { gt, xq, L->ag, qdim }, { sk, xq, L->sink, H }
+        };
+        int off[7]; off[0] = 0;
+        for (int p = 0; p < 6; p++) off[p + 1] = off[p] + (ps[p].O + MOE_TO - 1) / MOE_TO;
+        const int tot = off[6];
+        #pragma omp parallel if (MOE_MM_PAR(S, qdim))
+        {
+            float wf_stk[MOE_TO * 4096];
+            float *wf = D <= 4096 ? wf_stk : falloc((int64_t)MOE_TO * D);
+            for (int s0 = 0; s0 < S; s0 += MOE_SCHUNK) {
+                const int sn = S - s0 < MOE_SCHUNK ? S - s0 : MOE_SCHUNK;
+                #pragma omp for schedule(static) nowait
+                for (int job = 0; job < tot; job++) {
+                    int p = 0;
+                    while (job >= off[p + 1]) p++;
+                    int t = job - off[p];
+                    int o = t * MOE_TO, mo = ps[p].O - o < MOE_TO ? ps[p].O - o : MOE_TO;
+                    const float *w;
+                    if (ps[p].w.b) { moe_deq_bf16(wf, ps[p].w.b, NULL, o, mo, D); w = wf; }
+                    else           { w = ps[p].w.f + (int64_t)o * D; }
+                    moe_tile(ps[p].y + (int64_t)s0 * ps[p].O + o, ps[p].O,
+                             ps[p].x + (int64_t)s0 * D, D, sn, D, w, D, mo, NULL);
+                }
+            }
+            if (D > 4096) free(wf);
+        }
         fused_proj = 1;
     }
 #endif
@@ -1038,6 +1319,19 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
         }
     }
 
+    const int kv_bf16 = st->kv_bf16;
+    uint16_t kb_stk[2048], vb_stk[2048];
+    uint16_t *k_bf16 = NULL, *v_bf16 = NULL;
+    if (kv_bf16) {
+        k_bf16 = (S == 1 && kvdim <= 2048) ? kb_stk : u16alloc((int64_t)S * kvdim);
+        v_bf16 = (S == 1 && kvdim <= 2048) ? vb_stk : u16alloc((int64_t)S * kvdim);
+        #pragma omp parallel for schedule(static) if (S >= 4)
+        for (int s = 0; s < S; s++) {
+            ink2_f32_to_bf16_vec(k_bf16 + (int64_t)s * kvdim, k  + (int64_t)s * kvdim, kvdim);
+            ink2_f32_to_bf16_vec(v_bf16 + (int64_t)s * kvdim, vv + (int64_t)s * kvdim, kvdim);
+        }
+    }
+
     const int stride = st->cap;
     const float scale = (float)(1.0 / sqrt((double)hd));
     const int max_n = local ? c->window : (pos0 + S);
@@ -1060,10 +1354,6 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
                     const int tb = pos0 > t0 ? pos0 : t0;
                     const int n = qpos - t0 + 1;
                     const int n_rel = n < ext ? n : ext;
-                    const float *Kh = st->K + (int64_t)g * stride * 128;
-                    const float *Vh = st->V + (int64_t)g * stride * 128;
-                    const float *Kb = k  + (int64_t)g * 128;
-                    const float *Vb = vv + (int64_t)g * 128;
                     float tau = 1.f;
                     if (!local && c->log_floor > 0) {
                         double en = (double)(qpos + 1) / c->log_floor;
@@ -1087,107 +1377,531 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
                             for (int e = 0; e < n_rel; e++) rl[e] += rvd * rpd[e];
                         }
                     }
-                    /* Single pass over K shared across all query heads in this KV group */
-                    for (int t = t0; t <= qpos; t++) {
-                        const float *kv = t < tb ? Kh + (int64_t)(local ? t % stride : t) * 128
-                                                 : Kb + (int64_t)(t - pos0) * kvdim;
-                        const int dist = qpos - t;
-                        const __m512 k0 = _mm512_loadu_ps(kv),       k1 = _mm512_loadu_ps(kv + 16);
-                        const __m512 k2 = _mm512_loadu_ps(kv + 32),  k3 = _mm512_loadu_ps(kv + 48);
-                        const __m512 k4 = _mm512_loadu_ps(kv + 64),  k5 = _mm512_loadu_ps(kv + 80);
-                        const __m512 k6 = _mm512_loadu_ps(kv + 96),  k7 = _mm512_loadu_ps(kv + 112);
-                        for (int hh = 0; hh < group; hh++) {
-                            const float *qv = qvs[hh];
-                            __m512 a0 = _mm512_mul_ps(_mm512_loadu_ps(qv),      k0);
-                            __m512 a1 = _mm512_mul_ps(_mm512_loadu_ps(qv + 16), k1);
-                            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 32),  k2, a0);
-                            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 48),  k3, a1);
-                            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 64),  k4, a0);
-                            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 80),  k5, a1);
-                            a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 96),  k6, a0);
-                            a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 112), k7, a1);
-                            float dp = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
-                            float rb = dist < ext ? rl_all[(int64_t)hh * ext + dist] : 0.f;
-                            float lg = tau * (dp * scale + rb);
-                            sc_all[(int64_t)hh * max_n + (t - t0)] = lg;
-                            if (lg > mx[hh]) mx[hh] = lg;
-                        }
-                    }
-                    for (int hh = 0; hh < group; hh++) {
-                        float *sc = sc_all + (int64_t)hh * max_n;
-                        const float mxh = mx[hh];
-                        __m512 vmx = _mm512_set1_ps(mxh);
-                        __m512 vsum = _mm512_setzero_ps();
-                        int j = 0;
-                        for (; j + 16 <= n; j += 16) {
-                            __m512 e = ink2_exp512(_mm512_sub_ps(_mm512_loadu_ps(sc + j), vmx));
-                            _mm512_storeu_ps(sc + j, e);
-                            vsum = _mm512_add_ps(vsum, e);
-                        }
-                        float d_acc = expf(sink_h[hh] - mxh) + _mm512_reduce_add_ps(vsum);
-                        for (; j < n; j++) { sc[j] = expf(sc[j] - mxh); d_acc += sc[j]; }
-                        den[hh] = d_acc;
-                    }
-                    /* Single pass over V shared across all query heads in this KV group */
-                    if (group == 3) {
-                        __m512 c0[8], c1[8], c2[8];
-                        for (int i = 0; i < 8; i++) c0[i] = c1[i] = c2[i] = _mm512_setzero_ps();
-                        const float *sc0 = sc_all, *sc1 = sc_all + max_n, *sc2 = sc_all + (int64_t)2 * max_n;
-                        for (int t = t0; t <= qpos; t++) {
-                            const float *vrow = t < tb ? Vh + (int64_t)(local ? t % stride : t) * 128
-                                                       : Vb + (int64_t)(t - pos0) * kvdim;
-                            const int idx = t - t0;
-                            const __m512 a0 = _mm512_set1_ps(sc0[idx]);
-                            const __m512 a1 = _mm512_set1_ps(sc1[idx]);
-                            const __m512 a2 = _mm512_set1_ps(sc2[idx]);
-                            for (int i = 0; i < 8; i += 2) {
-                                __m512 v0 = _mm512_loadu_ps(vrow + i * 16);
-                                __m512 v1 = _mm512_loadu_ps(vrow + (i + 1) * 16);
-                                c0[i]     = _mm512_fmadd_ps(a0, v0, c0[i]);
-                                c0[i + 1] = _mm512_fmadd_ps(a0, v1, c0[i + 1]);
-                                c1[i]     = _mm512_fmadd_ps(a1, v0, c1[i]);
-                                c1[i + 1] = _mm512_fmadd_ps(a1, v1, c1[i + 1]);
-                                c2[i]     = _mm512_fmadd_ps(a2, v0, c2[i]);
-                                c2[i + 1] = _mm512_fmadd_ps(a2, v1, c2[i + 1]);
+                    if (kv_bf16) {
+                        const uint16_t *Khb = st->Kb + (int64_t)g * stride * 128;
+                        const uint16_t *Vhb = st->Vb + (int64_t)g * stride * 128;
+                        const uint16_t *Kbb = k_bf16 + (int64_t)g * 128;
+                        const uint16_t *Vbb = v_bf16 + (int64_t)g * 128;
+#if defined(__AVX512BF16__)
+                        if (!g_f32_act) {
+                            if (group == 3) {
+                                const float *q0 = qvs[0], *q1 = qvs[1], *q2 = qvs[2];
+                                __m512bh q00 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q0 + 16),  _mm512_loadu_ps(q0));
+                                __m512bh q01 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q0 + 48),  _mm512_loadu_ps(q0 + 32));
+                                __m512bh q02 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q0 + 80),  _mm512_loadu_ps(q0 + 64));
+                                __m512bh q03 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q0 + 112), _mm512_loadu_ps(q0 + 96));
+                                __m512bh q10 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q1 + 16),  _mm512_loadu_ps(q1));
+                                __m512bh q11 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q1 + 48),  _mm512_loadu_ps(q1 + 32));
+                                __m512bh q12 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q1 + 80),  _mm512_loadu_ps(q1 + 64));
+                                __m512bh q13 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q1 + 112), _mm512_loadu_ps(q1 + 96));
+                                __m512bh q20 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q2 + 16),  _mm512_loadu_ps(q2));
+                                __m512bh q21 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q2 + 48),  _mm512_loadu_ps(q2 + 32));
+                                __m512bh q22 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q2 + 80),  _mm512_loadu_ps(q2 + 64));
+                                __m512bh q23 = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(q2 + 112), _mm512_loadu_ps(q2 + 96));
+                                const float *rl0 = rl_all, *rl1 = rl_all + ext, *rl2 = rl_all + (int64_t)2 * ext;
+                                float *sc0 = sc_all, *sc1 = sc_all + max_n, *sc2 = sc_all + (int64_t)2 * max_n;
+                                float mx0 = mx[0], mx1 = mx[1], mx2 = mx[2];
+                                for (int t = t0; t <= qpos; t++) {
+                                    const uint16_t *kv = t < tb ? Khb + (int64_t)(local ? t % stride : t) * 128
+                                                                : Kbb + (int64_t)(t - pos0) * kvdim;
+                                    const int dist = qpos - t, idx = t - t0;
+                                    __m512bh k0 = (__m512bh)_mm512_loadu_si512(kv);
+                                    __m512bh k1 = (__m512bh)_mm512_loadu_si512(kv + 32);
+                                    __m512bh k2 = (__m512bh)_mm512_loadu_si512(kv + 64);
+                                    __m512bh k3 = (__m512bh)_mm512_loadu_si512(kv + 96);
+                                    __m512 a0 = _mm512_dpbf16_ps(_mm512_setzero_ps(), q00, k0);
+                                    __m512 a1 = _mm512_dpbf16_ps(_mm512_setzero_ps(), q10, k0);
+                                    __m512 a2 = _mm512_dpbf16_ps(_mm512_setzero_ps(), q20, k0);
+                                    a0 = _mm512_dpbf16_ps(a0, q01, k1); a1 = _mm512_dpbf16_ps(a1, q11, k1); a2 = _mm512_dpbf16_ps(a2, q21, k1);
+                                    a0 = _mm512_dpbf16_ps(a0, q02, k2); a1 = _mm512_dpbf16_ps(a1, q12, k2); a2 = _mm512_dpbf16_ps(a2, q22, k2);
+                                    a0 = _mm512_dpbf16_ps(a0, q03, k3); a1 = _mm512_dpbf16_ps(a1, q13, k3); a2 = _mm512_dpbf16_ps(a2, q23, k3);
+                                    float lg0 = tau * (_mm512_reduce_add_ps(a0) * scale + (dist < ext ? rl0[dist] : 0.f));
+                                    float lg1 = tau * (_mm512_reduce_add_ps(a1) * scale + (dist < ext ? rl1[dist] : 0.f));
+                                    float lg2 = tau * (_mm512_reduce_add_ps(a2) * scale + (dist < ext ? rl2[dist] : 0.f));
+                                    sc0[idx] = lg0; if (lg0 > mx0) mx0 = lg0;
+                                    sc1[idx] = lg1; if (lg1 > mx1) mx1 = lg1;
+                                    sc2[idx] = lg2; if (lg2 > mx2) mx2 = lg2;
+                                }
+                                mx[0] = mx0; mx[1] = mx1; mx[2] = mx2;
+                            } else {
+                                __m512bh qh[8][4];
+                                for (int hh = 0; hh < group; hh++) {
+                                    const float *qv = qvs[hh];
+                                    qh[hh][0] = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(qv + 16),  _mm512_loadu_ps(qv));
+                                    qh[hh][1] = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(qv + 48),  _mm512_loadu_ps(qv + 32));
+                                    qh[hh][2] = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(qv + 80),  _mm512_loadu_ps(qv + 64));
+                                    qh[hh][3] = _mm512_cvtne2ps_pbh(_mm512_loadu_ps(qv + 112), _mm512_loadu_ps(qv + 96));
+                                }
+                                for (int t = t0; t <= qpos; t++) {
+                                    const uint16_t *kv = t < tb ? Khb + (int64_t)(local ? t % stride : t) * 128
+                                                                : Kbb + (int64_t)(t - pos0) * kvdim;
+                                    const int dist = qpos - t;
+                                    __m512bh k0 = (__m512bh)_mm512_loadu_si512(kv);
+                                    __m512bh k1 = (__m512bh)_mm512_loadu_si512(kv + 32);
+                                    __m512bh k2 = (__m512bh)_mm512_loadu_si512(kv + 64);
+                                    __m512bh k3 = (__m512bh)_mm512_loadu_si512(kv + 96);
+                                    for (int hh = 0; hh < group; hh++) {
+                                        __m512 a0 = _mm512_dpbf16_ps(_mm512_setzero_ps(), qh[hh][0], k0);
+                                        a0 = _mm512_dpbf16_ps(a0, qh[hh][1], k1);
+                                        a0 = _mm512_dpbf16_ps(a0, qh[hh][2], k2);
+                                        a0 = _mm512_dpbf16_ps(a0, qh[hh][3], k3);
+                                        float rb = dist < ext ? rl_all[(int64_t)hh * ext + dist] : 0.f;
+                                        float lg = tau * (_mm512_reduce_add_ps(a0) * scale + rb);
+                                        sc_all[(int64_t)hh * max_n + (t - t0)] = lg;
+                                        if (lg > mx[hh]) mx[hh] = lg;
+                                    }
+                                }
+                            }
+                        } else
+#endif
+                        {
+                            for (int t = t0; t <= qpos; t++) {
+                                const uint16_t *kv = t < tb ? Khb + (int64_t)(local ? t % stride : t) * 128
+                                                            : Kbb + (int64_t)(t - pos0) * kvdim;
+                                const int dist = qpos - t;
+                                const __m512 k0 = ink2_load_bf16_512(kv),       k1 = ink2_load_bf16_512(kv + 16);
+                                const __m512 k2 = ink2_load_bf16_512(kv + 32),  k3 = ink2_load_bf16_512(kv + 48);
+                                const __m512 k4 = ink2_load_bf16_512(kv + 64),  k5 = ink2_load_bf16_512(kv + 80);
+                                const __m512 k6 = ink2_load_bf16_512(kv + 96),  k7 = ink2_load_bf16_512(kv + 112);
+                                for (int hh = 0; hh < group; hh++) {
+                                    const float *qv = qvs[hh];
+                                    __m512 a0 = _mm512_mul_ps(_mm512_loadu_ps(qv),      k0);
+                                    __m512 a1 = _mm512_mul_ps(_mm512_loadu_ps(qv + 16), k1);
+                                    a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 32),  k2, a0);
+                                    a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 48),  k3, a1);
+                                    a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 64),  k4, a0);
+                                    a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 80),  k5, a1);
+                                    a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 96),  k6, a0);
+                                    a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 112), k7, a1);
+                                    float dp = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+                                    float rb = dist < ext ? rl_all[(int64_t)hh * ext + dist] : 0.f;
+                                    float lg = tau * (dp * scale + rb);
+                                    sc_all[(int64_t)hh * max_n + (t - t0)] = lg;
+                                    if (lg > mx[hh]) mx[hh] = lg;
+                                }
                             }
                         }
-                        __m512 *cs[3] = { c0, c1, c2 };
-                        for (int hh = 0; hh < 3; hh++) {
-                            const int h = g * 3 + hh;
-                            float *cx = ctx + (int64_t)s * qdim + h * 128;
-                            const float *gr = gt + (int64_t)s * qdim + h * 128;
-                            const __m512 vinv = _mm512_set1_ps(1.f / den[hh]);
-                            for (int i = 0; i < 8; i++)
-                                _mm512_storeu_ps(cx + i * 16,
-                                    _mm512_mul_ps(_mm512_mul_ps(cs[hh][i], vinv),
-                                                  ink2_sigmoid512(_mm512_loadu_ps(gr + i * 16))));
-                        }
-                    } else {
                         for (int hh = 0; hh < group; hh++) {
-                            float *cx = ctx + (int64_t)s * qdim + (g * group + hh) * 128;
-                            memset(cx, 0, 128 * sizeof(float));
+                            float *sc = sc_all + (int64_t)hh * max_n;
+                            const float mxh = mx[hh];
+                            __m512 vmx = _mm512_set1_ps(mxh);
+                            __m512 vsum = _mm512_setzero_ps();
+                            int j = 0;
+                            for (; j + 16 <= n; j += 16) {
+                                __m512 e = ink2_exp512(_mm512_sub_ps(_mm512_loadu_ps(sc + j), vmx));
+                                _mm512_storeu_ps(sc + j, e);
+                                vsum = _mm512_add_ps(vsum, e);
+                            }
+                            float d_acc = expf(sink_h[hh] - mxh) + _mm512_reduce_add_ps(vsum);
+                            for (; j < n; j++) { sc[j] = expf(sc[j] - mxh); d_acc += sc[j]; }
+                            den[hh] = d_acc;
                         }
-                        for (int t = t0; t <= qpos; t++) {
-                            const float *vrow = t < tb ? Vh + (int64_t)(local ? t % stride : t) * 128
-                                                       : Vb + (int64_t)(t - pos0) * kvdim;
-                            const int idx = t - t0;
-                            for (int hh = 0; hh < group; hh++) {
-                                float *cx = ctx + (int64_t)s * qdim + (g * group + hh) * 128;
-                                __m512 va = _mm512_set1_ps(sc_all[(int64_t)hh * max_n + idx]);
+                        if (group == 3) {
+                            __m512 c0[8], c1[8], c2[8];
+                            for (int i = 0; i < 8; i++) c0[i] = c1[i] = c2[i] = _mm512_setzero_ps();
+                            const float *sc0 = sc_all, *sc1 = sc_all + max_n, *sc2 = sc_all + (int64_t)2 * max_n;
+                            for (int t = t0; t <= qpos; t++) {
+                                const uint16_t *vrow = t < tb ? Vhb + (int64_t)(local ? t % stride : t) * 128
+                                                              : Vbb + (int64_t)(t - pos0) * kvdim;
+                                const int idx = t - t0;
+                                const __m512 a0 = _mm512_set1_ps(sc0[idx]);
+                                const __m512 a1 = _mm512_set1_ps(sc1[idx]);
+                                const __m512 a2 = _mm512_set1_ps(sc2[idx]);
+                                for (int i = 0; i < 8; i += 2) {
+                                    __m512 v0 = ink2_load_bf16_512(vrow + i * 16);
+                                    __m512 v1 = ink2_load_bf16_512(vrow + (i + 1) * 16);
+                                    c0[i]     = _mm512_fmadd_ps(a0, v0, c0[i]);
+                                    c0[i + 1] = _mm512_fmadd_ps(a0, v1, c0[i + 1]);
+                                    c1[i]     = _mm512_fmadd_ps(a1, v0, c1[i]);
+                                    c1[i + 1] = _mm512_fmadd_ps(a1, v1, c1[i + 1]);
+                                    c2[i]     = _mm512_fmadd_ps(a2, v0, c2[i]);
+                                    c2[i + 1] = _mm512_fmadd_ps(a2, v1, c2[i + 1]);
+                                }
+                            }
+                            __m512 *cs[3] = { c0, c1, c2 };
+                            for (int hh = 0; hh < 3; hh++) {
+                                const int h = g * 3 + hh;
+                                float *cx = ctx + (int64_t)s * qdim + h * 128;
+                                const float *gr = gt + (int64_t)s * qdim + h * 128;
+                                const __m512 vinv = _mm512_set1_ps(1.f / den[hh]);
                                 for (int i = 0; i < 8; i++)
                                     _mm512_storeu_ps(cx + i * 16,
-                                        _mm512_fmadd_ps(va, _mm512_loadu_ps(vrow + i * 16), _mm512_loadu_ps(cx + i * 16)));
+                                        _mm512_mul_ps(_mm512_mul_ps(cs[hh][i], vinv),
+                                                      ink2_sigmoid512(_mm512_loadu_ps(gr + i * 16))));
+                            }
+                        } else {
+                            for (int hh = 0; hh < group; hh++) {
+                                float *cx = ctx + (int64_t)s * qdim + (g * group + hh) * 128;
+                                memset(cx, 0, 128 * sizeof(float));
+                            }
+                            for (int t = t0; t <= qpos; t++) {
+                                const uint16_t *vrow = t < tb ? Vhb + (int64_t)(local ? t % stride : t) * 128
+                                                              : Vbb + (int64_t)(t - pos0) * kvdim;
+                                __m512 vv8[8];
+                                for (int i = 0; i < 8; i++) vv8[i] = ink2_load_bf16_512(vrow + i * 16);
+                                const int idx = t - t0;
+                                for (int hh = 0; hh < group; hh++) {
+                                    float *cx = ctx + (int64_t)s * qdim + (g * group + hh) * 128;
+                                    __m512 va = _mm512_set1_ps(sc_all[(int64_t)hh * max_n + idx]);
+                                    for (int i = 0; i < 8; i++)
+                                        _mm512_storeu_ps(cx + i * 16,
+                                            _mm512_fmadd_ps(va, vv8[i], _mm512_loadu_ps(cx + i * 16)));
+                                }
+                            }
+                            for (int hh = 0; hh < group; hh++) {
+                                const int h = g * group + hh;
+                                float *cx = ctx + (int64_t)s * qdim + h * 128;
+                                const float *gr = gt + (int64_t)s * qdim + h * 128;
+                                const __m512 vinv = _mm512_set1_ps(1.f / den[hh]);
+                                for (int i = 0; i < 8; i++)
+                                    _mm512_storeu_ps(cx + i * 16,
+                                        _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(cx + i * 16), vinv),
+                                                      ink2_sigmoid512(_mm512_loadu_ps(gr + i * 16))));
+                            }
+                        }
+                    } else {
+                        const float *Kh = st->K + (int64_t)g * stride * 128;
+                        const float *Vh = st->V + (int64_t)g * stride * 128;
+                        const float *Kb = k  + (int64_t)g * 128;
+                        const float *Vb = vv + (int64_t)g * 128;
+                        /* Single pass over K shared across all query heads in this KV group */
+                        for (int t = t0; t <= qpos; t++) {
+                            const float *kv = t < tb ? Kh + (int64_t)(local ? t % stride : t) * 128
+                                                     : Kb + (int64_t)(t - pos0) * kvdim;
+                            const int dist = qpos - t;
+                            const __m512 k0 = _mm512_loadu_ps(kv),       k1 = _mm512_loadu_ps(kv + 16);
+                            const __m512 k2 = _mm512_loadu_ps(kv + 32),  k3 = _mm512_loadu_ps(kv + 48);
+                            const __m512 k4 = _mm512_loadu_ps(kv + 64),  k5 = _mm512_loadu_ps(kv + 80);
+                            const __m512 k6 = _mm512_loadu_ps(kv + 96),  k7 = _mm512_loadu_ps(kv + 112);
+                            for (int hh = 0; hh < group; hh++) {
+                                const float *qv = qvs[hh];
+                                __m512 a0 = _mm512_mul_ps(_mm512_loadu_ps(qv),      k0);
+                                __m512 a1 = _mm512_mul_ps(_mm512_loadu_ps(qv + 16), k1);
+                                a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 32),  k2, a0);
+                                a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 48),  k3, a1);
+                                a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 64),  k4, a0);
+                                a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 80),  k5, a1);
+                                a0 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 96),  k6, a0);
+                                a1 = _mm512_fmadd_ps(_mm512_loadu_ps(qv + 112), k7, a1);
+                                float dp = _mm512_reduce_add_ps(_mm512_add_ps(a0, a1));
+                                float rb = dist < ext ? rl_all[(int64_t)hh * ext + dist] : 0.f;
+                                float lg = tau * (dp * scale + rb);
+                                sc_all[(int64_t)hh * max_n + (t - t0)] = lg;
+                                if (lg > mx[hh]) mx[hh] = lg;
+                            }
+                        }
+                        for (int hh = 0; hh < group; hh++) {
+                            float *sc = sc_all + (int64_t)hh * max_n;
+                            const float mxh = mx[hh];
+                            __m512 vmx = _mm512_set1_ps(mxh);
+                            __m512 vsum = _mm512_setzero_ps();
+                            int j = 0;
+                            for (; j + 16 <= n; j += 16) {
+                                __m512 e = ink2_exp512(_mm512_sub_ps(_mm512_loadu_ps(sc + j), vmx));
+                                _mm512_storeu_ps(sc + j, e);
+                                vsum = _mm512_add_ps(vsum, e);
+                            }
+                            float d_acc = expf(sink_h[hh] - mxh) + _mm512_reduce_add_ps(vsum);
+                            for (; j < n; j++) { sc[j] = expf(sc[j] - mxh); d_acc += sc[j]; }
+                            den[hh] = d_acc;
+                        }
+                        /* Single pass over V shared across all query heads in this KV group */
+                        if (group == 3) {
+                            __m512 c0[8], c1[8], c2[8];
+                            for (int i = 0; i < 8; i++) c0[i] = c1[i] = c2[i] = _mm512_setzero_ps();
+                            const float *sc0 = sc_all, *sc1 = sc_all + max_n, *sc2 = sc_all + (int64_t)2 * max_n;
+                            for (int t = t0; t <= qpos; t++) {
+                                const float *vrow = t < tb ? Vh + (int64_t)(local ? t % stride : t) * 128
+                                                           : Vb + (int64_t)(t - pos0) * kvdim;
+                                const int idx = t - t0;
+                                const __m512 a0 = _mm512_set1_ps(sc0[idx]);
+                                const __m512 a1 = _mm512_set1_ps(sc1[idx]);
+                                const __m512 a2 = _mm512_set1_ps(sc2[idx]);
+                                for (int i = 0; i < 8; i += 2) {
+                                    __m512 v0 = _mm512_loadu_ps(vrow + i * 16);
+                                    __m512 v1 = _mm512_loadu_ps(vrow + (i + 1) * 16);
+                                    c0[i]     = _mm512_fmadd_ps(a0, v0, c0[i]);
+                                    c0[i + 1] = _mm512_fmadd_ps(a0, v1, c0[i + 1]);
+                                    c1[i]     = _mm512_fmadd_ps(a1, v0, c1[i]);
+                                    c1[i + 1] = _mm512_fmadd_ps(a1, v1, c1[i + 1]);
+                                    c2[i]     = _mm512_fmadd_ps(a2, v0, c2[i]);
+                                    c2[i + 1] = _mm512_fmadd_ps(a2, v1, c2[i + 1]);
+                                }
+                            }
+                            __m512 *cs[3] = { c0, c1, c2 };
+                            for (int hh = 0; hh < 3; hh++) {
+                                const int h = g * 3 + hh;
+                                float *cx = ctx + (int64_t)s * qdim + h * 128;
+                                const float *gr = gt + (int64_t)s * qdim + h * 128;
+                                const __m512 vinv = _mm512_set1_ps(1.f / den[hh]);
+                                for (int i = 0; i < 8; i++)
+                                    _mm512_storeu_ps(cx + i * 16,
+                                        _mm512_mul_ps(_mm512_mul_ps(cs[hh][i], vinv),
+                                                      ink2_sigmoid512(_mm512_loadu_ps(gr + i * 16))));
+                            }
+                        } else {
+                            for (int hh = 0; hh < group; hh++) {
+                                float *cx = ctx + (int64_t)s * qdim + (g * group + hh) * 128;
+                                memset(cx, 0, 128 * sizeof(float));
+                            }
+                            for (int t = t0; t <= qpos; t++) {
+                                const float *vrow = t < tb ? Vh + (int64_t)(local ? t % stride : t) * 128
+                                                           : Vb + (int64_t)(t - pos0) * kvdim;
+                                const int idx = t - t0;
+                                for (int hh = 0; hh < group; hh++) {
+                                    float *cx = ctx + (int64_t)s * qdim + (g * group + hh) * 128;
+                                    __m512 va = _mm512_set1_ps(sc_all[(int64_t)hh * max_n + idx]);
+                                    for (int i = 0; i < 8; i++)
+                                        _mm512_storeu_ps(cx + i * 16,
+                                            _mm512_fmadd_ps(va, _mm512_loadu_ps(vrow + i * 16), _mm512_loadu_ps(cx + i * 16)));
+                                }
+                            }
+                            for (int hh = 0; hh < group; hh++) {
+                                const int h = g * group + hh;
+                                float *cx = ctx + (int64_t)s * qdim + h * 128;
+                                const float *gr = gt + (int64_t)s * qdim + h * 128;
+                                const __m512 vinv = _mm512_set1_ps(1.f / den[hh]);
+                                for (int i = 0; i < 8; i++)
+                                    _mm512_storeu_ps(cx + i * 16,
+                                        _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(cx + i * 16), vinv),
+                                                      ink2_sigmoid512(_mm512_loadu_ps(gr + i * 16))));
+                            }
+                        }
+                    }
+                }
+            }
+            if (rl_all != rl_stk) free(rl_all);
+            if (sc_all != sc_stk) free(sc_all);
+        }
+    } else
+#elif defined(__AVX2__) && defined(__FMA__)
+    if (!g_exact && hd == 128 && group <= 8) {
+        const int64_t nrl_tot = (int64_t)group * ext;
+        const int64_t nsc_tot = (int64_t)group * (max_n > 0 ? max_n : 1);
+        #pragma omp parallel if (KV * S >= 4)
+        {
+            float rl_stk[4096], sc_stk[16384];
+            float *rl_all = (nrl_tot <= 4096)  ? rl_stk : malloc((size_t)nrl_tot * sizeof(float));
+            float *sc_all = (nsc_tot <= 16384) ? sc_stk : malloc((size_t)nsc_tot * sizeof(float));
+            if (!rl_all || !sc_all) { fprintf(stderr, "OOM\n"); exit(1); }
+            #pragma omp for collapse(2) schedule(static, 1)
+            for (int g = 0; g < KV; g++) {
+                for (int s = 0; s < S; s++) {
+                    const int qpos = pos0 + s;
+                    const int t0 = local && qpos - c->window + 1 > 0 ? qpos - c->window + 1 : 0;
+                    const int tb = pos0 > t0 ? pos0 : t0;
+                    const int n = qpos - t0 + 1;
+                    const int n_rel = n < ext ? n : ext;
+                    float tau = 1.f;
+                    if (!local && c->log_floor > 0) {
+                        double en = (double)(qpos + 1) / c->log_floor;
+                        if (en > 1.0) tau = 1.f + c->log_alpha * (float)log(en);
+                    }
+                    const float *qvs[8];
+                    float mx[8], den[8], sink_h[8];
+                    for (int hh = 0; hh < group; hh++) {
+                        const int h = g * group + hh;
+                        qvs[hh] = q + (int64_t)s * qdim + h * 128;
+                        sink_h[hh] = sk[(int64_t)s * H + h];
+                        mx[hh] = sink_h[hh];
+                        const float *rv = rr + (int64_t)s * H * dr + h * dr;
+                        float *rl = rl_all + (int64_t)hh * ext;
+                        const float rv0 = rv[0];
+                        const float *rp0 = L->relp;
+                        for (int e = 0; e < n_rel; e++) rl[e] = rv0 * rp0[e];
+                        for (int d = 1; d < dr; d++) {
+                            const float rvd = rv[d];
+                            const float *rpd = L->relp + (int64_t)d * ext;
+                            for (int e = 0; e < n_rel; e++) rl[e] += rvd * rpd[e];
+                        }
+                    }
+                    if (kv_bf16) {
+                        const uint16_t *Khb = st->Kb + (int64_t)g * stride * 128;
+                        const uint16_t *Vhb = st->Vb + (int64_t)g * stride * 128;
+                        const uint16_t *Kbb = k_bf16 + (int64_t)g * 128;
+                        const uint16_t *Vbb = v_bf16 + (int64_t)g * 128;
+                        for (int t = t0; t <= qpos; t++) {
+                            const uint16_t *kv = t < tb ? Khb + (int64_t)(local ? t % stride : t) * 128
+                                                        : Kbb + (int64_t)(t - pos0) * kvdim;
+                            const int dist = qpos - t;
+                            if (group == 3) {
+                                const float *q0 = qvs[0], *q1 = qvs[1], *q2 = qvs[2];
+                                __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
+                                __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+                                __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
+                                for (int i = 0; i < 128; i += 16) {
+                                    __m256 k0 = ink2_load_bf16_256(kv + i);
+                                    __m256 k1 = ink2_load_bf16_256(kv + i + 8);
+                                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + i),     k0, a0);
+                                    b0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + i + 8), k1, b0);
+                                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + i),     k0, a1);
+                                    b1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + i + 8), k1, b1);
+                                    a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + i),     k0, a2);
+                                    b2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + i + 8), k1, b2);
+                                }
+                                float lg0 = tau * (moe_hsum256(_mm256_add_ps(a0, b0)) * scale + (dist < ext ? rl_all[dist] : 0.f));
+                                float lg1 = tau * (moe_hsum256(_mm256_add_ps(a1, b1)) * scale + (dist < ext ? rl_all[ext + dist] : 0.f));
+                                float lg2 = tau * (moe_hsum256(_mm256_add_ps(a2, b2)) * scale + (dist < ext ? rl_all[(int64_t)2 * ext + dist] : 0.f));
+                                const int idx = t - t0;
+                                sc_all[idx] = lg0; if (lg0 > mx[0]) mx[0] = lg0;
+                                sc_all[max_n + idx] = lg1; if (lg1 > mx[1]) mx[1] = lg1;
+                                sc_all[(int64_t)2 * max_n + idx] = lg2; if (lg2 > mx[2]) mx[2] = lg2;
+                            } else {
+                                float kf[128];
+                                for (int i = 0; i < 128; i += 8) _mm256_storeu_ps(kf + i, ink2_load_bf16_256(kv + i));
+                                for (int hh = 0; hh < group; hh++) {
+                                    const float *qv = qvs[hh];
+                                    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                                    for (int i = 0; i < 128; i += 16) {
+                                        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qv + i),     _mm256_loadu_ps(kf + i),     a0);
+                                        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(qv + i + 8), _mm256_loadu_ps(kf + i + 8), a1);
+                                    }
+                                    float rb = dist < ext ? rl_all[(int64_t)hh * ext + dist] : 0.f;
+                                    float lg = tau * (moe_hsum256(_mm256_add_ps(a0, a1)) * scale + rb);
+                                    sc_all[(int64_t)hh * max_n + (t - t0)] = lg;
+                                    if (lg > mx[hh]) mx[hh] = lg;
+                                }
+                            }
+                        }
+                        for (int hh = 0; hh < group; hh++) {
+                            float *sc = sc_all + (int64_t)hh * max_n;
+                            const float mxh = mx[hh];
+                            __m256 vmx = _mm256_set1_ps(mxh), vsum = _mm256_setzero_ps();
+                            int j = 0;
+                            for (; j + 8 <= n; j += 8) {
+                                __m256 e = ink2_exp256(_mm256_sub_ps(_mm256_loadu_ps(sc + j), vmx));
+                                _mm256_storeu_ps(sc + j, e);
+                                vsum = _mm256_add_ps(vsum, e);
+                            }
+                            float d_acc = expf(sink_h[hh] - mxh) + moe_hsum256(vsum);
+                            for (; j < n; j++) { sc[j] = expf(sc[j] - mxh); d_acc += sc[j]; }
+                            den[hh] = d_acc;
+                        }
+                        for (int hh = 0; hh < group; hh++)
+                            memset(ctx + (int64_t)s * qdim + (g * group + hh) * 128, 0, 128 * sizeof(float));
+                        if (group == 3) {
+                            float *cx0 = ctx + (int64_t)s * qdim + (g * 3) * 128;
+                            float *cx1 = cx0 + 128, *cx2 = cx0 + 256;
+                            const float *sc0 = sc_all, *sc1 = sc_all + max_n, *sc2 = sc_all + (int64_t)2 * max_n;
+                            for (int t = t0; t <= qpos; t++) {
+                                const uint16_t *vrow = t < tb ? Vhb + (int64_t)(local ? t % stride : t) * 128
+                                                              : Vbb + (int64_t)(t - pos0) * kvdim;
+                                const int idx = t - t0;
+                                __m256 a0 = _mm256_set1_ps(sc0[idx]), a1 = _mm256_set1_ps(sc1[idx]), a2 = _mm256_set1_ps(sc2[idx]);
+                                for (int i = 0; i < 128; i += 8) {
+                                    __m256 v0 = ink2_load_bf16_256(vrow + i);
+                                    _mm256_storeu_ps(cx0 + i, _mm256_fmadd_ps(a0, v0, _mm256_loadu_ps(cx0 + i)));
+                                    _mm256_storeu_ps(cx1 + i, _mm256_fmadd_ps(a1, v0, _mm256_loadu_ps(cx1 + i)));
+                                    _mm256_storeu_ps(cx2 + i, _mm256_fmadd_ps(a2, v0, _mm256_loadu_ps(cx2 + i)));
+                                }
+                            }
+                        } else {
+                            for (int t = t0; t <= qpos; t++) {
+                                const uint16_t *vrow = t < tb ? Vhb + (int64_t)(local ? t % stride : t) * 128
+                                                              : Vbb + (int64_t)(t - pos0) * kvdim;
+                                float vf[128];
+                                for (int i = 0; i < 128; i += 8) _mm256_storeu_ps(vf + i, ink2_load_bf16_256(vrow + i));
+                                const int idx = t - t0;
+                                for (int hh = 0; hh < group; hh++) {
+                                    float *cx = ctx + (int64_t)s * qdim + (g * group + hh) * 128;
+                                    __m256 va = _mm256_set1_ps(sc_all[(int64_t)hh * max_n + idx]);
+                                    for (int i = 0; i < 128; i += 8)
+                                        _mm256_storeu_ps(cx + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(vf + i), _mm256_loadu_ps(cx + i)));
+                                }
                             }
                         }
                         for (int hh = 0; hh < group; hh++) {
                             const int h = g * group + hh;
                             float *cx = ctx + (int64_t)s * qdim + h * 128;
                             const float *gr = gt + (int64_t)s * qdim + h * 128;
-                            const __m512 vinv = _mm512_set1_ps(1.f / den[hh]);
-                            for (int i = 0; i < 8; i++)
-                                _mm512_storeu_ps(cx + i * 16,
-                                    _mm512_mul_ps(_mm512_mul_ps(_mm512_loadu_ps(cx + i * 16), vinv),
-                                                  ink2_sigmoid512(_mm512_loadu_ps(gr + i * 16))));
+                            const __m256 vinv = _mm256_set1_ps(1.f / den[hh]);
+                            for (int i = 0; i < 128; i += 8)
+                                _mm256_storeu_ps(cx + i,
+                                    _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(cx + i), vinv),
+                                                  ink2_sigmoid256(_mm256_loadu_ps(gr + i))));
+                        }
+                    } else {
+                        const float *Kh = st->K + (int64_t)g * stride * 128;
+                        const float *Vh = st->V + (int64_t)g * stride * 128;
+                        const float *Kb = k  + (int64_t)g * 128;
+                        const float *Vb = vv + (int64_t)g * 128;
+                        for (int t = t0; t <= qpos; t++) {
+                            const float *kv = t < tb ? Kh + (int64_t)(local ? t % stride : t) * 128
+                                                     : Kb + (int64_t)(t - pos0) * kvdim;
+                            const int dist = qpos - t;
+                            if (group == 3) {
+                                const float *q0 = qvs[0], *q1 = qvs[1], *q2 = qvs[2];
+                                __m256 a0 = _mm256_setzero_ps(), b0 = _mm256_setzero_ps();
+                                __m256 a1 = _mm256_setzero_ps(), b1 = _mm256_setzero_ps();
+                                __m256 a2 = _mm256_setzero_ps(), b2 = _mm256_setzero_ps();
+                                for (int i = 0; i < 128; i += 16) {
+                                    __m256 k0 = _mm256_loadu_ps(kv + i);
+                                    __m256 k1 = _mm256_loadu_ps(kv + i + 8);
+                                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + i),     k0, a0);
+                                    b0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + i + 8), k1, b0);
+                                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + i),     k0, a1);
+                                    b1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + i + 8), k1, b1);
+                                    a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + i),     k0, a2);
+                                    b2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + i + 8), k1, b2);
+                                }
+                                float lg0 = tau * (moe_hsum256(_mm256_add_ps(a0, b0)) * scale + (dist < ext ? rl_all[dist] : 0.f));
+                                float lg1 = tau * (moe_hsum256(_mm256_add_ps(a1, b1)) * scale + (dist < ext ? rl_all[ext + dist] : 0.f));
+                                float lg2 = tau * (moe_hsum256(_mm256_add_ps(a2, b2)) * scale + (dist < ext ? rl_all[(int64_t)2 * ext + dist] : 0.f));
+                                const int idx = t - t0;
+                                sc_all[idx] = lg0; if (lg0 > mx[0]) mx[0] = lg0;
+                                sc_all[max_n + idx] = lg1; if (lg1 > mx[1]) mx[1] = lg1;
+                                sc_all[(int64_t)2 * max_n + idx] = lg2; if (lg2 > mx[2]) mx[2] = lg2;
+                            } else {
+                                for (int hh = 0; hh < group; hh++) {
+                                    const float *qv = qvs[hh];
+                                    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                                    for (int i = 0; i < 128; i += 16) {
+                                        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(qv + i),     _mm256_loadu_ps(kv + i),     a0);
+                                        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(qv + i + 8), _mm256_loadu_ps(kv + i + 8), a1);
+                                    }
+                                    float rb = dist < ext ? rl_all[(int64_t)hh * ext + dist] : 0.f;
+                                    float lg = tau * (moe_hsum256(_mm256_add_ps(a0, a1)) * scale + rb);
+                                    sc_all[(int64_t)hh * max_n + (t - t0)] = lg;
+                                    if (lg > mx[hh]) mx[hh] = lg;
+                                }
+                            }
+                        }
+                        for (int hh = 0; hh < group; hh++) {
+                            float *sc = sc_all + (int64_t)hh * max_n;
+                            const float mxh = mx[hh];
+                            __m256 vmx = _mm256_set1_ps(mxh), vsum = _mm256_setzero_ps();
+                            int j = 0;
+                            for (; j + 8 <= n; j += 8) {
+                                __m256 e = ink2_exp256(_mm256_sub_ps(_mm256_loadu_ps(sc + j), vmx));
+                                _mm256_storeu_ps(sc + j, e);
+                                vsum = _mm256_add_ps(vsum, e);
+                            }
+                            float d_acc = expf(sink_h[hh] - mxh) + moe_hsum256(vsum);
+                            for (; j < n; j++) { sc[j] = expf(sc[j] - mxh); d_acc += sc[j]; }
+                            den[hh] = d_acc;
+                        }
+                        for (int hh = 0; hh < group; hh++)
+                            memset(ctx + (int64_t)s * qdim + (g * group + hh) * 128, 0, 128 * sizeof(float));
+                        for (int t = t0; t <= qpos; t++) {
+                            const float *vrow = t < tb ? Vh + (int64_t)(local ? t % stride : t) * 128
+                                                       : Vb + (int64_t)(t - pos0) * kvdim;
+                            const int idx = t - t0;
+                            for (int hh = 0; hh < group; hh++) {
+                                float *cx = ctx + (int64_t)s * qdim + (g * group + hh) * 128;
+                                __m256 va = _mm256_set1_ps(sc_all[(int64_t)hh * max_n + idx]);
+                                for (int i = 0; i < 128; i += 8)
+                                    _mm256_storeu_ps(cx + i, _mm256_fmadd_ps(va, _mm256_loadu_ps(vrow + i), _mm256_loadu_ps(cx + i)));
+                            }
+                        }
+                        for (int hh = 0; hh < group; hh++) {
+                            const int h = g * group + hh;
+                            float *cx = ctx + (int64_t)s * qdim + h * 128;
+                            const float *gr = gt + (int64_t)s * qdim + h * 128;
+                            const __m256 vinv = _mm256_set1_ps(1.f / den[hh]);
+                            for (int i = 0; i < 128; i += 8)
+                                _mm256_storeu_ps(cx + i,
+                                    _mm256_mul_ps(_mm256_mul_ps(_mm256_loadu_ps(cx + i), vinv),
+                                                  ink2_sigmoid256(_mm256_loadu_ps(gr + i))));
                         }
                     }
                 }
@@ -1213,10 +1927,6 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
                     const int tb = pos0 > t0 ? pos0 : t0;
                     const int n = qpos - t0 + 1;
                     const int n_rel = n < ext ? n : ext;
-                    const float *Kh = st->K + (int64_t)g * stride * hd;
-                    const float *Vh = st->V + (int64_t)g * stride * hd;
-                    const float *Kb = k  + (int64_t)g * hd;
-                    const float *Vb = vv + (int64_t)g * hd;
                     float tau = 1.f;
                     if (!local && c->log_floor > 0) {
                         double en = (double)(qpos + 1) / c->log_floor;
@@ -1236,26 +1946,59 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
                     const float *qv = q + (int64_t)s * qdim + h * hd;
                     const float sink_h = sk[(int64_t)s * H + h];
                     float mx = sink_h;
-                    for (int t = t0; t <= qpos; t++) {
-                        const float *kv = t < tb ? Kh + (int64_t)(local ? t % stride : t) * hd
-                                                 : Kb + (int64_t)(t - pos0) * kvdim;
-                        const int dist = qpos - t;
-                        float lg = tau * (dot_exact(qv, kv, hd) * scale + (dist < ext ? rl[dist] : 0.f));
-                        sc[t - t0] = lg;
-                        if (lg > mx) mx = lg;
+                    if (kv_bf16) {
+                        const uint16_t *Khb = st->Kb + (int64_t)g * stride * hd;
+                        const uint16_t *Vhb = st->Vb + (int64_t)g * stride * hd;
+                        const uint16_t *Kbb = k_bf16 + (int64_t)g * hd;
+                        const uint16_t *Vbb = v_bf16 + (int64_t)g * hd;
+                        for (int t = t0; t <= qpos; t++) {
+                            const uint16_t *kv = t < tb ? Khb + (int64_t)(local ? t % stride : t) * hd
+                                                        : Kbb + (int64_t)(t - pos0) * kvdim;
+                            const int dist = qpos - t;
+                            float dp = 0.f;
+                            for (int d = 0; d < hd; d++) dp += qv[d] * bf16_f32(kv[d]);
+                            float lg = tau * (dp * scale + (dist < ext ? rl[dist] : 0.f));
+                            sc[t - t0] = lg;
+                            if (lg > mx) mx = lg;
+                        }
+                        float den = expf(sink_h - mx);
+                        for (int j = 0; j < n; j++) { sc[j] = expf(sc[j] - mx); den += sc[j]; }
+                        float *cx = ctx + (int64_t)s * qdim + h * hd;
+                        for (int d = 0; d < hd; d++) cx[d] = 0.f;
+                        for (int t = t0; t <= qpos; t++) {
+                            const uint16_t *vrow = t < tb ? Vhb + (int64_t)(local ? t % stride : t) * hd
+                                                          : Vbb + (int64_t)(t - pos0) * kvdim;
+                            const float a = sc[t - t0] / den;
+                            for (int d = 0; d < hd; d++) cx[d] += a * bf16_f32(vrow[d]);
+                        }
+                        const float *gr = gt + (int64_t)s * qdim + h * hd;
+                        for (int d = 0; d < hd; d++) cx[d] *= sigmoidf(gr[d]);
+                    } else {
+                        const float *Kh = st->K + (int64_t)g * stride * hd;
+                        const float *Vh = st->V + (int64_t)g * stride * hd;
+                        const float *Kb = k  + (int64_t)g * hd;
+                        const float *Vb = vv + (int64_t)g * hd;
+                        for (int t = t0; t <= qpos; t++) {
+                            const float *kv = t < tb ? Kh + (int64_t)(local ? t % stride : t) * hd
+                                                     : Kb + (int64_t)(t - pos0) * kvdim;
+                            const int dist = qpos - t;
+                            float lg = tau * (dot_exact(qv, kv, hd) * scale + (dist < ext ? rl[dist] : 0.f));
+                            sc[t - t0] = lg;
+                            if (lg > mx) mx = lg;
+                        }
+                        float den = expf(sink_h - mx);
+                        for (int j = 0; j < n; j++) { sc[j] = expf(sc[j] - mx); den += sc[j]; }
+                        float *cx = ctx + (int64_t)s * qdim + h * hd;
+                        for (int d = 0; d < hd; d++) cx[d] = 0.f;
+                        for (int t = t0; t <= qpos; t++) {
+                            const float *vrow = t < tb ? Vh + (int64_t)(local ? t % stride : t) * hd
+                                                       : Vb + (int64_t)(t - pos0) * kvdim;
+                            const float a = sc[t - t0] / den;
+                            for (int d = 0; d < hd; d++) cx[d] += a * vrow[d];
+                        }
+                        const float *gr = gt + (int64_t)s * qdim + h * hd;
+                        for (int d = 0; d < hd; d++) cx[d] *= sigmoidf(gr[d]);
                     }
-                    float den = expf(sink_h - mx);
-                    for (int j = 0; j < n; j++) { sc[j] = expf(sc[j] - mx); den += sc[j]; }
-                    float *cx = ctx + (int64_t)s * qdim + h * hd;
-                    for (int d = 0; d < hd; d++) cx[d] = 0.f;
-                    for (int t = t0; t <= qpos; t++) {
-                        const float *vrow = t < tb ? Vh + (int64_t)(local ? t % stride : t) * hd
-                                                   : Vb + (int64_t)(t - pos0) * kvdim;
-                        const float a = sc[t - t0] / den;
-                        for (int d = 0; d < hd; d++) cx[d] += a * vrow[d];
-                    }
-                    const float *gr = gt + (int64_t)s * qdim + h * hd;
-                    for (int d = 0; d < hd; d++) cx[d] *= sigmoidf(gr[d]);
                 }
             }
             if (rl != rl_stk) free(rl);
@@ -1264,18 +2007,31 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
     }
 
     const int s0 = local && S > stride ? S - stride : 0;
-    for (int s = s0; s < S; s++) {
-        const int t = pos0 + s;
-        const int slot = local ? (t % stride) : t;
-        for (int h = 0; h < KV; h++) {
-            memcpy(st->K + ((int64_t)h * stride + slot) * hd, k  + (int64_t)s * kvdim + h * hd, (size_t)hd * sizeof(float));
-            memcpy(st->V + ((int64_t)h * stride + slot) * hd, vv + (int64_t)s * kvdim + h * hd, (size_t)hd * sizeof(float));
+    if (kv_bf16) {
+        for (int s = s0; s < S; s++) {
+            const int t = pos0 + s;
+            const int slot = local ? (t % stride) : t;
+            for (int h = 0; h < KV; h++) {
+                memcpy(st->Kb + ((int64_t)h * stride + slot) * hd, k_bf16 + (int64_t)s * kvdim + h * hd, (size_t)hd * sizeof(uint16_t));
+                memcpy(st->Vb + ((int64_t)h * stride + slot) * hd, v_bf16 + (int64_t)s * kvdim + h * hd, (size_t)hd * sizeof(uint16_t));
+            }
+        }
+    } else {
+        for (int s = s0; s < S; s++) {
+            const int t = pos0 + s;
+            const int slot = local ? (t % stride) : t;
+            for (int h = 0; h < KV; h++) {
+                memcpy(st->K + ((int64_t)h * stride + slot) * hd, k  + (int64_t)s * kvdim + h * hd, (size_t)hd * sizeof(float));
+                memcpy(st->V + ((int64_t)h * stride + slot) * hd, vv + (int64_t)s * kvdim + h * hd, (size_t)hd * sizeof(float));
+            }
         }
     }
     if (g_prof) g_t_sdpa += now_s() - t_s0;
     double t_p1 = g_prof ? now_s() : 0.0;
     mmw(out, ctx, L->o, S, qdim, D);
     if (g_prof) g_t_aproj += now_s() - t_p1;
+    if (k_bf16 && k_bf16 != kb_stk) free(k_bf16);
+    if (v_bf16 && v_bf16 != vb_stk) free(v_bf16);
     if (q != q_stk) free(q);
     if (k != k_stk) free(k);
     if (vv != v_stk) free(vv);
@@ -1331,6 +2087,25 @@ static void attn_res(const Cfg *c, const float *qs, int nq, float *const *blocks
                     }
                     continue;
                 }
+#elif defined(__AVX2__) && defined(__FMA__)
+                if (!g_exact) {
+                    const float inv = 1.f / sum;
+                    const float a0 = w[0] * inv;
+                    __m256 va0 = _mm256_set1_ps(a0);
+                    int d = 0;
+                    for (; d + 8 <= D; d += 8)
+                        _mm256_storeu_ps(o + d, _mm256_mul_ps(va0, _mm256_loadu_ps(nrm + d)));
+                    for (; d < D; d++) o[d] = a0 * nrm[d];
+                    for (int b = 1; b < n; b++) {
+                        const float a = w[b] * inv, *nb = nrm + (int64_t)b * D;
+                        __m256 va = _mm256_set1_ps(a);
+                        d = 0;
+                        for (; d + 8 <= D; d += 8)
+                            _mm256_storeu_ps(o + d, _mm256_fmadd_ps(va, _mm256_loadu_ps(nb + d), _mm256_loadu_ps(o + d)));
+                        for (; d < D; d++) o[d] += a * nb[d];
+                    }
+                    continue;
+                }
 #endif
                 for (int d = 0; d < D; d++) o[d] = 0.f;
                 for (int b = 0; b < n; b++) {
@@ -1365,6 +2140,30 @@ static inline float wt_dot_row(Wt W, int64_t row, const float *x, int n) {
             for (; i + 16 <= n; i += 16)
                 acc = _mm512_fmadd_ps(_mm512_loadu_ps(x + i), _mm512_loadu_ps(w + i), acc);
             float s = _mm512_reduce_add_ps(acc);
+            for (; i < n; i++) s += x[i] * w[i];
+            return s;
+        }
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    if (!g_exact) {
+        if (W.b) {
+            const uint16_t *w = W.b + row * n;
+            __m256 acc = _mm256_setzero_ps();
+            int i = 0;
+            for (; i + 8 <= n; i += 8) {
+                __m256i we = _mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i*)(w + i))), 16);
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(x + i), _mm256_castsi256_ps(we), acc);
+            }
+            float s = moe_hsum256(acc);
+            for (; i < n; i++) s += x[i] * bf16_f32(w[i]);
+            return s;
+        } else {
+            const float *w = W.f + row * n;
+            __m256 acc = _mm256_setzero_ps();
+            int i = 0;
+            for (; i + 8 <= n; i += 8)
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(x + i), _mm256_loadu_ps(w + i), acc);
+            float s = moe_hsum256(acc);
             for (; i < n; i++) s += x[i] * w[i];
             return s;
         }
@@ -1432,6 +2231,21 @@ static void loop_gate(const Cfg *c, Wt W, Wt F, Wt G,
             __m512 r  = _mm512_fmadd_ps(_mm512_sub_ps(v1, tf), _mm512_loadu_ps(h + j),
                                         _mm512_mul_ps(tg, _mm512_loadu_ps(msg + j)));
             _mm512_storeu_ps(out + j, r);
+        }
+        for (int64_t j = nv; j < SD; j++)
+            out[j] = (1.f - tanhf(fv[j])) * h[j] + tanhf(gv[j]) * msg[j];
+    } else
+#elif defined(__AVX2__) && defined(__FMA__)
+    if (!g_exact) {
+        const __m256 v1 = _mm256_set1_ps(1.f);
+        const int64_t nv = SD & ~(int64_t)7;
+        #pragma omp parallel for schedule(static) if (SD >= 1024)
+        for (int64_t j = 0; j < nv; j += 8) {
+            __m256 tf = ink2_tanh256(_mm256_loadu_ps(fv + j));
+            __m256 tg = ink2_tanh256(_mm256_loadu_ps(gv + j));
+            __m256 r  = _mm256_fmadd_ps(_mm256_sub_ps(v1, tf), _mm256_loadu_ps(h + j),
+                                        _mm256_mul_ps(tg, _mm256_loadu_ps(msg + j)));
+            _mm256_storeu_ps(out + j, r);
         }
         for (int64_t j = nv; j < SD; j++)
             out[j] = (1.f - tanhf(fv[j])) * h[j] + tanhf(gv[j]) * msg[j];
@@ -1523,6 +2337,9 @@ typedef struct {
     float *moe_tbuf;
     size_t moe_tbuf_cap;
     uint16_t *moe_xh;
+    int8_t *moe_xi;
+    float *moe_xsc;
+    int32_t *moe_xsum;
 } Scratch;
 
 static void moe_forward(const Model *m, const Layer *L, int layer, const float *x, int S, float *out, Scratch *sc) {
@@ -1534,7 +2351,7 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
     if (S == 1) {
         float logits[1024], w[64];
         int sel[64];
-#if defined(__AVX512F__)
+#if defined(MOE_HAS_TILED)
         int can_fuse = !g_exact && !(g_idot && (L->xfmt == XF_Q4 || L->xfmt == XF_Q4G64));
         if (L->xfmt == XF_NVFP4 || L->xfmt == XF_MXFP8) can_fuse &= (D % 32 == 0 && I % 32 == 0);
         if (L->xfmt == XF_Q4G64) can_fuse &= (D % 64 == 0 && I % 64 == 0);
@@ -1691,7 +2508,7 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
     if (g_prof) g_t_moer += now_s() - t_mr;
 
     double t_me = g_prof ? now_s() : 0.0;
-#if defined(__AVX512F__)
+#if defined(MOE_HAS_TILED)
     int act[1024], na = 0, max_ne = 0;
     for (int e = 0; e < E; e++) if (cnt[e] > 0) { act[na++] = e; if (cnt[e] > max_ne) max_ne = cnt[e]; }
     int can_par_e = !g_exact && na >= 12 && sc->moe_y != NULL && !(g_idot && (L->xfmt == XF_Q4 || L->xfmt == XF_Q4G64));
@@ -1705,12 +2522,29 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
             act[b + 1] = key;
         }
         float *y_all = sc->moe_y;
+        int use_vnni = 0;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+        use_vnni = !g_f32_act && !g_no_vnni && (L->xfmt == XF_Q4) && (D % 64 == 0) && (I % 64 == 0);
+        int8_t *xi_all = NULL;
+        float *xsc_all = NULL;
+        int32_t *xsum_all = NULL;
+        if (use_vnni) {
+            if (!sc->moe_xi) {
+                sc->moe_xi   = malloc((size_t)S * D);
+                sc->moe_xsc  = falloc(S);
+                sc->moe_xsum = malloc((size_t)S * sizeof(int32_t));
+                if (!sc->moe_xi || !sc->moe_xsum) { fprintf(stderr, "OOM\n"); exit(1); }
+            }
+            xi_all = sc->moe_xi; xsc_all = sc->moe_xsc; xsum_all = sc->moe_xsum;
+            #pragma omp parallel for schedule(static) if (S >= 8)
+            for (int t = 0; t < S; t++)
+                moe_quant_x_i8_rows(xi_all + (int64_t)t * D, xsc_all + t, xsum_all + t, x + (int64_t)t * D, 1, D);
+        }
+#endif
         int use_bf16 = 0;
 #if defined(__AVX512BF16__)
-        use_bf16 = !g_f32_act && (D % 32 == 0) && (I % 32 == 0) && (L->xfmt != XF_F32);
-#endif
+        use_bf16 = !use_vnni && !g_f32_act && (D % 32 == 0) && (I % 32 == 0) && (L->xfmt != XF_F32);
         uint16_t *xh_all = NULL;
-#if defined(__AVX512BF16__)
         if (use_bf16) {
             if (!sc->moe_xh) {
                 sc->moe_xh = malloc((size_t)S * D * sizeof(uint16_t));
@@ -1722,10 +2556,11 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
         }
 #endif
         const int nth = ink2_omp_maxt();
-        const size_t n_h  = (size_t)max_ne * 2 * I;
-        const size_t n_yg = (size_t)max_ne * D;
-        const size_t n_xg = (size_t)max_ne * (D + I);
-        const size_t per_t = (n_h + n_yg + n_xg + 15) & ~(size_t)15;
+        const size_t n_h     = (size_t)max_ne * 2 * I;
+        const size_t n_yg    = (size_t)max_ne * D;
+        const size_t n_xg    = (size_t)max_ne * (D + I);
+        const size_t n_vmeta = (size_t)4 * max_ne;
+        const size_t per_t   = (n_h + n_yg + n_xg + n_vmeta + 15) & ~(size_t)15;
         const size_t need = (size_t)nth * per_t;
         if (need > sc->moe_tbuf_cap) {
             free(sc->moe_tbuf);
@@ -1741,7 +2576,19 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
             float *yg_buf = tb + n_h;
             float *xg_f   = tb + n_h + n_yg;
             float wf_stk[MOE_TO * 4096];
-            float *wf = !use_bf16 ? (max_di <= 4096 ? wf_stk : falloc((int64_t)MOE_TO * max_di)) : NULL;
+            float *wf = (!use_bf16 && !use_vnni) ? (max_di <= 4096 ? wf_stk : falloc((int64_t)MOE_TO * max_di)) : NULL;
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+            uint8_t wu_stk[MOE_TO * 4096];
+            uint8_t *wu     = use_vnni ? (max_di <= 4096 ? wu_stk : malloc((size_t)MOE_TO * max_di)) : NULL;
+            int8_t *xg_i    = use_vnni ? (int8_t*)xg_f : NULL;
+            int8_t *hi_buf  = use_vnni ? (xg_i + (size_t)max_ne * D) : NULL;
+            float *vmeta    = xg_f + n_xg;
+            float *xg_sc    = vmeta;
+            float *hi_sc    = vmeta + max_ne;
+            int32_t *xg_sum = (int32_t*)(vmeta + 2 * max_ne);
+            int32_t *hi_sum = (int32_t*)(vmeta + 3 * max_ne);
+            if (use_vnni && !wu) { fprintf(stderr, "OOM\n"); exit(1); }
+#endif
 #if defined(__AVX512BF16__)
             uint16_t wb_stk[MOE_TO * 4096];
             uint16_t *wb     = use_bf16 ? (max_di <= 4096 ? wb_stk : malloc((size_t)MOE_TO * max_di * sizeof(uint16_t))) : NULL;
@@ -1753,6 +2600,27 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
             for (int ai = 0; ai < na; ai++) {
                 const int e = act[ai], ne = cnt[e];
                 const int *r = rows + start[e];
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+                if (use_vnni) {
+                    for (int j = 0; j < ne; j++) {
+                        int tok = r[j] / K;
+                        memcpy(xg_i + (int64_t)j * D, xi_all + (int64_t)tok * D, (size_t)D);
+                        xg_sc[j]  = xsc_all[tok];
+                        xg_sum[j] = xsum_all[tok];
+                    }
+                    moe_gemm_vnni_q4_tiled_st(h_buf, xg_i, xg_sc, xg_sum, ne, D, 2 * I,
+                                              L->q_gu + (int64_t)e * 2 * I * (D / 2),
+                                              L->s_gu + (int64_t)e * 2 * I, wu);
+                    for (int j = 0; j < ne; j++) {
+                        float *g = h_buf + (int64_t)j * 2 * I;
+                        ink2_glu(c, g, g + I, I);
+                        moe_quant_x_i8_rows(hi_buf + (int64_t)j * I, hi_sc + j, hi_sum + j, g, 1, I);
+                    }
+                    moe_gemm_vnni_q4_tiled_st(yg_buf, hi_buf, hi_sc, hi_sum, ne, I, D,
+                                              L->q_dn + (int64_t)e * D * (I / 2),
+                                              L->s_dn + (int64_t)e * D, wu);
+                } else
+#endif
 #if defined(__AVX512BF16__)
                 if (use_bf16) {
                     for (int j = 0; j < ne; j++)
@@ -1870,12 +2738,21 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
                 const float *wt = w + (int64_t)t * K;
                 const float *yt = y_all + (int64_t)t * K * D;
                 int d = 0;
+#if defined(__AVX512F__)
                 for (; d + 16 <= D; d += 16) {
                     __m512 acc = _mm512_setzero_ps();
                     for (int k = 0; k < K; k++)
                         acc = _mm512_fmadd_ps(_mm512_set1_ps(wt[k]), _mm512_loadu_ps(yt + (int64_t)k * D + d), acc);
                     _mm512_storeu_ps(ot + d, acc);
                 }
+#elif defined(__AVX2__) && defined(__FMA__)
+                for (; d + 8 <= D; d += 8) {
+                    __m256 acc = _mm256_setzero_ps();
+                    for (int k = 0; k < K; k++)
+                        acc = _mm256_fmadd_ps(_mm256_set1_ps(wt[k]), _mm256_loadu_ps(yt + (int64_t)k * D + d), acc);
+                    _mm256_storeu_ps(ot + d, acc);
+                }
+#endif
                 for (; d < D; d++) {
                     float sum = 0.f;
                     for (int k = 0; k < K; k++) sum += wt[k] * yt[(int64_t)k * D + d];
@@ -1883,6 +2760,9 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
                 }
             }
             if (wf && wf != wf_stk) free(wf);
+#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+            if (wu && wu != wu_stk) free(wu);
+#endif
 #if defined(__AVX512BF16__)
             if (wb && wb != wb_stk) free(wb);
 #endif
@@ -2061,7 +2941,7 @@ static void forward(const Model *m, State *s, const int *ids, int S, int pos0, f
     float **prevb  = calloc((size_t)maxb, sizeof(float *));
     if (!blocks || !prevb) { fprintf(stderr, "OOM\n"); exit(1); }
     Scratch w = { falloc(SD), falloc(SD), falloc(SD), falloc(SD), falloc(SD), falloc(SD), falloc(SD), falloc(SD),
-                  (S > 1 && S <= 1024 && !g_exact) ? falloc((int64_t)S * c->K * D) : NULL, NULL, 0, NULL };
+                  (S > 1 && S <= 1024 && !g_exact) ? falloc((int64_t)S * c->K * D) : NULL, NULL, 0, NULL, NULL, NULL, NULL };
     int B = 0;
 
     for (int i = 0; i < ls; i++) run_layer(m, s, i, i, x, S, pos0, blocks, &B, maxb, NULL, &w);
@@ -2121,7 +3001,7 @@ static void forward(const Model *m, State *s, const int *ids, int S, int pos0, f
 
     for (int b = 0; b < B; b++) free(blocks[b]);
     free(blocks); free(prevb); free(x);
-    free(w.hq); free(w.hk); free(w.hv); free(w.nq); free(w.nk); free(w.nv); free(w.a); free(w.res); free(w.moe_y); free(w.moe_tbuf); free(w.moe_xh);
+    free(w.hq); free(w.hk); free(w.hv); free(w.nq); free(w.nk); free(w.nv); free(w.a); free(w.res); free(w.moe_y); free(w.moe_tbuf); free(w.moe_xh); free(w.moe_xi); free(w.moe_xsc); free(w.moe_xsum);
 }
 
 /* ---------- oracle ---------- */
@@ -2460,6 +3340,8 @@ int main(int argc, char **argv) {
     if (getenv("EXACT")) g_exact = 1;
     if (getenv("INK2_IDOT")) g_idot = 1;
     if (getenv("INK2_F32_ACT")) g_f32_act = 1;
+    if (getenv("INK2_F32_KV")) g_f32_kv = 1;
+    if (getenv("INK2_NO_VNNI")) g_no_vnni = 1;
     if (getenv("INK2_PROF")) g_prof = 1;
     const char *ref = NULL, *pfile = NULL, *prompt = NULL;
     int n_gen = 64;
