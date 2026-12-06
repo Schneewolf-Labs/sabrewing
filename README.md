@@ -1,11 +1,18 @@
 # sabrewing
 
-**Large open MoE models on hardware you own.** A pure-C, dependency-free
-inference engine for mixture-of-experts LLMs — from a 118B coding model that fits
-one GPU to a 975B model streamed from NVMe — with an OpenAI- and
-Anthropic-compatible API and a browser chat UI in front. No Python in the
-inference path, no frameworks, no cluster. Validated **token-exact** against the
-HuggingFace `transformers` reference.
+**Open MoE models on hardware you own — starting with Inkling-2-Mini on CPU.** A
+pure-C, dependency-free inference engine for mixture-of-experts LLMs, with an
+OpenAI- and Anthropic-compatible API and a browser chat UI in front. No Python in
+the inference path, no frameworks, no cluster. Validated **token-exact** against
+HuggingFace `transformers`.
+
+Its star model is **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)**
+(25.8B looped MoE, ~4B effective active parameters across 3 loop passes): it runs
+**CPU-only in 15–18 GB RAM** right off the shipped NVFP4+MXFP8 checkpoint (or a
+15.2 GiB int4 container) at **94–204 tok/s prefill** and **~7 tok/s decode** on a
+12-core desktop CPU — no GPU required. The same shared runtime scales up to a
+118B coding model on one 48 GB GPU (`laguna`) and a 975B model streamed from NVMe
+(`inkling`).
 
 *A sabrewing (**Campylopterus**) is one of the largest hummingbirds. This project
 is a fork of [JustVugg/colibrì](https://github.com/JustVugg/colibri) — colibrì
@@ -20,94 +27,112 @@ tiny-model `transformers` oracle.
 
 | Engine | Model | Size (total / active) | Notes |
 |---|---|---|---|
-| `laguna` | [Poolside Laguna-S-2.1](https://huggingface.co/poolside/Laguna-S-2.1) | 118B / 8B | Agentic coding model; **fits one 48 GB GPU**. YaRN + sliding attention, softplus gate, 256 experts top-10 + shared |
-| `inkling` | [Thinking Machines Inkling](https://huggingface.co/thinkingmachines/Inkling) | 975B / 41B | Streamed from NVMe on a workstation. Learned rel-bias, short-convs, MTP |
-| `inkling` | [Inkling-Small](https://huggingface.co/thinkingmachines/Inkling-Small) | ~266B / ~10B | Same engine, no code changes — a pure scale-down. 131 GiB int4 fits in RAM |
-| `inkling2` | [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) | 25.8B / ~4B eff. (3 loop passes) | Looped MoE (`inkling2_loop`, also runs plain `inkling2`), AttnRes + hybrid local/global attention, NVFP4/MXFP8→int4 converter (~15.2 GiB container, ~14.8 GB RSS, ~5.3 tok/s CPU-only on Ryzen 9 7900) ([docs](docs/inkling2.md)) |
+| **`inkling2`** | **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** ★ | 25.8B / ~4B eff. (3 loop passes) | **Star model.** Looped MoE (`inkling2_loop`, also runs plain `inkling2`), AttnRes + hybrid local/global attention. Runs the shipped **NVFP4+MXFP8** checkpoint directly (18.4 GB RSS) or planar `int4-g64` / per-row `int4` (15.3 GB RSS) — **CPU-only** up to **204 tok/s prefill / 7.4 tok/s decode** on Ryzen 9 7900, 3-slot prefix cache, BF16 KV cache ([docs](docs/inkling2.md)) |
+| `laguna` | [Poolside Laguna-S-2.1](https://huggingface.co/poolside/Laguna-S-2.1) | 118B / 8B | Agentic coding model; **fits one 48 GB GPU** with batched serving + group-by-expert CUDA kernels. YaRN + sliding attention, softplus gate, 256 experts top-10 + shared ([docs](docs/laguna.md)) |
+| `qwen35` | [Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) | 35B / 3B | Hybrid gated-delta-net linear attention (30 of 40 layers) + full attention, 256 experts top-8 + shared ([docs](docs/linear-attention.md), [bench](docs/engine-comparison.md)) |
+| `inkling` | [Thinking Machines Inkling](https://huggingface.co/thinkingmachines/Inkling) | 975B / 41B | Streamed from NVMe on a workstation. Learned rel-bias, short-convs, MTP, LoRA ([docs](docs/inkling.md)) |
+| `inkling` | [Inkling-Small](https://huggingface.co/thinkingmachines/Inkling-Small) | ~266B / ~10B | Same engine, no code changes — a pure scale-down. 131 GiB int4 fits in RAM ([docs](docs/inkling.md)) |
+| `glm53` | [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) | 321B / 18B | KDA linear attention (34 of 45 layers) + NoPE MLA behind a pooled sparse indexer, mHC. 33 KB/token of KV. Oracle-green and container-checked on fixtures; not yet run on the real checkpoint ([docs](docs/glm53.md)) |
+| `deepseek` | [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) | 284B / 13B | mHC hyper-connections, CSA/HCA compressed attention + Lightning Indexer, hash-MoE. Runs the shipped fp4 checkpoint (CPU + VRAM expert cache); no batching yet ([docs](docs/deepseek.md)) |
 | `colibri` | GLM-5.2 (and the upstream arch family) | — | The multi-arch engine sabrewing forks from; MLA + DSA indexer |
 | `olmoe` | [OLMoE-1B-7B](https://huggingface.co/allenai/OLMoE-1B-7B-0125-Instruct) | 7B / 1B | Softmax router, whole-vector QK-norm |
-| `glm53` | [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) | 321B / 18B | KDA linear attention (34 of 45 layers) + NoPE MLA behind a pooled sparse indexer, mHC. 33 KB/token of KV. New: oracle-green and container-checked on fixtures, not yet run on the real checkpoint ([docs](docs/glm53.md)) |
-| `deepseek` | [DeepSeek-V4-Flash](https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731) | 284B / 13B | mHC hyper-connections, CSA/HCA compressed attention + Lightning Indexer, hash-MoE. Runs the shipped fp4 checkpoint (CPU + a VRAM expert cache); no batching yet ([docs](docs/deepseek.md)) |
 
-Pre-converted int4 weights on the Hub:
+Native **Inkling-2-Mini** ([`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini))
+runs directly with zero conversion. Pre-converted int4 weights on the Hub:
+[`sabrewing-engine/Inkling-2-Mini-sabrewing-int4`](https://huggingface.co/sabrewing-engine/Inkling-2-Mini-sabrewing-int4),
 [`nbeerbower/Laguna-S-2.1-colibri-int4`](https://huggingface.co/nbeerbower/Laguna-S-2.1-colibri-int4),
 [`nbeerbower/Inkling-colibri-int4`](https://huggingface.co/nbeerbower/Inkling-colibri-int4),
-[`sabrewing-engine/Inkling-Small-colibri-int4`](https://huggingface.co/sabrewing-engine/Inkling-Small-colibri-int4),
-[`sabrewing-engine/Inkling-2-Mini-sabrewing-int4`](https://huggingface.co/sabrewing-engine/Inkling-2-Mini-sabrewing-int4).
-
-## What it does
-
-- **Runs models that don't fit** — int4 experts + bf16/int8 residents, with a
-  hierarchy that keeps hot weights close: an expert VRAM cache on GPU, a RAM cache,
-  an NVMe stream for the truly enormous. Laguna's 118B runs entirely on one A6000;
-  Inkling's 975B streams on a 187 GB workstation.
-- **Token-exact numerics** — every engine validates bit-for-bit against
-  `transformers` via a tiny-model oracle; the quantized kernels validate against a
-  double-precision reference (`make kernel-check`). No "fast but subtly wrong."
-- **A6000 GPU tier** — bf16/int8 residents in VRAM, a per-layer int4 expert cache,
-  batched GPU expert kernels.
-- **Batched serving** — decode many requests together so the resident weights are
-  read once for the whole batch *and* each distinct expert once per step
-  (group-by-expert GEMM): **47 tok/s aggregate at batch 32 vs 16 single-stream**,
-  every stream bit-identical to single-stream. `--kv-slots N` puts it behind the API
-  as continuous batching (+76% aggregate, 14× better tail latency on 8 concurrent
-  requests).
-- **OpenAI + Anthropic APIs** (`/v1/chat/completions`, `/v1/messages`, streaming,
-  temperature/top-p) with each model's chat template, plus a browser chat UI.
+[`sabrewing-engine/Inkling-Small-colibri-int4`](https://huggingface.co/sabrewing-engine/Inkling-Small-colibri-int4).
 
 ## Quickstart
+
+### Inkling-2-Mini (CPU-only, 15–18 GB RAM)
 
 ```sh
 git clone git@github.com:Schneewolf-Labs/sabrewing.git && cd sabrewing/c
 
-# --- Laguna 118B: fits a single 48 GB GPU ---
+# Build for this CPU (`ARCH=native` unlocks AVX-512 BF16/VNNI; default `ARCH=x86-64-v3` is portable AVX2)
+make inkling2 ARCH=native
+
+# Option A: run the official NVFP4+MXFP8 checkpoint directly (zero conversion, ~18.4 GB RSS)
+hf download thinkingmachines/Inkling-2-Mini --local-dir ~/models/Inkling-2-Mini
+SNAP=~/models/Inkling-2-Mini ./inkling2 -p "Write a C function for binary search." -n 128
+
+# Option B: pre-converted int4 (~15.3 GB RSS, fastest VNNI prefill on AVX-512 CPUs)
+hf download sabrewing-engine/Inkling-2-Mini-sabrewing-int4 --local-dir ~/models/inkling2_mini_i4
+SNAP=~/models/inkling2_mini_i4 ./inkling2 -p "Write a C function for binary search." -n 128
+
+# OpenAI + Anthropic API + web chat UI on http://127.0.0.1:8000 (auto-detects inkling2)
+python3 openai_server.py --engine ./inkling2 --model ~/models/Inkling-2-Mini
+```
+
+See [`docs/inkling2.md`](docs/inkling2.md) for all `INK2_*` tuning knobs, planar
+`int4-g64` conversion (2-way compatible with upstream `colibri`), prefix caching,
+and per-tier CPU build details.
+
+### Laguna 118B (single 48 GB GPU)
+
+```sh
 hf download nbeerbower/Laguna-S-2.1-colibri-int4 --local-dir ~/models/laguna_i4
 make laguna CUDA=1 ARCH=native            # GPU tier (or `make laguna` for CPU)
 
-# one-shot generation
-SNAP=~/models/laguna_i4 ./laguna -p "def is_prime(n):" -n 128
-
-# OpenAI + Anthropic API + web chat UI on http://127.0.0.1:8000
-# --kv-slots 8 = continuous batching: 8 requests in flight, decoded in lockstep
+# OpenAI + Anthropic API + continuous batching (--kv-slots 8)
 python3 openai_server.py --arch laguna --engine ./laguna --model ~/models/laguna_i4 --kv-slots 8
 ```
 
-Speed levers (all opt-in; the oracle stays exact): `RES8=1` int8 residents in VRAM
-(fits more experts), `LAG_IDOT=1` int8-VNNI CPU experts, `BATCH=N` batched-decode
-throughput bench. Build `ARCH=native` for AVX-512/VNNI; `CUDA=1` for the GPU tier.
-See [`docs/laguna.md`](docs/laguna.md) for the container format, GPU-tier knobs,
-and batched serving; [`docs/inkling.md`](docs/inkling.md) for the 975B streaming
-setup.
+See [`docs/laguna.md`](docs/laguna.md) for GPU-tier knobs (`RES8=1`, `LAG_IDOT=1`,
+`BATCH=N`) and [`docs/inkling.md`](docs/inkling.md) for the 975B NVMe-streaming setup.
 
-## The MoE-native runtime
+## What it does
 
-The engines are not four copies of the same code. They share one substrate and
-diverge only where the architectures genuinely differ:
-
-- **Shared kernels & core** (`c/moe_*.h`): the f32/bf16/int4/int8 matmuls, RMSNorm,
-  softmax, sampling, the serve protocol, scaled-dot-product attention
-  (`sdpa_head`), and a descriptor-driven MoE block (`moe_block` — route → top-k →
-  combine). Contract differences (activation precision, RoPE vs learned bias,
-  KV-cache layout, shared-expert policy) are *parameters*, not forks.
-- **Per-engine forward** wires those primitives together for each architecture's
-  quirks (Laguna's softplus gate, Inkling's short-convs, GLM's MLA/DSA indexer).
-- **Oracle-gated refactor**: the shared substrate was extracted step by step with
-  every engine's token-exact oracle green at each commit — the dedup cost zero
-  numeric drift.
-
-Design docs: [`docs/moe-runtime-plan.md`](docs/moe-runtime-plan.md) (the five-pillar
-plan) and [`docs/moe-arch-survey.md`](docs/moe-arch-survey.md) (how the four
-architectures map to descriptors).
+- **Fast CPU-first MoE inference** — multi-tier x86-64 SIMD kernels across
+  `ARCH=x86-64-v3` (AVX2+FMA `4×3` tiled GEMM), `ARCH=x86-64-v4` (AVX-512 `4×4`),
+  and `ARCH=native` (AVX-512 BF16 `vdpbf16ps` + VNNI `vpdpbusd`). Inkling-2-Mini
+  runs directly on native NVFP4+MXFP8 or int4 with a default **BF16 KV cache**,
+  **512-token chunked prefill**, and a **3-slot LRU serve prefix cache** for
+  multi-turn agent loops.
+- **Token-exact numerics** — every engine validates bit-for-bit against
+  `transformers` via a tiny-model oracle; the quantized kernels validate against a
+  double-precision reference (`make kernel-check`). No "fast but subtly wrong."
+- **Scales up when you have more hardware** — int4 experts + bf16/int8 residents,
+  with a hierarchy that keeps hot weights close: an expert VRAM cache on GPU, a
+  RAM cache, and an NVMe stream for the truly enormous. Laguna's 118B fits one
+  A6000; Inkling's 975B streams on a 187 GB workstation.
+- **Batched serving (Laguna / colibri)** — decode many requests together so
+  resident weights and distinct routed experts are read once per step
+  (group-by-expert GEMM): **47 tok/s aggregate at batch 32 vs 16 single-stream**,
+  every stream bit-identical to single-stream.
+- **OpenAI + Anthropic APIs** (`/v1/chat/completions`, `/v1/messages`, streaming,
+  reasoning/thinking channels, tool calling) with each model's chat template, plus
+  a browser chat UI.
 
 ## Performance
 
-Ryzen 9 7900 · 187 GB DDR5 · RTX A6000 · NVMe.
+Ryzen 9 7900 (12C/24T, AVX-512+BF16+VNNI) · 187 GB DDR5 · RTX A6000 · NVMe.
 
-**Laguna 118B (fits the A6000).** Single-stream decode is bandwidth/latency-bound
-at ~12–16 tok/s; the real win is throughput. Two levers, both bit-exact: batched
-decode amortizes the *resident* read across streams, and group-by-expert (Megablocks
--style) MoE reads each *distinct* expert once per step no matter how many streams
-routed to it — which is what carries past the batch-16 wall:
+### Inkling-2-Mini (CPU-only, 12 cores, idle)
+
+Measured on real checkpoints (731-token prompt, `-n 64 -t 0`, `OMP_NUM_THREADS=12`,
+default BF16 KV cache):
+
+| Build (`ARCH=`) | ISA Features | Checkpoint | Load | Prefill (731 tok) | Decode (64 tok) | Peak RSS |
+|---|---|---|---:|---:|---:|---:|
+| `x86-64-v3` | AVX2 + FMA + F16C | NVFP4+MXFP8 | 10.6s | **93.8 tok/s** (7.79s) | **6.85 tok/s** | 18.4 GB |
+| `x86-64-v3` | AVX2 + FMA + F16C | `int4` | 5.9s | **92.6 tok/s** (7.90s) | **7.08 tok/s** | 15.3 GB |
+| `x86-64-v4` | AVX-512F/BW/DQ/VL | NVFP4+MXFP8 | 10.5s | **102.7 tok/s** (7.11s) | **7.11 tok/s** | 18.4 GB |
+| `x86-64-v4` | AVX-512F/BW/DQ/VL | `int4` | 5.8s | **104.5 tok/s** (6.99s) | **7.33 tok/s** | 15.3 GB |
+| `native` | AVX-512 + BF16 + VNNI | NVFP4+MXFP8 | 10.6s | **171.1 tok/s** (4.27s) | **7.16 tok/s** | 18.4 GB |
+| `native` | AVX-512 + BF16 + VNNI | `int4` (VNNI) | 5.9s | **204.4 tok/s** (3.58s) | **7.38 tok/s** | 15.3 GB |
+
+With the **3-slot serve prefix cache** (`SERVE=1`, `native` `int4`, 12 cores), a
+second turn reusing 781 of 842 prompt tokens drops TTFT from **4.17s → 0.71s**
+(**5.9× faster**) at 15.4 GB RSS.
+
+### Laguna 118B (single A6000 48 GB)
+
+Single-stream decode is bandwidth/latency-bound at ~12–16 tok/s; batched decode
+plus group-by-expert MoE carries aggregate throughput past the batch-16 wall
+(all bit-exact):
 
 | Batch | resident-batched | + group-by-expert | divergent streams |
 |---|---|---|---|
@@ -116,51 +141,67 @@ routed to it — which is what carries past the batch-16 wall:
 | 16 | 34.0 | **43.2** | 38.4 |
 | 32 | 30.3 | **47.2** | 44.3 |
 
-Resident-only batching saturates ~30–34 tok/s (B=32 is no better than B=16 — every
-stream still paid for its own expert reads); grouping keeps the curve climbing.
+See [`docs/laguna.md`](docs/laguna.md) for methodology (`BATCH_VARY=1`).
 
-Grouping also speeds prefill (a chunk of prompt tokens groups the same way).
-Divergent-stream numbers are reported alongside identical-stream ones because
-identical streams route identically and flatter the grouping — see
-[`docs/laguna.md`](docs/laguna.md).
+### Inkling 975B (NVMe-streamed)
 
-**Inkling 975B (streamed).** Decode speed is a function of cache warmth, and the
-cache learns your workload — from ~0.06 tok/s cold to ~2.5 tok/s once your hot
-experts are pinned. Honest phase-profiling: at high hit rates the bottleneck is
-CPU expert matmul.
+Decode speed tracks expert cache warmth — from ~0.06 tok/s cold to ~2.5 tok/s
+once hot experts are pinned (see [`docs/inkling.md`](docs/inkling.md)).
+
+## The MoE-native runtime
+
+The eight engines (`inkling2`, `laguna`, `qwen35`, `inkling`, `glm53`, `deepseek`,
+`colibri`, `olmoe`) share one C substrate and diverge only where the architectures
+genuinely differ:
+
+- **Shared kernels & core** (`c/moe_*.h`): multi-tier f32/bf16/int4/int8/fp4/fp8
+  matmuls (`moe_matmul.h`, `moe_quant.h`), RMSNorm/softmax (`moe_math.h`),
+  sampling (`moe_sample.h`), the mux serve protocol (`moe_serve.h`), SDPA
+  (`moe_attn.h`), mHC hyper-connections (`moe_hc.h`), linear attention
+  (`moe_linattn.h`), and a descriptor-driven MoE block (`moe_block.h`).
+- **Per-engine forward** wires those primitives together for each architecture's
+  quirks (Inkling-2-Mini's 3-pass loop controllers & Block AttnRes, Laguna's
+  softplus gate, Qwen3.5/GLM-5.3's delta-net recurrences, DeepSeek-V4's CSA/HCA).
+- **Oracle-gated changes**: every engine's token-exact `transformers` oracle stays
+  green as shared kernels evolve.
+
+Design docs: [`docs/moe-runtime-plan.md`](docs/moe-runtime-plan.md) and
+[`docs/moe-arch-survey.md`](docs/moe-arch-survey.md).
 
 ## `swing` CLI
 
 ```sh
-swing run "prompt" [-n N]     # one-shot generation
+swing build [engine] [cuda]   # build an engine (defaults to inkling2; honors ARCH=native)
+swing run "prompt" [-n N]     # one-shot generation (auto-detects engine from config.json)
 swing api [args...]           # OpenAI/Anthropic API + web UI (port 8000)
-swing build [cuda]            # build the engine
-swing info                    # model / cache / hardware status
+swing info                    # model / engine / hardware status
 ```
+
+Set `SWING_MODEL=<dir>` (or `COLI_MODEL`); set `SWING_ENGINE=<name>` to override
+auto-detection.
 
 ## Roadmap
 
-- Online-softmax attention + int8 KV (attention is 41% of a 2k-context step; would
-  also take KV from 1.11 GB/slot to ~0.28) — see [`docs/llamacpp-notes.md`](docs/llamacpp-notes.md)
-- Per-*expert* VRAM cache instead of per-layer all-or-nothing (the capacity gap is
-  ~⅓ of a short-context step, 10× per layer)
-- Tensor-core int8 expert GEMM (our warp-per-row kernel is the last big GPU ceiling)
-- Unified/paged KV cache — cells shared between sequences instead of a reserved buffer per
-  slot; we currently reserve ~35 GB to hold ~2.6 GB of real context
-  ([`docs/kv-cache-design.md`](docs/kv-cache-design.md))
-- Unified VRAM↔RAM↔NVMe pager and cross-layer routing lookahead (the five-pillar plan)
-- Heat-tiered quantization (measured, not vibed) for capacity
-- DeepSeek-V4.1-Flash — a new attention stack, not a re-tune (C1/C2 compression,
-  cross-layer KV sharing, YOCO, shifted mHC, Engram); scoped against DeepInfer in
+- **Inkling-2-Mini CPU decode & quant** — push single-stream CPU decode past 7.4 tok/s
+  (resident/head quantization, weight layout/prefetch tuning) and measure real-checkpoint
+  perplexity delta across native NVFP4+MXFP8, planar `int4-g64`, and per-row `int4`
+- **Inkling-2-Mini GPU tier & batching** — VRAM expert cache and continuous batching
+  (`KV_SLOTS`) for multi-agent serving alongside `laguna`
+- **Unified/paged KV cache** — shared KV cells across sequences instead of a
+  reserved buffer per slot ([`docs/kv-cache-design.md`](docs/kv-cache-design.md))
+- **Online-softmax attention + int8 KV** ([`docs/llamacpp-notes.md`](docs/llamacpp-notes.md))
+- **Tensor-core int8/bf16 GPU GEMM** — closes the prefill gap measured in
+  [`docs/engine-comparison.md`](docs/engine-comparison.md)
+- **DeepSeek-V4.1-Flash** — scoped against DeepInfer in
   [`docs/deepseek.md`](docs/deepseek.md#v41-flash-what-changes)
 - More of the hummingbird catalog as open MoE models land
 
 ## Relationship to colibrì
 
-sabrewing is a friendly fork, not a rival. The GLM engine (`c/colibri.c`) that
-colibrì is built around ships here and works; the substrate this fork stands on —
-expert streaming, the int4 container, the oracle-validation culture — is colibrì's
-design, and improvements that belong upstream go upstream. Licensed
+sabrewing is a friendly fork, not a rival. The upstream engine (`c/colibri.c`)
+ships here and works; the substrate this fork stands on — expert streaming, the
+planar `int4-g64` container, the oracle-validation culture — is colibrì's design,
+and improvements that belong upstream go upstream. Licensed
 [Apache 2.0](LICENSE), same as upstream.
 
 ---

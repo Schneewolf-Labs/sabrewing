@@ -1,14 +1,22 @@
 # Inkling-2-Mini on sabrewing
 
-[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) is a looped
-mixture-of-experts model (`inkling2_loop`, natively multimodal — text-only here, vision tower
-and MTP dropped on conversion): **25.8B text parameters** across 24 unique transformer layers
-executed as **48 effective layers** via a 3-pass loop over layers `6..18`, `H = 2304`,
-128 routed experts (`top-8`, `I = 1152`, no shared expert, ~2.0B unique / ~4.0B effective active
-parameters excl. embeddings), vocab 200,058 (`unembed.weight` padded to 201,024).
+[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) is sabrewing's
+star model: a looped mixture-of-experts model (`inkling2_loop`, natively multimodal —
+text-only here, vision tower and MTP skipped at load/conversion) with **25.8B text
+parameters** across 24 unique transformer layers executed as **48 effective layers**
+via a 3-pass loop over layers `6..18`, `H = 2304`, 128 routed experts (`top-8`,
+`I = 1152`, no shared expert, ~2.0B unique / ~4.0B effective active parameters excl.
+embeddings), vocab 200,058 (`unembed.weight` padded to 201,024).
+
 Engine: `c/inkling2.c`. It also runs plain non-looped `inkling2` (`loop_p = 1`).
-Reference: HuggingFace `transformers` PR #51050 (`Inkling2LoopForCausalLM` / `Inkling2ForCausalLM`),
-against which both variants are validated token-exact on tiny fixtures.
+Reference: HuggingFace `transformers` PR #51050 (`Inkling2LoopForCausalLM` /
+`Inkling2ForCausalLM`), against which both variants are validated token-exact on tiny
+fixtures.
+
+Because the full text model fits comfortably in **15–18 GB RAM**, Inkling-2-Mini runs
+**CPU-only** on ordinary 32–64 GB laptops, workstations, and homelab nodes — no GPU
+required, and zero weight conversion needed if you run the shipped NVFP4+MXFP8
+checkpoint directly.
 
 ## What is in a layer
 
@@ -25,13 +33,110 @@ Both flat text configs (from `save_pretrained()`) and multimodal checkpoints (`t
 `loop_config` + `local_layer_ids`) are parsed directly by `c/inkling2.c` and auto-detected as
 `--arch inkling2` by `c/openai_server.py`.
 
+## Building & CPU feature tiers
+
+`c/inkling2.c`, `c/moe_matmul.h`, and `c/moe_quant.h` ship tuned kernels for three
+x86-64 ISA tiers (selected with `make -C c inkling2 ARCH=...`):
+
+| Build flag | Target CPUs | What activates |
+|---|---|---|
+| `ARCH=x86-64-v3` (default) | Any AVX2+FMA CPU (Haswell+, Zen 1/2/3+, portable CI/release builds) | Register-blocked `4×3` AVX2+FMA tiled GEMM, AVX2 `S=1` GEMV for all quant formats (incl. branchless 8-lane E4M3), AVX2 elementwise/SDPA/MoE |
+| `ARCH=x86-64-v4` | AVX-512F/BW/DQ/VL without BF16/VNNI (Skylake-X, Ice Lake, Rocket Lake) | Register-blocked `4×4` AVX-512 F32 tiled GEMM, AVX-512 `S=1` GEMV, grouped-Q SDPA, fused attention & MoE |
+| `ARCH=native` | Zen 4 / Sapphire Rapids+ (AVX-512 + `AVX512_BF16` + `AVX512_VNNI`) | All of `v4` plus `vdpbf16ps` BF16 `4×4` tiled GEMM (attention projections + NVFP4/MXFP8/g64 MoE prefill) and `vpdpbusd` (`u8 × s8`) VNNI `4×4` tiled MoE prefill on per-row `int4` |
+
+All four hot tiled GEMM inner loops keep their 12–16 vector accumulators in scalar
+register variables (zero stack spills inside the K loop). `moe_omp_autotune()` pins
+OpenMP to physical cores by default (override with `OMP_NUM_THREADS`).
+
+## Running the real checkpoint
+
+**Direct native NVFP4+MXFP8 (recommended — zero conversion, zero re-quantization loss):**
+
+```sh
+hf download thinkingmachines/Inkling-2-Mini --local-dir ~/models/Inkling-2-Mini
+cd c && make inkling2 ARCH=native        # or `make inkling2` for portable x86-64-v3; CUDA=1 puts bf16 residents in VRAM
+SNAP=~/models/Inkling-2-Mini ./inkling2 -f chat.txt -n 128
+python3 openai_server.py --engine ./inkling2 --model ~/models/Inkling-2-Mini
+```
+
+**Or use / convert to an int4 container** (planar `int4-g64` default — 2-way compatible with
+upstream `colibri` — or legacy per-row `--group 0`; pre-converted per-row int4 is on the Hub at
+[`sabrewing-engine/Inkling-2-Mini-sabrewing-int4`](https://huggingface.co/sabrewing-engine/Inkling-2-Mini-sabrewing-int4),
+15.2 GiB):
+
+```sh
+python3 c/tools/convert_inkling2_int4.py \
+    --indir ~/models/Inkling-2-Mini \
+    --outdir ~/models/inkling2_mini_g64          # --group 64 (default) or --group 0 (per-row, VNNI prefill)
+```
+
+`inkling2.c` auto-detects the expert format per layer (`XF_NVFP4`, `XF_MXFP8`, `XF_Q4G64` via 3D
+`.qs`, `XF_Q4` via 2D `.qs`, or `XF_F32`).
+
+### Serving, prefix cache & memory
+
+- **512-token chunked prefill**: long prompts are processed in 512-token chunks so scratch
+  activations stay bounded instead of growing linearly with context length.
+- **Default BF16 KV cache**: halves KV cache RAM and memory bandwidth with negligible
+  numerical difference (verified token-for-token identical on 1,245-tok greedy decode).
+  Set `INK2_F32_KV=1` to force FP32 KV (`EXACT=1` always uses FP32 KV).
+- **3-slot LRU prefix cache (`SERVE=1`)**: automatically snapshots KV + conv + AttnRes
+  block state on `<|message_user|>` turn boundaries and reuses the longest matching prefix
+  across multi-turn agent conversations (disable with `INK2_PREFIX_CACHE=0`).
+
+## Environment variables
+
+Audited directly from `c/inkling2.c` and `c/moe_util.h`:
+
+| Variable | Default | Effect |
+|---|---|---|
+| `SNAP` | *(required)* | Model snapshot directory (native NVFP4+MXFP8 or converted container). |
+| `SERVE` | unset | Run the `moe_serve.h` mux stdin/stdout serve loop (used by `openai_server.py`). |
+| `EXACT` | unset | Force double-precision reference paths and FP32 KV cache (oracle mode). |
+| `SEED` | clock-mixed | Explicit `uint64_t` RNG seed for reproducible sampling. |
+| `INK2_F32_KV` | unset (BF16 KV) | Store KV cache in FP32 instead of BF16. |
+| `INK2_F32_ACT` | unset (BF16/VNNI) | Disable BF16/VNNI prefill activation rounding; run FP32 tiled GEMM instead. |
+| `INK2_NO_VNNI` | unset (VNNI on) | Disable the AVX-512 VNNI (`vpdpbusd`) MoE prefill path on per-row `int4` (falls back to BF16/FP32). |
+| `INK2_IDOT` | unset | Opt-in int8-activation dot-product path for `S=1` decode on `int4`/`int4-g64` containers. |
+| `INK2_PREFIX_CACHE` | `1` (on) | Enable the 3-slot LRU serve prefix cache (`0` disables). |
+| `INK2_PROF` | unset | Print per-phase prefill & decode timing breakdown (`res`, `lgate`, `aproj`, `sdpa`, `conv`, `moer`, `moee`, `head`) to stderr. |
+| `INK2_NOCUDA` | unset | Disable the optional `CUDA=1` bf16 resident GPU offload even if built with `CUDA=1`. |
+| `INK2_CUDA_GB` | `0` (auto) | Cap VRAM budget (GB) for `CUDA=1` resident offload. |
+| `OMP_NUM_THREADS` | physical cores | Override `moe_omp_autotune()` thread count. |
+| `MOE_NO_OMP_AUTOTUNE` | unset | Disable `moe_omp_autotune()` (let OpenMP default thread count stand). |
+
+## Live CPU benchmarks
+
+Ryzen 9 7900 (12-core / 24-thread, AVX-512 + BF16 + VNNI), 187 GB DDR5, NVMe,
+idle host (`load < 1.0`), `OMP_NUM_THREADS=12`, CPU-only, 731-token prompt, `-n 64 -t 0`:
+
+| Build (`ARCH=`) | Checkpoint | Load | Prefill (731 tok) | Decode (64 tok) | Peak RSS |
+|---|---|---:|---:|---:|---:|
+| `x86-64-v3` (AVX2+FMA) | NVFP4+MXFP8 | 10.6s | **93.8 tok/s** (7.79s) | **6.85 tok/s** | 18.4 GB |
+| `x86-64-v3` (AVX2+FMA) | `int4` | 5.9s | **92.6 tok/s** (7.90s) | **7.08 tok/s** | 15.3 GB |
+| `x86-64-v4` (AVX-512) | NVFP4+MXFP8 | 10.5s | **102.7 tok/s** (7.11s) | **7.11 tok/s** | 18.4 GB |
+| `x86-64-v4` (AVX-512) | `int4` | 5.8s | **104.5 tok/s** (6.99s) | **7.33 tok/s** | 15.3 GB |
+| `native` (AVX-512+BF16+VNNI) | NVFP4+MXFP8 | 10.6s | **171.1 tok/s** (4.27s) | **7.16 tok/s** | 18.4 GB |
+| `native` (AVX-512+BF16+VNNI) | `int4` (VNNI) | 5.9s | **204.4 tok/s** (3.58s) | **7.38 tok/s** | 15.3 GB |
+
+- **Serve prefix cache (`SERVE=1`, `native` `int4`, 12 cores):** turn 1 cold (781 prompt
+  tokens) TTFT **4.17s**; turn 2 warm (`reuse 781/842 tok`, 61 new tokens) TTFT **0.71s**
+  (**5.9× faster**), decode **7.76 tok/s**, RSS **15.4 GB**.
+- **Gateway & tokenizer:** verified live through `c/openai_server.py` (auto-detected
+  `inkling2`, thinking off & low); `c/tok.h` 23/23 tokens bit-for-bit identical to HF
+  `AutoTokenizer`.
+
 ## Validation
 
 ```sh
 cd c && make inkling2 ARCH=native
-make inkling2-test       # needs torch + transformers from tools/oracle-inkling2-loop-requirements.txt
-make inkling2-container  # fabricated NVFP4+MXFP8 checkpoint -> direct native, --xbits 0, per-row int4, and planar int4-g64 oracles
+make kernel-check ARCH=native       # quant + VNNI + AVX2/AVX-512 tiled GEMM vs double reference
+make inkling2-test ARCH=native      # needs torch + transformers from tools/oracle-inkling2-loop-requirements.txt
+make inkling2-container ARCH=native # fabricated NVFP4+MXFP8 -> direct native, --xbits 0, int4, and planar int4-g64 oracles
 ```
+
+All three targets are verified across `ARCH=x86-64-v3`, `ARCH=x86-64-v4`, and
+`ARCH=native` (18/18 `ORACLE PASS` across the 3 tiers, plus ASan+UBSan clean).
 
 **The f32 oracles (`make inkling2-test`).** `tools/make_tiny_inkling2_loop.py` builds two tiny
 fixtures directly from `transformers`' `Inkling2LoopForCausalLM` (12 layers, loop `3..9 × 3`
@@ -53,41 +158,15 @@ against fresh `transformers` oracles on the matching dequantized weights:
 3. Converted per-row int4 (`--xbits 4 --group 0`)
 4. Converted planar int4 g64 (`--xbits 4 --group 64`, 2-way compatible with upstream `colibri`)
 
-## Running the real checkpoint
-
-**Direct native NVFP4+MXFP8 (recommended — zero conversion, zero re-quantization loss):**
-
-```sh
-hf download thinkingmachines/Inkling-2-Mini --local-dir ~/models/Inkling-2-Mini
-cd c && make inkling2 ARCH=native        # CUDA=1 puts bf16 residents in VRAM
-SNAP=~/models/Inkling-2-Mini ./inkling2 -f chat.txt -n 128
-python3 openai_server.py --engine ./inkling2 --model ~/models/Inkling-2-Mini
-```
-
-**Or use / convert to an int4 container** (planar `int4-g64` default — 2-way compatible with
-upstream `colibri` — or legacy per-row `--group 0`; pre-converted per-row int4 is also on the Hub at
-[`sabrewing-engine/Inkling-2-Mini-sabrewing-int4`](https://huggingface.co/sabrewing-engine/Inkling-2-Mini-sabrewing-int4),
-15.2 GiB):
-
-```sh
-python3 c/tools/convert_inkling2_int4.py \
-    --indir ~/models/Inkling-2-Mini \
-    --outdir ~/models/inkling2_mini_g64          # --group 64 (default) or --group 0
-```
-
-`inkling2.c` auto-detects the expert format per layer (`XF_NVFP4`, `XF_MXFP8`, `XF_Q4G64` via 3D
-`.qs`, `XF_Q4` via 2D `.qs`, or `XF_F32`). Set `INK2_IDOT=1` to use the int8-activation VNNI path
-on `int4`/`int4-g64` containers.
-
-**Live CPU baseline (Ryzen 9 7900, 12-core AVX-512, NVMe, `ARCH=native`, CPU-only):**
-- **Direct native NVFP4+MXFP8 (`/mnt/ZABA/Inkling-2-Mini`):** 9.9s load, 18.0 GB RSS, 28.6 tok/s prefill (56 tok), 5.57 tok/s decode (96 tok)
-- **Converted per-row int4 (15.2 GiB):** 6.7–6.9s load, 14.8 GB RSS, 20.7 tok/s prefill, 5.33–5.37 tok/s decode
-- **Gateway & tokenizer:** verified live through `c/openai_server.py` (auto-detected `inkling2`, thinking off & low); `c/tok.h` 23/23 tokens bit-for-bit identical to HF `AutoTokenizer`
-
 ## Not done yet
 
-- **Real-checkpoint perplexity delta:** Per-row int4 output is coherent on coding and math prompts,
-  but perplexity vs native NVFP4/MXFP8 has not been formally benchmarked yet.
+- **Real-checkpoint perplexity delta:** Per-row int4 and planar `int4-g64` outputs are coherent
+  on coding and math prompts, but perplexity vs native NVFP4/MXFP8 has not been formally
+  benchmarked yet.
+- **CPU decode optimization:** Prefill is compute-optimized across all three ISA tiers
+  (93–204 tok/s on 12 cores); single-stream decode is memory-bandwidth-bound at ~7.0–7.4 tok/s
+  (with `aproj` 3.9s, `moee` 2.5–3.0s, and `head` 1.4s per 64 tokens) — resident/unembed
+  quantization and decode-side layout optimizations are the next lever.
 - **CUDA expert tier & batching:** `CUDA=1` moves bf16 residents to VRAM via
   `backend_cuda_laguna.h` (verified on the tiny fixture on RTX A6000), but there is no GPU expert
   cache or continuous batching (`KV_SLOTS`) yet.
