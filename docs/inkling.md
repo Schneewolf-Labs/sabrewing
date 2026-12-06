@@ -1,7 +1,10 @@
-# Inkling (Thinking Machines MoE) on colibri
+# Inkling (Thinking Machines MoE) on sabrewing
+
+> Looking for **Inkling-2-Mini** (25.8B looped MoE, CPU-only in 15–18 GB RAM)?
+> See [`docs/inkling2.md`](inkling2.md) and `c/inkling2.c`.
 
 `c/inkling.c` runs both sizes of [Thinking Machines Inkling](https://huggingface.co/thinkingmachines/Inkling)
-(Apache 2.0) with colibri's expert-streaming approach: dense weights resident
+(Apache 2.0) with expert-streaming: dense weights resident
 (RAM or VRAM), routed experts streamed from disk with an LRU + pinned cache.
 Text-only; vision/audio encoders are not loaded. The MTP draft head loads on
 demand for speculative decode (`MTP=1`; see below).
