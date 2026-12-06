@@ -1,7 +1,8 @@
 /* inkling2.c — Inkling-2 & Inkling-2-Mini engine (thinkingmachines/Inkling-2-Mini,
  * transformers `inkling2_loop` and `inkling2`).
  *
- * Text-only CPU engine (with optional CUDA bf16 resident GEMM via backend_cuda_laguna)
+ * Text-only CPU + CUDA engine (full-GPU and loop-aware partial layer offload
+ * via backend_cuda_ink2, with zero external library dependencies).
  * reusing sabrewing's shared substrate (`moe_matmul.h`, `moe_quant.h`, `moe_sample.h`,
  * `moe_serve.h`, `st.h`, `tok.h`). Validated token-exact against transformers'
  * `Inkling2LoopForCausalLM` (`tools/make_tiny_inkling2_loop.py`).
@@ -45,7 +46,7 @@
 #include "moe_serve.h"
 #include "moe_util.h"
 #ifdef COLI_CUDA
-#include "backend_cuda_laguna.h"
+#include "backend_cuda_ink2.h"
 #endif
 #include "st.h"
 #include "tok.h"
@@ -69,6 +70,8 @@ static int g_f32_act = 0;      /* INK2_F32_ACT=1: force f32 activations (disable
 static int g_f32_kv = 0;       /* INK2_F32_KV=1: force fp32 KV cache instead of bf16 */
 static int g_no_vnni = 0;      /* INK2_NO_VNNI=1: disable AVX-512 VNNI u8*s8 prefill for int4 experts */
 static int g_prof = 0;
+static int g_gpu_layers = -1;  /* INK2_GPU_LAYERS=N: cap expert layers on GPU (-1 = auto-fit VRAM) */
+static int g_oracle_gpu = 0;   /* INK2_ORACLE_GPU=1: run oracle against GPU backend */
 static inline int use_bf16_kv(void) { return !g_exact && !g_f32_kv; }
 static double g_t_res, g_t_lgate, g_t_aproj, g_t_sdpa, g_t_conv, g_t_moer, g_t_moee, g_t_head;
 static void prof_reset(void) {
@@ -145,6 +148,9 @@ typedef struct {
     float *out_query;                     /* [D] */
     float *loopq;                         /* [loop_e - loop_s][4][D]: q, k, v, mlp */
     int xq_mask;                          /* bitmask of (1 << L[i].xfmt) across layers */
+#ifdef COLI_CUDA
+    Ink2CudaModel gm;
+#endif
 } Model;
 
 /* Per-state-layer KV and short-conv state. Sliding layers keep a fixed ring of
@@ -156,7 +162,13 @@ typedef struct {
     int cap;
     int kv_bf16;                          /* 1 if KV stored in Kb/Vb (bf16), 0 if K/V (f32) */
 } LState;
-typedef struct { LState *l; int len; } State;
+typedef struct {
+    LState *l;
+    int len;
+#ifdef COLI_CUDA
+    Ink2CudaState gs;
+#endif
+} State;
 
 /* ---------- math helpers ---------- */
 static inline float sigmoidf(float x) { return 1.f / (1.f + expf(-x)); }
@@ -671,18 +683,6 @@ static float *load_f(Model *m, const char *name, int64_t want) {
     return p;
 }
 
-#ifdef COLI_CUDA
-static size_t g_cuda_left, g_cuda_used;
-static int g_cuda_on;
-static void cuda_budget_init(void) {
-    if (getenv("INK2_NOCUDA") || lag_cuda_init(0) != 0) return;
-    size_t freeb = lag_cuda_free_bytes();
-    double gb = getenv("INK2_CUDA_GB") ? atof(getenv("INK2_CUDA_GB")) : 0.0;
-    g_cuda_left = gb > 0 ? (size_t)(gb * 1e9) : (freeb > (size_t)2e9 ? freeb - (size_t)2e9 : 0);
-    g_cuda_on = g_cuda_left > 0;
-}
-#endif
-
 static Wt load_w(Model *m, const char *name, int64_t O, int64_t I) {
     st_tensor *t = st_find(&m->S, name);
     if (!t) { fprintf(stderr, "missing tensor %s\n", name); exit(1); }
@@ -697,20 +697,11 @@ static Wt load_w(Model *m, const char *name, int64_t O, int64_t I) {
         if (!p) { fprintf(stderr, "OOM for %s\n", name); exit(1); }
         st_read_raw(&m->S, name, p, 1);
         w.b = p;
-#ifdef COLI_CUDA
-        size_t nb = (size_t)t->numel * sizeof(uint16_t);
-        if (g_cuda_on && nb <= g_cuda_left && (w.d = lag_cuda_upload(p, nb))) {
-            g_cuda_left -= nb; g_cuda_used += nb;
-        }
-#endif
     } else w.f = load_f(m, name, -1);
     return w;
 }
 
 static void mmw(float *y, const float *x, Wt w, int S, int I, int O) {
-#ifdef COLI_CUDA
-    if (w.d && !g_exact && lag_cuda_matmul_bf16(y, x, w.d, S, I, O) == 0) return;
-#endif
     int rx = (!g_exact && !g_f32_act && S > 1);
     if (w.b) matmul_bf16_k(y, x, w.b, S, I, O, rx, g_exact);
     else     matmul_f32(y, x, w.f, S, I, O, g_exact);
@@ -854,13 +845,274 @@ static void load_experts(Model *m, Layer *L, int i) {
     m->xq_mask |= 1 << XF_F32;
 }
 
+#ifdef COLI_CUDA
+static size_t cuda_wt_bytes(Wt w, int64_t n) { return (size_t)n * (w.b ? sizeof(uint16_t) : sizeof(float)); }
+
+static Ink2CudaWt cuda_up_wt(Wt w, int64_t n, int *ok) {
+    Ink2CudaWt cw = { NULL, w.b != NULL };
+    if (!*ok) return cw;
+    const void *src = w.b ? (const void *)w.b : (const void *)w.f;
+    cw.d = ink2_cuda_upload(src, cuda_wt_bytes(w, n));
+    if (!cw.d) *ok = 0;
+    return cw;
+}
+
+static float *cuda_up_f(const float *p, int64_t n, int *ok) {
+    if (!p || !*ok) return NULL;
+    float *d = (float *)ink2_cuda_upload(p, (size_t)n * sizeof(float));
+    if (!d) *ok = 0;
+    return d;
+}
+
+static size_t cuda_layer_exp_bytes(const Cfg *c, const Layer *L) {
+    const size_t E = (size_t)c->E, I = (size_t)c->moe_I, D = (size_t)c->D;
+    switch (L->xfmt) {
+    case XF_Q4:
+        return E * 2 * I * (D / 2) + E * D * (I / 2) + (E * 2 * I + E * D) * sizeof(float);
+    case XF_Q4G64:
+        return E * 2 * I * (D / 2) + E * D * (I / 2) + (E * 2 * I * (D / 64) + E * D * (I / 64)) * sizeof(float);
+    case XF_NVFP4:
+        return E * 2 * I * (D / 2) + E * D * (I / 2) + E * 2 * I * (D / 16) + E * D * (I / 16) + 2 * E * sizeof(float);
+    case XF_MXFP8:
+        return E * 2 * I * D + E * D * I + E * 2 * I * (D / 32) + E * D * (I / 32);
+    default:
+        return (E * 2 * I * D + E * D * I) * sizeof(float);
+    }
+}
+
+/* Upload Tier-1 dense residents (excluding embed.weight, which stays on host RAM
+ * for O(1) row lookup) plus routed experts in loop-aware priority order:
+ * loop-core layers execute loop_p times per token (3x on Inkling-2-Mini = 75% of
+ * all MoE compute in 12 layers), so maximizing passes/byte puts the loop core
+ * on GPU first, then smaller non-loop layers (NVFP4/int4), then larger MXFP8. */
+static void cuda_upload_model(Model *m) {
+    if (g_exact || getenv("INK2_NOCUDA")) return;
+    if (ink2_cuda_init(0) != 0) return;
+
+    const Cfg *c = &m->c;
+    Ink2CudaModel *gm = &m->gm;
+    memset(gm, 0, sizeof(*gm));
+    Ink2CudaCfg *gc = &gm->c;
+    gc->n_layers = c->n_layers; gc->D = c->D; gc->vocab = c->vocab; gc->unpad_vocab = c->unpad_vocab;
+    gc->n_heads = c->n_heads; gc->n_kv = c->n_kv; gc->head_dim = c->head_dim;
+    gc->swa_heads = c->swa_heads; gc->swa_kv = c->swa_kv; gc->swa_hd = c->swa_hd;
+    gc->window = c->window; gc->d_rel = c->d_rel; gc->rel_extent = c->rel_extent; gc->conv_k = c->conv_k;
+    gc->log_floor = c->log_floor; gc->log_alpha = c->log_alpha;
+    gc->E = c->E; gc->K = c->K; gc->moe_I = c->moe_I;
+    gc->eps = c->eps; gc->route_scale = c->route_scale;
+    gc->res_block = c->res_block;
+    gc->qk_clip = c->qk_clip; gc->rel_clip = c->rel_clip;
+    gc->gate_cap = c->gate_cap; gc->up_cap = c->up_cap; gc->logit_cap = c->logit_cap;
+    gc->loop_s = c->loop_s; gc->loop_e = c->loop_e; gc->loop_p = c->loop_p; gc->loop_r = c->loop_r;
+    gc->n_state = c->n_state;
+    memcpy(gc->local, c->local, sizeof(gc->local));
+
+    const int D = c->D, K = c->conv_k, dr = c->d_rel;
+    size_t dense_bytes = (size_t)D * sizeof(float) * 2
+        + cuda_wt_bytes(m->lm_head, (int64_t)c->unpad_vocab * D);
+    if (c->loop_p > 1) dense_bytes += (size_t)(c->loop_e - c->loop_s) * 4 * D * sizeof(float);
+    for (int i = 0; i < c->n_layers; i++) {
+        const Layer *L = &m->L[i];
+        const int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), ext = L_EXT(c, i);
+        const int qdim = H * hd, kvdim = KV * hd;
+        dense_bytes += (size_t)(c->local[i] ? 2 : 4) * D * sizeof(float);
+        dense_bytes += cuda_wt_bytes(L->q, (int64_t)qdim * D) + cuda_wt_bytes(L->k, (int64_t)kvdim * D)
+            + cuda_wt_bytes(L->v, (int64_t)kvdim * D) + cuda_wt_bytes(L->r, (int64_t)H * dr * D)
+            + cuda_wt_bytes(L->o, (int64_t)D * qdim) + cuda_wt_bytes(L->ag, (int64_t)qdim * D)
+            + cuda_wt_bytes(L->sink, (int64_t)H * D);
+        dense_bytes += ((size_t)qdim + (size_t)H * dr + (size_t)dr * ext) * sizeof(float);
+        if (c->local[i]) dense_bytes += (size_t)kvdim * K * 2 * sizeof(float);
+        else dense_bytes += ((size_t)K * kvdim * 2 + (size_t)KV * K * D * 2) * sizeof(float);
+        dense_bytes += (size_t)D * K * 2 * sizeof(float);
+        dense_bytes += cuda_wt_bytes(L->router, (int64_t)c->E * D) + (size_t)c->E * sizeof(float);
+        if (L->aq) dense_bytes += (size_t)L->naq * D * sizeof(float);
+        dense_bytes += (size_t)D * sizeof(float);
+        if (c->loop_p > 1 && i >= c->loop_s && i < c->loop_e) {
+            const int64_t r = c->loop_r;
+            for (int j = 0; j < 4; j++) {
+                dense_bytes += cuda_wt_bytes(L->lg_down[j], r * 2 * D)
+                    + cuda_wt_bytes(L->lg_fgt[j], (int64_t)D * r)
+                    + cuda_wt_bytes(L->lg_gain[j], (int64_t)D * r);
+            }
+        }
+    }
+
+    size_t freeb = ink2_cuda_free_bytes();
+    double gb = getenv("INK2_CUDA_GB") ? atof(getenv("INK2_CUDA_GB")) : 0.0;
+    size_t reserve = freeb > (size_t)2e9 ? (size_t)1500000000ULL : freeb / 4;
+    size_t budget = 0;
+    if (gb > 0.0) {
+        budget = (size_t)(gb * 1e9);
+        size_t max_safe = freeb > (size_t)500000000ULL ? freeb - (size_t)500000000ULL : freeb / 2;
+        if (budget > max_safe) budget = max_safe;
+    } else if (freeb > reserve) {
+        budget = freeb - reserve;
+    }
+    if (dense_bytes > budget) {
+        fprintf(stderr, "[inkling2] cuda: dense weights (%.2f GB) exceed VRAM budget (%.2f GB) — running on CPU\n",
+                dense_bytes / 1e9, budget / 1e9);
+        return;
+    }
+
+    int ok = 1;
+    gm->final_norm = cuda_up_f(m->final_norm, D, &ok);
+    gm->out_query  = cuda_up_f(m->out_query, D, &ok);
+    if (m->loopq) gm->loopq = cuda_up_f(m->loopq, (int64_t)(c->loop_e - c->loop_s) * 4 * D, &ok);
+    gm->lm_head    = cuda_up_wt(m->lm_head, (int64_t)c->unpad_vocab * D, &ok);
+
+    for (int i = 0; i < c->n_layers && ok; i++) {
+        const Layer *L = &m->L[i];
+        Ink2CudaLayer *gL = &gm->L[i];
+        const int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), ext = L_EXT(c, i);
+        const int qdim = H * hd, kvdim = KV * hd;
+        if (c->local[i]) gL->in_ln = cuda_up_f(L->in_ln, D, &ok);
+        else {
+            gL->qin_ln = cuda_up_f(L->qin_ln, D, &ok);
+            gL->kin_ln = cuda_up_f(L->kin_ln, D, &ok);
+            gL->vin_ln = cuda_up_f(L->vin_ln, D, &ok);
+        }
+        gL->post_ln = cuda_up_f(L->post_ln, D, &ok);
+        gL->q    = cuda_up_wt(L->q, (int64_t)qdim * D, &ok);
+        gL->k    = cuda_up_wt(L->k, (int64_t)kvdim * D, &ok);
+        gL->v    = cuda_up_wt(L->v, (int64_t)kvdim * D, &ok);
+        gL->r    = cuda_up_wt(L->r, (int64_t)H * dr * D, &ok);
+        gL->o    = cuda_up_wt(L->o, (int64_t)D * qdim, &ok);
+        gL->ag   = cuda_up_wt(L->ag, (int64_t)qdim * D, &ok);
+        gL->sink = cuda_up_wt(L->sink, (int64_t)H * D, &ok);
+        gL->q_clip = cuda_up_f(L->q_clip, qdim, &ok);
+        gL->r_clip = cuda_up_f(L->r_clip, (int64_t)H * dr, &ok);
+        gL->relp   = cuda_up_f(L->relp, (int64_t)dr * ext, &ok);
+        if (c->local[i]) {
+            gL->k_cw = cuda_up_f(L->k_cw, (int64_t)kvdim * K, &ok);
+            gL->v_cw = cuda_up_f(L->v_cw, (int64_t)kvdim * K, &ok);
+        } else {
+            gL->k_st = cuda_up_f(L->k_st, (int64_t)K * kvdim, &ok);
+            gL->v_st = cuda_up_f(L->v_st, (int64_t)K * kvdim, &ok);
+            gL->k_wp = cuda_up_f(L->k_wp, (int64_t)KV * K * D, &ok);
+            gL->v_wp = cuda_up_f(L->v_wp, (int64_t)KV * K * D, &ok);
+        }
+        gL->a_cw = cuda_up_f(L->a_cw, (int64_t)D * K, &ok);
+        gL->m_cw = cuda_up_f(L->m_cw, (int64_t)D * K, &ok);
+        gL->router = cuda_up_wt(L->router, (int64_t)c->E * D, &ok);
+        gL->rbias  = cuda_up_f(L->rbias, c->E, &ok);
+        if (L->aq) { gL->naq = L->naq; gL->aq = cuda_up_f(L->aq, (int64_t)L->naq * D, &ok); }
+        gL->mq = cuda_up_f(L->mq, D, &ok);
+        if (c->loop_p > 1 && i >= c->loop_s && i < c->loop_e) {
+            const int64_t r = c->loop_r;
+            for (int j = 0; j < 4; j++) {
+                gL->lg_down[j] = cuda_up_wt(L->lg_down[j], r * 2 * D, &ok);
+                gL->lg_fgt[j]  = cuda_up_wt(L->lg_fgt[j], (int64_t)D * r, &ok);
+                gL->lg_gain[j] = cuda_up_wt(L->lg_gain[j], (int64_t)D * r, &ok);
+            }
+        }
+        gL->xfmt = L->xfmt;
+    }
+    if (!ok) {
+        fprintf(stderr, "[inkling2] cuda: failed uploading dense weights — falling back to CPU\n");
+        memset(gm, 0, sizeof(*gm));
+        return;
+    }
+
+    int order[MAXL], passes[MAXL];
+    size_t exp_bytes[MAXL];
+    int total_passes = 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        order[i] = i;
+        passes[i] = (c->loop_p > 1 && i >= c->loop_s && i < c->loop_e) ? c->loop_p : 1;
+        exp_bytes[i] = cuda_layer_exp_bytes(c, &m->L[i]);
+        total_passes += passes[i];
+    }
+    for (int a = 0; a < c->n_layers; a++) {
+        for (int b = a + 1; b < c->n_layers; b++) {
+            int ia = order[a], ib = order[b];
+            double ra = (double)passes[ia] / (double)(exp_bytes[ia] ? exp_bytes[ia] : 1);
+            double rb = (double)passes[ib] / (double)(exp_bytes[ib] ? exp_bytes[ib] : 1);
+            int swap = (rb > ra + 1e-18) ||
+                       (fabs(rb - ra) <= 1e-18 && (passes[ib] > passes[ia] ||
+                       (passes[ib] == passes[ia] && (exp_bytes[ib] < exp_bytes[ia] ||
+                       (exp_bytes[ib] == exp_bytes[ia] && ib < ia)))));
+            if (swap) { order[a] = ib; order[b] = ia; }
+        }
+    }
+
+    const int max_exp = g_gpu_layers >= 0 ? g_gpu_layers : c->n_layers;
+    const size_t E = (size_t)c->E, I = (size_t)c->moe_I;
+    size_t used_bytes = dense_bytes;
+    int n_exp_gpu = 0, gpu_passes = 0;
+    for (int k = 0; k < c->n_layers && n_exp_gpu < max_exp; k++) {
+        int i = order[k];
+        if (used_bytes + exp_bytes[i] > budget) continue;
+        Layer *L = &m->L[i];
+        Ink2CudaLayer *gL = &gm->L[i];
+        int eok = 1;
+        switch (L->xfmt) {
+        case XF_Q4:
+            gL->d_q_gu = ink2_cuda_upload(L->q_gu, E * 2 * I * ((size_t)D / 2));
+            gL->d_q_dn = ink2_cuda_upload(L->q_dn, E * (size_t)D * (I / 2));
+            gL->d_s_gu = ink2_cuda_upload(L->s_gu, E * 2 * I * sizeof(float));
+            gL->d_s_dn = ink2_cuda_upload(L->s_dn, E * (size_t)D * sizeof(float));
+            eok = gL->d_q_gu && gL->d_q_dn && gL->d_s_gu && gL->d_s_dn;
+            break;
+        case XF_Q4G64:
+            gL->d_q_gu = ink2_cuda_upload(L->q_gu, E * 2 * I * ((size_t)D / 2));
+            gL->d_q_dn = ink2_cuda_upload(L->q_dn, E * (size_t)D * (I / 2));
+            gL->d_s_gu = ink2_cuda_upload(L->s_gu, E * 2 * I * ((size_t)D / 64) * sizeof(float));
+            gL->d_s_dn = ink2_cuda_upload(L->s_dn, E * (size_t)D * (I / 64) * sizeof(float));
+            eok = gL->d_q_gu && gL->d_q_dn && gL->d_s_gu && gL->d_s_dn;
+            break;
+        case XF_NVFP4:
+            gL->d_q_gu  = ink2_cuda_upload(L->q_gu,  E * 2 * I * ((size_t)D / 2));
+            gL->d_q_dn  = ink2_cuda_upload(L->q_dn,  E * (size_t)D * (I / 2));
+            gL->d_s_gu  = ink2_cuda_upload(L->bs_gu, E * 2 * I * ((size_t)D / 16));
+            gL->d_s_dn  = ink2_cuda_upload(L->bs_dn, E * (size_t)D * (I / 16));
+            gL->d_al_gu = (float *)ink2_cuda_upload(L->al_gu, E * sizeof(float));
+            gL->d_al_dn = (float *)ink2_cuda_upload(L->al_dn, E * sizeof(float));
+            eok = gL->d_q_gu && gL->d_q_dn && gL->d_s_gu && gL->d_s_dn && gL->d_al_gu && gL->d_al_dn;
+            break;
+        case XF_MXFP8:
+            gL->d_q_gu = ink2_cuda_upload(L->q_gu,  E * 2 * I * (size_t)D);
+            gL->d_q_dn = ink2_cuda_upload(L->q_dn,  E * (size_t)D * I);
+            gL->d_s_gu = ink2_cuda_upload(L->bs_gu, E * 2 * I * ((size_t)D / 32));
+            gL->d_s_dn = ink2_cuda_upload(L->bs_dn, E * (size_t)D * (I / 32));
+            eok = gL->d_q_gu && gL->d_q_dn && gL->d_s_gu && gL->d_s_dn;
+            break;
+        default:
+            gL->d_q_gu = ink2_cuda_upload(L->e_gu, E * 2 * I * (size_t)D * sizeof(float));
+            gL->d_q_dn = ink2_cuda_upload(L->e_dn, E * (size_t)D * I * sizeof(float));
+            eok = gL->d_q_gu && gL->d_q_dn;
+            break;
+        }
+        if (!eok) {
+            ink2_cuda_free(gL->d_q_gu); ink2_cuda_free(gL->d_q_dn);
+            ink2_cuda_free(gL->d_s_gu); ink2_cuda_free(gL->d_s_dn);
+            ink2_cuda_free(gL->d_al_gu); ink2_cuda_free(gL->d_al_dn);
+            gL->d_q_gu = gL->d_q_dn = gL->d_s_gu = gL->d_s_dn = NULL;
+            gL->d_al_gu = gL->d_al_dn = NULL;
+            break;
+        }
+        gL->exp_on_gpu = 1;
+        /* Free host copies of GPU-resident experts to keep host RSS minimal. */
+        free(L->e_gu);  L->e_gu  = NULL; free(L->e_dn);  L->e_dn  = NULL;
+        free(L->q_gu);  L->q_gu  = NULL; free(L->q_dn);  L->q_dn  = NULL;
+        free(L->s_gu);  L->s_gu  = NULL; free(L->s_dn);  L->s_dn  = NULL;
+        free(L->bs_gu); L->bs_gu = NULL; free(L->bs_dn); L->bs_dn = NULL;
+        free(L->al_gu); L->al_gu = NULL; free(L->al_dn); L->al_dn = NULL;
+        used_bytes += exp_bytes[i];
+        n_exp_gpu++;
+        gpu_passes += passes[i];
+    }
+
+    gm->active = 1;
+    gm->n_exp_gpu = n_exp_gpu;
+    fprintf(stderr, "[inkling2] cuda: %.2f GB VRAM (%.2f GB dense + %d/%d expert layers, %d/%d MoE passes on GPU)\n",
+            used_bytes / 1e9, dense_bytes / 1e9, n_exp_gpu, c->n_layers, gpu_passes, total_passes);
+}
+#endif
+
 static void model_load(Model *m, const char *dir) {
     memset(m, 0, sizeof(*m));
     cfg_load(&m->c, dir);
     st_init(&m->S, dir);
-#ifdef COLI_CUDA
-    cuda_budget_init();
-#endif
     Cfg *c = &m->c;
     const int D = c->D;
     char nm[256];
@@ -945,15 +1197,24 @@ static void model_load(Model *m, const char *dir) {
         load_experts(m, L, i);
     }
 #ifdef COLI_CUDA
-    if (g_cuda_used) fprintf(stderr, "[inkling2] cuda: %.2f GB bf16 residents in VRAM\n", g_cuda_used / 1e9);
+    cuda_upload_model(m);
 #endif
 }
 
 /* ---------- sequence state ---------- */
 static void state_init(const Model *m, State *s) {
+    memset(s, 0, sizeof(*s));
     const Cfg *c = &m->c;
     const int P = c->conv_k - 1;
     const int bf16 = use_bf16_kv();
+#ifdef COLI_CUDA
+    if (m->gm.active && !g_exact) {
+        if (ink2_cuda_state_init(&m->gm, &s->gs, bf16) != 0) {
+            fprintf(stderr, "OOM CUDA state\n"); exit(1);
+        }
+        return;
+    }
+#endif
     s->l = calloc((size_t)c->n_state, sizeof(LState));
     if (!s->l) { fprintf(stderr, "OOM state\n"); exit(1); }
     s->len = 0;
@@ -979,6 +1240,14 @@ static void state_init(const Model *m, State *s) {
 }
 
 static void state_reserve(const Model *m, State *s, int need) {
+#ifdef COLI_CUDA
+    if (s->gs.l) {
+        if (ink2_cuda_state_reserve(&m->gm, &s->gs, need) != 0) {
+            fprintf(stderr, "OOM CUDA KV reserve (%d)\n", need); exit(1);
+        }
+        return;
+    }
+#endif
     const Cfg *c = &m->c;
     for (int v = 0; v < c->n_state; v++) {
         if (c->local[v] || need <= s->l[v].cap) continue;
@@ -1014,6 +1283,9 @@ static void state_reserve(const Model *m, State *s, int need) {
 }
 
 static void state_free(const Model *m, State *s) {
+#ifdef COLI_CUDA
+    if (s->gs.l) ink2_cuda_state_free(&s->gs);
+#endif
     if (!s->l) { s->len = 0; return; }
     for (int v = 0; v < m->c.n_state; v++) {
         free(s->l[v].K); free(s->l[v].V);
@@ -1024,8 +1296,61 @@ static void state_free(const Model *m, State *s) {
 }
 
 static void state_clone(const Model *m, State *dst, const State *src) {
+    memset(dst, 0, sizeof(*dst));
     const Cfg *c = &m->c;
     const int P = c->conv_k - 1;
+#ifdef COLI_CUDA
+    if (src->gs.l) {
+        /* Snapshot live GPU KV+conv state into compact host RAM (0 VRAM pinned in PCSlot). */
+        dst->l = calloc((size_t)c->n_state, sizeof(LState));
+        if (!dst->l) { fprintf(stderr, "OOM state\n"); exit(1); }
+        dst->len = src->len;
+        for (int v = 0; v < c->n_state; v++) {
+            const int KV = L_KV(c, v), hd = L_HD(c, v), kvdim = KV * hd;
+            const int bf16 = src->gs.l[v].kv_bf16;
+            const int cap = c->local[v] ? c->window : src->len;
+            dst->l[v].kv_bf16 = bf16;
+            dst->l[v].cap = cap;
+            dst->l[v].cs[0] = fzalloc((int64_t)kvdim * P);
+            dst->l[v].cs[1] = fzalloc((int64_t)kvdim * P);
+            dst->l[v].cs[2] = fzalloc((int64_t)c->D * P);
+            dst->l[v].cs[3] = fzalloc((int64_t)c->D * P);
+            void *hK = NULL, *hV = NULL;
+            if (cap > 0) {
+                if (bf16) {
+                    dst->l[v].Kb = u16zalloc((int64_t)KV * cap * hd);
+                    dst->l[v].Vb = u16zalloc((int64_t)KV * cap * hd);
+                    hK = dst->l[v].Kb; hV = dst->l[v].Vb;
+                } else {
+                    dst->l[v].K = fzalloc((int64_t)KV * cap * hd);
+                    dst->l[v].V = fzalloc((int64_t)KV * cap * hd);
+                    hK = dst->l[v].K; hV = dst->l[v].V;
+                }
+            }
+            if (ink2_cuda_state_snapshot_layer(&src->gs.l[v], hK, hV, cap, dst->l[v].cs, src->len) != 0) {
+                fprintf(stderr, "CUDA state snapshot failed\n"); exit(1);
+            }
+        }
+        return;
+    }
+    if (m->gm.active && !g_exact && src->l) {
+        /* Restore host-RAM PCSlot snapshot into live GPU state. */
+        const int bf16 = src->l[0].kv_bf16;
+        if (ink2_cuda_state_init(&m->gm, &dst->gs, bf16) != 0 ||
+            ink2_cuda_state_reserve(&m->gm, &dst->gs, src->len) != 0) {
+            fprintf(stderr, "OOM CUDA state restore\n"); exit(1);
+        }
+        dst->len = dst->gs.len = src->len;
+        for (int v = 0; v < c->n_state; v++) {
+            const void *hK = bf16 ? (const void *)src->l[v].Kb : (const void *)src->l[v].K;
+            const void *hV = bf16 ? (const void *)src->l[v].Vb : (const void *)src->l[v].V;
+            if (ink2_cuda_state_restore_layer(&dst->gs.l[v], hK, hV, src->l[v].cap, src->l[v].cs, src->len) != 0) {
+                fprintf(stderr, "CUDA state restore failed\n"); exit(1);
+            }
+        }
+        return;
+    }
+#endif
     dst->l = calloc((size_t)c->n_state, sizeof(LState));
     if (!dst->l) { fprintf(stderr, "OOM state\n"); exit(1); }
     dst->len = src->len;
@@ -2918,6 +3243,29 @@ static void run_layer(const Model *m, State *s, int i, int v, float *x, int S, i
     *Bp = B;
 }
 
+#ifdef COLI_CUDA
+typedef struct {
+    const Model *m;
+} Ink2CpuMoeCtx;
+
+static Scratch g_cpu_moe_sc;
+static int64_t g_cpu_moe_ycap;
+
+static void ink2_cpu_moe_cb(void *ctx, int layer, const float *x_host, int S, float *out_host) {
+    const Model *m = ((const Ink2CpuMoeCtx *)ctx)->m;
+    const Cfg *c = &m->c;
+    if (S > 1 && S <= 1024 && !g_exact) {
+        int64_t need = (int64_t)S * c->K * c->D;
+        if (need > g_cpu_moe_ycap) {
+            free(g_cpu_moe_sc.moe_y);
+            g_cpu_moe_sc.moe_y = falloc(need);
+            g_cpu_moe_ycap = need;
+        }
+    }
+    moe_forward(m, &m->L[layer], layer, x_host, S, out_host, &g_cpu_moe_sc);
+}
+#endif
+
 /* S tokens at positions pos0..; logits [S, unpad_vocab] if logits_all, else last row only. */
 static void forward(const Model *m, State *s, const int *ids, int S, int pos0, float *logits, int logits_all) {
     const Cfg *c = &m->c;
@@ -2934,6 +3282,27 @@ static void forward(const Model *m, State *s, const int *ids, int S, int pos0, f
         else memcpy(x + (int64_t)t * D, e, (size_t)D * sizeof(float));
     }
     free(erow);
+
+#ifdef COLI_CUDA
+    if (m->gm.active && !g_exact && s->gs.l) {
+        Ink2CpuMoeCtx cb = { m };
+        Ink2CudaProf cprof;
+        memset(&cprof, 0, sizeof(cprof));
+        int rc = ink2_cuda_forward(&m->gm, &s->gs, x, S, pos0, logits, logits_all,
+                                   g_f32_act,
+                                   m->gm.n_exp_gpu < L ? ink2_cpu_moe_cb : NULL,
+                                   &cb, g_prof ? &cprof : NULL);
+        free(x);
+        if (rc != 0) { fprintf(stderr, "[inkling2] CUDA forward failed\n"); exit(1); }
+        if (pos0 + S > s->len) s->len = pos0 + S;
+        if (g_prof) {
+            g_t_res += cprof.res; g_t_lgate += cprof.lgate; g_t_aproj += cprof.aproj;
+            g_t_sdpa += cprof.sdpa; g_t_conv += cprof.conv; g_t_moer += cprof.moer;
+            g_t_moee += cprof.moee; g_t_head += cprof.head;
+        }
+        return;
+    }
+#endif
 
     const int maxb = (L + blk - 1) / blk;
     const int loop = c->loop_p > 1, ls = loop ? c->loop_s : L, le = loop ? c->loop_e : L;
@@ -3207,7 +3576,17 @@ static void pc_slot_save(const Model *m, PCSlot *p, const State *st, const int *
 static void pc_slot_take(const Model *m, PCSlot *p, State *st, int *ids, int len, float *lg) {
     pc_slot_free(m, p);
     if (len <= 0) { state_free(m, st); free(ids); free(lg); return; }
+#ifdef COLI_CUDA
+    if (st->gs.l) {
+        /* Snapshot GPU state to host RAM so PC_TURN pins 0 bytes of VRAM between turns. */
+        state_clone(m, &p->st, st);
+        state_free(m, st);
+    } else {
+        p->st = *st; memset(st, 0, sizeof(*st));
+    }
+#else
     p->st = *st; st->l = NULL; st->len = 0;
+#endif
     p->ids = ids;
     p->lg = lg;
     p->len = len;
@@ -3242,7 +3621,7 @@ static void serve_one(const Model *m, Tok *T, PrefixCache *pc, SReq *q) {
     double t0 = now_s();
     int best = pc_match(pc, hist, np);
     int reuse = best >= 0 ? pc->s[best].len : 0;
-    State s = { NULL, 0 };
+    State s; memset(&s, 0, sizeof(s));
     float *lg = falloc(V);
     if (best >= 0) {
         state_clone(m, &s, &pc->s[best].st);
@@ -3335,6 +3714,14 @@ static int serve(const Model *m, Tok *T) {
 
 int main(int argc, char **argv) {
     moe_omp_autotune();
+    if (getenv("INK2_CUDA_TEST")) {
+#ifdef COLI_CUDA
+        return ink2_cuda_selftest();
+#else
+        fprintf(stderr, "[inkling2] built without CUDA=1\n");
+        return 1;
+#endif
+    }
     const char *snap = getenv("SNAP");
     if (!snap) { fprintf(stderr, "set SNAP=<snapshot directory>\n"); return 1; }
     if (getenv("EXACT")) g_exact = 1;
@@ -3343,6 +3730,8 @@ int main(int argc, char **argv) {
     if (getenv("INK2_F32_KV")) g_f32_kv = 1;
     if (getenv("INK2_NO_VNNI")) g_no_vnni = 1;
     if (getenv("INK2_PROF")) g_prof = 1;
+    if (getenv("INK2_GPU_LAYERS")) g_gpu_layers = atoi(getenv("INK2_GPU_LAYERS"));
+    if (getenv("INK2_ORACLE_GPU")) g_oracle_gpu = 1;
     const char *ref = NULL, *pfile = NULL, *prompt = NULL;
     int n_gen = 64;
     float temp = 0.f, top_p = 0.95f;
@@ -3354,6 +3743,7 @@ int main(int argc, char **argv) {
         else if (strstr(argv[i], ".json")) ref = argv[i];
     }
     if (getenv("SEED")) g_rng = strtoull(getenv("SEED"), NULL, 10);
+    if (ref && !g_oracle_gpu) g_exact = 1;
 
     Model m;
     double t0 = now_s();
@@ -3367,7 +3757,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[inkling2] %d layers (%d local, %d global), loop %d..%d x%d (%d state), %d experts (top-%d)%s, loaded in %.1fs (rss %.1f GB)\n",
             m.c.n_layers, nloc, m.c.n_layers - nloc, m.c.loop_s, m.c.loop_e, m.c.loop_p, m.c.n_state,
             m.c.E, m.c.K, xtag, now_s() - t0, rss_gb());
-    if (ref) { g_exact = 1; return run_oracle(&m, ref); }
+    if (ref) return run_oracle(&m, ref);
 
     char tkp[1024]; snprintf(tkp, sizeof(tkp), "%s/tokenizer.json", snap);
     Tok T; tok_load(&T, tkp);

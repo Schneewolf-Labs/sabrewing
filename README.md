@@ -10,9 +10,11 @@ Its star model is **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Ink
 (25.8B looped MoE, ~4B effective active parameters across 3 loop passes): it runs
 **CPU-only in 15–18 GB RAM** right off the shipped NVFP4+MXFP8 checkpoint (or a
 15.2 GiB int4 container) at **94–204 tok/s prefill** and **~7 tok/s decode** on a
-12-core desktop CPU — no GPU required. The same shared runtime scales up to a
-118B coding model on one 48 GB GPU (`laguna`) and a 975B model streamed from NVMe
-(`inkling`).
+12-core desktop CPU, and scales cleanly onto a single GPU (`CUDA=1`) — from **2.3 GB**
+dense-only offload (**17–20 tok/s**) and **9 GB** loop-core offload (**36–42 tok/s**) up
+to **1,453–1,587 tok/s prefill** and **72.5–75.1 tok/s decode** full-GPU on an RTX A6000.
+The same shared runtime scales up to a 118B coding model on one 48 GB GPU (`laguna`) and a
+975B model streamed from NVMe (`inkling`).
 
 *A sabrewing (**Campylopterus**) is one of the largest hummingbirds. This project
 is a fork of [JustVugg/colibrì](https://github.com/JustVugg/colibri) — colibrì
@@ -27,7 +29,7 @@ tiny-model `transformers` oracle.
 
 | Engine | Model | Size (total / active) | Notes |
 |---|---|---|---|
-| **`inkling2`** | **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** ★ | 25.8B / ~4B eff. (3 loop passes) | **Star model.** Looped MoE (`inkling2_loop`, also runs plain `inkling2`), AttnRes + hybrid local/global attention. Runs the shipped **NVFP4+MXFP8** checkpoint directly (18.4 GB RSS) or planar `int4-g64` / per-row `int4` (15.3 GB RSS) — **CPU-only** up to **204 tok/s prefill / 7.4 tok/s decode** on Ryzen 9 7900, 3-slot prefix cache, BF16 KV cache ([docs](docs/inkling2.md)) |
+| **`inkling2`** | **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** ★ | 25.8B / ~4B eff. (3 loop passes) | **Star model.** Looped MoE (`inkling2_loop`, also runs plain `inkling2`), AttnRes + hybrid local/global attention. Runs native **NVFP4+MXFP8** directly (18.4 GB RSS / 18.0 GB VRAM) or `int4-g64` / `int4` (15.3 GB RSS / 14.7 GB VRAM): **CPU-only** up to **204 tok/s prefill / 7.4 tok/s decode**, or **`CUDA=1`** (full-GPU & loop-aware partial offload) up to **1,587 tok/s prefill / 75.1 tok/s decode** on RTX A6000 ([docs](docs/inkling2.md)) |
 | `laguna` | [Poolside Laguna-S-2.1](https://huggingface.co/poolside/Laguna-S-2.1) | 118B / 8B | Agentic coding model; **fits one 48 GB GPU** with batched serving + group-by-expert CUDA kernels. YaRN + sliding attention, softplus gate, 256 experts top-10 + shared ([docs](docs/laguna.md)) |
 | `qwen35` | [Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) | 35B / 3B | Hybrid gated-delta-net linear attention (30 of 40 layers) + full attention, 256 experts top-8 + shared ([docs](docs/linear-attention.md), [bench](docs/engine-comparison.md)) |
 | `inkling` | [Thinking Machines Inkling](https://huggingface.co/thinkingmachines/Inkling) | 975B / 41B | Streamed from NVMe on a workstation. Learned rel-bias, short-convs, MTP, LoRA ([docs](docs/inkling.md)) |
@@ -46,19 +48,24 @@ runs directly with zero conversion. Pre-converted int4 weights on the Hub:
 
 ## Quickstart
 
-### Inkling-2-Mini (CPU-only, 15–18 GB RAM)
+### Inkling-2-Mini (CPU-only 15–18 GB RAM, or `CUDA=1` full / partial GPU)
 
 ```sh
 git clone git@github.com:Schneewolf-Labs/sabrewing.git && cd sabrewing/c
 
-# Build for this CPU (`ARCH=native` unlocks AVX-512 BF16/VNNI; default `ARCH=x86-64-v3` is portable AVX2)
+# Build CPU-only (`ARCH=native` unlocks AVX-512 BF16/VNNI; default `ARCH=x86-64-v3` is portable AVX2)
 make inkling2 ARCH=native
+# Or with full-GPU + loop-aware partial-layer CUDA backend (pure CUDA + sm_80+ BF16 WMMA, zero cuBLAS)
+make inkling2 CUDA=1 ARCH=native
 
-# Option A: run the official NVFP4+MXFP8 checkpoint directly (zero conversion, ~18.4 GB RSS)
+# Option A: run the official NVFP4+MXFP8 checkpoint directly (zero conversion, ~18.4 GB RSS / 18.0 GB VRAM)
 hf download thinkingmachines/Inkling-2-Mini --local-dir ~/models/Inkling-2-Mini
 SNAP=~/models/Inkling-2-Mini ./inkling2 -p "Write a C function for binary search." -n 128
 
-# Option B: pre-converted int4 (~15.3 GB RSS, fastest VNNI prefill on AVX-512 CPUs)
+# Partial GPU offload for 8–16 GB GPUs (auto-prioritizes the 3x looped core layers 6..17 first)
+INK2_CUDA_GB=10 SNAP=~/models/Inkling-2-Mini ./inkling2 -p "Write a C function for binary search." -n 128
+
+# Option B: pre-converted int4 (~15.3 GB RSS / 14.7 GB VRAM — fits a 16 GB GPU in full)
 hf download sabrewing-engine/Inkling-2-Mini-sabrewing-int4 --local-dir ~/models/inkling2_mini_i4
 SNAP=~/models/inkling2_mini_i4 ./inkling2 -p "Write a C function for binary search." -n 128
 
@@ -128,6 +135,26 @@ With the **3-slot serve prefix cache** (`SERVE=1`, `native` `int4`, 12 cores), a
 second turn reusing 781 of 842 prompt tokens drops TTFT from **4.17s → 0.71s**
 (**5.9× faster**) at 15.4 GB RSS.
 
+### Inkling-2-Mini (`CUDA=1`, RTX A6000 48 GB + Ryzen 9 7900)
+
+Same 731-token prompt (`-n 64 -t 0`, `OMP_NUM_THREADS=12`), pure-CUDA backend with
+`sm_80+` BF16 WMMA Tensor Cores, CUDA Graph decode, and loop-aware `passes / bytes`
+partial offloading (full sweep in [`docs/inkling2.md`](docs/inkling2.md)):
+
+| Checkpoint | Mode | VRAM | GPU MoE Passes | Prefill (731 tok) | Decode (64 tok) |
+|---|---|---:|---|---:|---:|
+| NVFP4+MXFP8 | Full GPU | 17.96 GB | 48/48 (100%) | **1,453.1 tok/s** (0.50s) | **72.51 tok/s** |
+| NVFP4+MXFP8 | `INK2_CUDA_GB=14` (16 GB GPU) | 13.76 GB | 44/48 (91.7%) | **994.6 tok/s** (0.73s) | **47.01 tok/s** |
+| NVFP4+MXFP8 | `INK2_GPU_LAYERS=12` (loop core) | 9.17 GB | 36/48 (75.0%) | **656.5 tok/s** (1.11s) | **35.74 tok/s** |
+| NVFP4+MXFP8 | `INK2_GPU_LAYERS=0` (dense only) | 2.29 GB | 0/48 (0%) | **262.1 tok/s** (2.79s) | **17.48 tok/s** |
+| `int4` | Full GPU (16 GB GPU) | 14.65 GB | 48/48 (100%) | **1,586.5 tok/s** (0.46s) | **75.05 tok/s** |
+| `int4` | `INK2_GPU_LAYERS=12` (loop core) | 8.51 GB | 36/48 (75.0%) | **873.3 tok/s** (0.84s) | **42.35 tok/s** |
+| `int4` | `INK2_GPU_LAYERS=0` (dense only) | 2.37 GB | 0/48 (0%) | **388.0 tok/s** (1.88s) | **20.10 tok/s** |
+
+With `SERVE=1` prefix caching on GPU (NVFP4+MXFP8, host-RAM KV/conv snapshots pinning
+`0 B` extra VRAM), reusing 741/776 prompt tokens drops TTFT from **789 ms → 279 ms**
+at **70.7 tok/s** decode.
+
 ### Laguna 118B (single A6000 48 GB)
 
 Single-stream decode is bandwidth/latency-bound at ~12–16 tok/s; batched decode
@@ -185,8 +212,8 @@ auto-detection.
 - **Inkling-2-Mini CPU decode & quant** — push single-stream CPU decode past 7.4 tok/s
   (resident/head quantization, weight layout/prefetch tuning) and measure real-checkpoint
   perplexity delta across native NVFP4+MXFP8, planar `int4-g64`, and per-row `int4`
-- **Inkling-2-Mini GPU tier & batching** — VRAM expert cache and continuous batching
-  (`KV_SLOTS`) for multi-agent serving alongside `laguna`
+- **Inkling-2-Mini GPU continuous batching** — multi-request batched decode
+  (`KV_SLOTS` / `BATCH=N`) on top of `backend_cuda_ink2` alongside `laguna`
 - **Unified/paged KV cache** — shared KV cells across sequences instead of a
   reserved buffer per slot ([`docs/kv-cache-design.md`](docs/kv-cache-design.md))
 - **Online-softmax attention + int8 KV** ([`docs/llamacpp-notes.md`](docs/llamacpp-notes.md))
