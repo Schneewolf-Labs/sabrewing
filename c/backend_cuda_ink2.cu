@@ -1498,57 +1498,153 @@ __global__ void attn_proj6_s1_kernel(Proj6 P, int I) {
     }
 }
 
-/* Small-S (2..8) multi-row warp GEMM: loads W once across up to 8 tokens */
+/* Small-S (2..8) templated multi-row warp GEMMs: load weights ONCE across NS tokens with __ldcs.
+ * 8 warps/block (256 threads), optional fused logit_cap to skip separate softcap launch. */
+template<int NS>
 __global__ void gemm_bf16_smalls_kernel(const __nv_bfloat16 * __restrict__ W,
                                         const float * __restrict__ x,
-                                        float * __restrict__ y, int S, int I, int O) {
+                                        float * __restrict__ y, int I, int O, float logit_cap) {
     int o = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     if (o >= O) return;
     const __nv_bfloat16 *w = W + (size_t)o * I;
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    for (int i = lane * 2; i < I; i += 64) {
-        if (i + 1 < I) {
-            float2 wv = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(w + i));
-            for (int s = 0; s < S; s++) {
-                const float *xs = x + (size_t)s * I + i;
-                acc[s] += wv.x * xs[0] + wv.y * xs[1];
+    float acc[NS];
+    #pragma unroll
+    for (int s = 0; s < NS; s++) acc[s] = 0.f;
+    if ((I & 3) == 0) {
+        int n4 = I >> 2;
+        const uint2 *wv = reinterpret_cast<const uint2 *>(w);
+        for (int g = lane; g < n4; g += 32) {
+            uint2 wp = __ldcs(wv + g);
+            float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&wp.x));
+            float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&wp.y));
+            int k = g << 2;
+            #pragma unroll
+            for (int s = 0; s < NS; s++) {
+                float4 xv = __ldg(reinterpret_cast<const float4 *>(x + (size_t)s * I + k));
+                acc[s] += w0.x * xv.x + w0.y * xv.y + w1.x * xv.z + w1.y * xv.w;
             }
-        } else {
+        }
+    } else {
+        for (int i = lane; i < I; i += 32) {
             float wv = __bfloat162float(w[i]);
-            for (int s = 0; s < S; s++) acc[s] += wv * x[(size_t)s * I + i];
+            #pragma unroll
+            for (int s = 0; s < NS; s++) acc[s] += wv * __ldg(x + (size_t)s * I + i);
         }
     }
-    for (int s = 0; s < S; s++) {
+    #pragma unroll
+    for (int s = 0; s < NS; s++) {
         float v = warp_sum(acc[s]);
-        if (!lane) y[(size_t)s * O + o] = v;
+        if (!lane) y[(size_t)s * O + o] = (logit_cap > 0.f) ? tanhf(v / logit_cap) * logit_cap : v;
     }
 }
 
-/* Small-S (2..8) multi-row warp Q8_0 GEMM: loads int8 weights + f32 scales once across up to 8 tokens */
-__global__ void gemm_q8_smalls_kernel(const int8_t * __restrict__ W,
-                                      const float * __restrict__ S_ptr,
-                                      const float * __restrict__ x,
-                                      float * __restrict__ y, int S, int I, int O) {
+template<int NS>
+__global__ void gemm_f32_smalls_kernel(const float * __restrict__ W,
+                                       const float * __restrict__ x,
+                                       float * __restrict__ y, int I, int O, float logit_cap) {
     int o = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
     int lane = threadIdx.x & 31;
     if (o >= O) return;
-    int n16 = I >> 4, ng = I >> 5;
-    const uint4 *wv = reinterpret_cast<const uint4 *>(W + (size_t)o * I);
-    const float *sr = S_ptr + (size_t)o * ng;
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    for (int g = lane; g < n16; g += 32) {
-        uint4 w = wv[g];
-        float sc = sr[g >> 1];
-        int k = g << 4;
-        for (int s = 0; s < S; s++) {
-            const float4 *xs = reinterpret_cast<const float4 *>(x + (size_t)s * I + k);
-            acc[s] += dot16_s8_f32(w, __ldg(xs), __ldg(xs + 1), __ldg(xs + 2), __ldg(xs + 3)) * sc;
+    const float *w = W + (size_t)o * I;
+    float acc[NS];
+    #pragma unroll
+    for (int s = 0; s < NS; s++) acc[s] = 0.f;
+    if ((I & 3) == 0) {
+        int n4 = I >> 2;
+        const float4 *wv = reinterpret_cast<const float4 *>(w);
+        for (int g = lane; g < n4; g += 32) {
+            float4 wp = __ldcs(wv + g);
+            int k = g << 2;
+            #pragma unroll
+            for (int s = 0; s < NS; s++) {
+                float4 xv = __ldg(reinterpret_cast<const float4 *>(x + (size_t)s * I + k));
+                acc[s] += wp.x * xv.x + wp.y * xv.y + wp.z * xv.z + wp.w * xv.w;
+            }
+        }
+    } else {
+        for (int i = lane; i < I; i += 32) {
+            float wp = __ldcs(w + i);
+            #pragma unroll
+            for (int s = 0; s < NS; s++) acc[s] += wp * __ldg(x + (size_t)s * I + i);
         }
     }
-    for (int s = 0; s < S; s++) {
+    #pragma unroll
+    for (int s = 0; s < NS; s++) {
         float v = warp_sum(acc[s]);
-        if (!lane) y[(size_t)s * O + o] = v;
+        if (!lane) y[(size_t)s * O + o] = (logit_cap > 0.f) ? tanhf(v / logit_cap) * logit_cap : v;
+    }
+}
+
+/* Small-S (2..8) templated multi-row warp Q8_0 GEMM: uint2+__ldcs for zero-tail I=2304, else uint4+__ldcs. */
+template<int NS>
+__global__ void gemm_q8_smalls_kernel(const int8_t * __restrict__ W,
+                                      const float * __restrict__ S_ptr,
+                                      const float * __restrict__ x,
+                                      float * __restrict__ y, int I, int O, float logit_cap) {
+    int o = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (o >= O) return;
+    int ng = I >> 5;
+    const float *sr = S_ptr + (size_t)o * ng;
+    float acc[NS];
+    #pragma unroll
+    for (int s = 0; s < NS; s++) acc[s] = 0.f;
+    if (((I >> 3) & 31) == 0 && ((I >> 4) & 31) != 0) {
+        int n8 = I >> 3;
+        const uint2 *wv = reinterpret_cast<const uint2 *>(W + (size_t)o * I);
+        for (int g = lane; g < n8; g += 32) {
+            uint2 w = __ldcs(wv + g);
+            float sc = __ldcs(sr + (g >> 2));
+            int k = g << 3;
+            #pragma unroll
+            for (int s = 0; s < NS; s++) {
+                const float4 *xs = reinterpret_cast<const float4 *>(x + (size_t)s * I + k);
+                acc[s] += dot8_s8_f32(w, __ldg(xs), __ldg(xs + 1)) * sc;
+            }
+        }
+    } else {
+        int n16 = I >> 4;
+        const uint4 *wv = reinterpret_cast<const uint4 *>(W + (size_t)o * I);
+        for (int g = lane; g < n16; g += 32) {
+            uint4 w = __ldcs(wv + g);
+            float sc = __ldcs(sr + (g >> 1));
+            int k = g << 4;
+            #pragma unroll
+            for (int s = 0; s < NS; s++) {
+                const float4 *xs = reinterpret_cast<const float4 *>(x + (size_t)s * I + k);
+                acc[s] += dot16_s8_f32(w, __ldg(xs), __ldg(xs + 1), __ldg(xs + 2), __ldg(xs + 3)) * sc;
+            }
+        }
+    }
+    #pragma unroll
+    for (int s = 0; s < NS; s++) {
+        float v = warp_sum(acc[s]);
+        if (!lane) y[(size_t)s * O + o] = (logit_cap > 0.f) ? tanhf(v / logit_cap) * logit_cap : v;
+    }
+}
+
+template<int NS>
+static void dispatch_gemm_smalls_n(Ink2CudaWt W, const float *x, float *y, int I, int O, float logit_cap) {
+    unsigned grid = (unsigned)((O + 7) / 8);
+    if (W.is_q8)
+        gemm_q8_smalls_kernel<NS><<<grid, 256, 0, g_st>>>((const int8_t *)W.d, W.s, x, y, I, O, logit_cap);
+    else if (W.is_bf16)
+        gemm_bf16_smalls_kernel<NS><<<grid, 256, 0, g_st>>>((const __nv_bfloat16 *)W.d, x, y, I, O, logit_cap);
+    else
+        gemm_f32_smalls_kernel<NS><<<grid, 256, 0, g_st>>>((const float *)W.d, x, y, I, O, logit_cap);
+}
+
+static void dispatch_gemm_smalls(Ink2CudaWt W, const float *x, float *y, int S, int I, int O, float logit_cap) {
+    switch (S) {
+    case 2: dispatch_gemm_smalls_n<2>(W, x, y, I, O, logit_cap); break;
+    case 3: dispatch_gemm_smalls_n<3>(W, x, y, I, O, logit_cap); break;
+    case 4: dispatch_gemm_smalls_n<4>(W, x, y, I, O, logit_cap); break;
+    case 5: dispatch_gemm_smalls_n<5>(W, x, y, I, O, logit_cap); break;
+    case 6: dispatch_gemm_smalls_n<6>(W, x, y, I, O, logit_cap); break;
+    case 7: dispatch_gemm_smalls_n<7>(W, x, y, I, O, logit_cap); break;
+    case 8: dispatch_gemm_smalls_n<8>(W, x, y, I, O, logit_cap); break;
+    default: break;
     }
 }
 
@@ -3178,14 +3274,16 @@ __global__ void route_topk_kernel(const float * __restrict__ logits, const float
 }
 
 __global__ void prefix_sum_experts_kernel(const int * __restrict__ cnt, int * __restrict__ beg,
-                                          int * __restrict__ cur, int E) {
+                                          int * __restrict__ act_e, int E) {
     if (threadIdx.x == 0) {
-        int acc = 0;
+        int acc = 0, nact = 0;
         for (int e = 0; e < E; e++) {
+            int c = cnt[e];
             beg[e] = acc;
-            cur[e] = acc;
-            acc += cnt[e];
+            acc += c;
+            if (c > 0) act_e[1 + nact++] = e;
         }
+        act_e[0] = nact;
     }
 }
 
@@ -3605,24 +3703,202 @@ __global__ void moe_dn_reduce_s1_kernel(const void * __restrict__ Q_dn, const vo
     }
 }
 
-/* ---------------- MoE S>1 grouped kernels (Tensor Core + warp fallback) ---------------- */
+/* ---------------- MoE S>1 grouped kernels (Tensor Core + 2x2 micro-tile warp) ---------------- */
+/* 2 output rows/warp (o0, o1) x 1 or 2 tokens per step, active-expert-indexed via act_e:
+ * - Zero idle lanes on both Ic=2304 (9x32) and Ic=768 (3x32) with 8 weights/lane (uint32 FP4/Q4, uint2 MXFP8).
+ * - Only 4 float accumulators (c00, c01, c10, c11) -> high SM occupancy with __launch_bounds__(128).
+ * - Shares X loads across 2 rows AND shares W loads across 2 tokens! */
 template<int FMT>
-__global__ void moe_group_warp_kernel(const void * __restrict__ Q, const void * __restrict__ S_ptr,
-                                      const float * __restrict__ al,
-                                      const float * __restrict__ X, float * __restrict__ Y,
-                                      const int * __restrict__ beg_arr, const int * __restrict__ cnt_arr,
-                                      int Ic, int O) {
-    int e = blockIdx.y;
+__global__ __launch_bounds__(128)
+void moe_group_warp_kernel(const void * __restrict__ Q, const void * __restrict__ S_ptr,
+                           const float * __restrict__ al,
+                           const float * __restrict__ X, float * __restrict__ Y,
+                           const int * __restrict__ beg_arr, const int * __restrict__ cnt_arr,
+                           const int * __restrict__ act_e,
+                           int Ic, int O) {
+    int nact = act_e[0];
+    if ((int)blockIdx.y >= nact) return;
+    int e = act_e[1 + blockIdx.y];
     int n = cnt_arr[e];
-    if (n == 0) return;
-    int o = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int wid = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    if (o >= O) return;
+    int o0 = (blockIdx.x * 4 + wid) * 2;
+    if (o0 >= O) return;
+    int o1 = o0 + 1;
+    int has1 = (o1 < O);
     int beg = beg_arr[e];
     float alpha = (FMT == INK2_XF_NVFP4) ? al[e] : 1.f;
+
+    if constexpr (FMT == INK2_XF_NVFP4) {
+        if ((Ic & 15) == 0) {
+            const int nb = Ic >> 1, ns = Ic >> 4, n4 = Ic >> 3;
+            const uint32_t *w0 = reinterpret_cast<const uint32_t *>((const unsigned char *)Q + ((size_t)e * O + o0) * nb);
+            const uint32_t *w1 = has1 ? reinterpret_cast<const uint32_t *>((const unsigned char *)Q + ((size_t)e * O + o1) * nb) : nullptr;
+            const unsigned char *s0 = (const unsigned char *)S_ptr + ((size_t)e * O + o0) * ns;
+            const unsigned char *s1 = has1 ? ((const unsigned char *)S_ptr + ((size_t)e * O + o1) * ns) : nullptr;
+            const float fp4_lut = dev_fp4((uint32_t)(lane & 15));
+            const float4 z4 = {0.f, 0.f, 0.f, 0.f};
+            for (int j0 = 0; j0 < n; j0 += 2) {
+                int has_t1 = (j0 + 1 < n);
+                const float *xa = X + (size_t)(beg + j0) * Ic;
+                const float *xb = has_t1 ? (xa + Ic) : nullptr;
+                float c00 = 0.f, c10 = 0.f, c01 = 0.f, c11 = 0.f;
+                if ((n4 & 31) == 0) {
+                    for (int g = lane; g < n4; g += 32) {
+                        uint32_t v0 = __ldcs(w0 + g);
+                        float sc0 = dev_e4m3(__ldcs(s0 + (g >> 1)));
+                        uint32_t v1 = has1 ? __ldcs(w1 + g) : 0u;
+                        float sc1 = has1 ? dev_e4m3(__ldcs(s1 + (g >> 1))) : 0.f;
+                        const float4 *xav = reinterpret_cast<const float4 *>(xa + (g << 3));
+                        float4 a0 = __ldg(xav), a1 = __ldg(xav + 1);
+                        c00 += dot_u32_fp4_shfl(v0, a0, a1, fp4_lut) * sc0;
+                        if (has1) c10 += dot_u32_fp4_shfl(v1, a0, a1, fp4_lut) * sc1;
+                        if (has_t1) {
+                            const float4 *xbv = reinterpret_cast<const float4 *>(xb + (g << 3));
+                            float4 b0 = __ldg(xbv), b1 = __ldg(xbv + 1);
+                            c01 += dot_u32_fp4_shfl(v0, b0, b1, fp4_lut) * sc0;
+                            if (has1) c11 += dot_u32_fp4_shfl(v1, b0, b1, fp4_lut) * sc1;
+                        }
+                    }
+                } else {
+                    for (int g0 = 0; g0 < n4; g0 += 32) {
+                        int g = g0 + lane, ok = (g < n4);
+                        uint32_t v0 = ok ? __ldcs(w0 + g) : 0u;
+                        float sc0 = ok ? dev_e4m3(__ldcs(s0 + (g >> 1))) : 0.f;
+                        uint32_t v1 = (ok && has1) ? __ldcs(w1 + g) : 0u;
+                        float sc1 = (ok && has1) ? dev_e4m3(__ldcs(s1 + (g >> 1))) : 0.f;
+                        float4 a0 = z4, a1 = z4;
+                        if (ok) {
+                            const float4 *xav = reinterpret_cast<const float4 *>(xa + (g << 3));
+                            a0 = __ldg(xav); a1 = __ldg(xav + 1);
+                        }
+                        c00 += dot_u32_fp4_shfl(v0, a0, a1, fp4_lut) * sc0;
+                        if (has1) c10 += dot_u32_fp4_shfl(v1, a0, a1, fp4_lut) * sc1;
+                        if (has_t1) {
+                            float4 b0 = z4, b1 = z4;
+                            if (ok) {
+                                const float4 *xbv = reinterpret_cast<const float4 *>(xb + (g << 3));
+                                b0 = __ldg(xbv); b1 = __ldg(xbv + 1);
+                            }
+                            c01 += dot_u32_fp4_shfl(v0, b0, b1, fp4_lut) * sc0;
+                            if (has1) c11 += dot_u32_fp4_shfl(v1, b0, b1, fp4_lut) * sc1;
+                        }
+                    }
+                }
+                c00 = warp_sum(c00) * alpha;
+                if (has1) c10 = warp_sum(c10) * alpha;
+                if (!lane) {
+                    Y[(size_t)(beg + j0) * O + o0] = c00;
+                    if (has1) Y[(size_t)(beg + j0) * O + o1] = c10;
+                }
+                if (has_t1) {
+                    c01 = warp_sum(c01) * alpha;
+                    if (has1) c11 = warp_sum(c11) * alpha;
+                    if (!lane) {
+                        Y[(size_t)(beg + j0 + 1) * O + o0] = c01;
+                        if (has1) Y[(size_t)(beg + j0 + 1) * O + o1] = c11;
+                    }
+                }
+            }
+            return;
+        }
+    } else if constexpr (FMT == INK2_XF_Q4) {
+        if ((Ic & 7) == 0) {
+            const int nb = Ic >> 1, n4 = Ic >> 3;
+            const uint32_t *w0 = reinterpret_cast<const uint32_t *>((const unsigned char *)Q + ((size_t)e * O + o0) * nb);
+            const uint32_t *w1 = has1 ? reinterpret_cast<const uint32_t *>((const unsigned char *)Q + ((size_t)e * O + o1) * nb) : nullptr;
+            const float sc0 = ((const float *)S_ptr)[(size_t)e * O + o0];
+            const float sc1 = has1 ? ((const float *)S_ptr)[(size_t)e * O + o1] : 0.f;
+            for (int j0 = 0; j0 < n; j0 += 2) {
+                int has_t1 = (j0 + 1 < n);
+                const float *xa = X + (size_t)(beg + j0) * Ic;
+                const float *xb = has_t1 ? (xa + Ic) : nullptr;
+                float c00 = 0.f, c10 = 0.f, c01 = 0.f, c11 = 0.f;
+                for (int g = lane; g < n4; g += 32) {
+                    uint32_t v0 = __ldcs(w0 + g);
+                    uint32_t v1 = has1 ? __ldcs(w1 + g) : 0u;
+                    const float4 *xav = reinterpret_cast<const float4 *>(xa + (g << 3));
+                    float4 a0 = __ldg(xav), a1 = __ldg(xav + 1);
+                    c00 += dot_u32_q4(v0, a0, a1);
+                    if (has1) c10 += dot_u32_q4(v1, a0, a1);
+                    if (has_t1) {
+                        const float4 *xbv = reinterpret_cast<const float4 *>(xb + (g << 3));
+                        float4 b0 = __ldg(xbv), b1 = __ldg(xbv + 1);
+                        c01 += dot_u32_q4(v0, b0, b1);
+                        if (has1) c11 += dot_u32_q4(v1, b0, b1);
+                    }
+                }
+                c00 = warp_sum(c00) * sc0;
+                if (has1) c10 = warp_sum(c10) * sc1;
+                if (!lane) {
+                    Y[(size_t)(beg + j0) * O + o0] = c00;
+                    if (has1) Y[(size_t)(beg + j0) * O + o1] = c10;
+                }
+                if (has_t1) {
+                    c01 = warp_sum(c01) * sc0;
+                    if (has1) c11 = warp_sum(c11) * sc1;
+                    if (!lane) {
+                        Y[(size_t)(beg + j0 + 1) * O + o0] = c01;
+                        if (has1) Y[(size_t)(beg + j0 + 1) * O + o1] = c11;
+                    }
+                }
+            }
+            return;
+        }
+    } else if constexpr (FMT == INK2_XF_MXFP8) {
+        if ((Ic & 7) == 0) {
+            const int n8 = Ic >> 3, ns = Ic >> 5;
+            const uint2 *w0 = reinterpret_cast<const uint2 *>((const unsigned char *)Q + ((size_t)e * O + o0) * Ic);
+            const uint2 *w1 = has1 ? reinterpret_cast<const uint2 *>((const unsigned char *)Q + ((size_t)e * O + o1) * Ic) : nullptr;
+            const unsigned char *s0 = (const unsigned char *)S_ptr + ((size_t)e * O + o0) * ns;
+            const unsigned char *s1 = has1 ? ((const unsigned char *)S_ptr + ((size_t)e * O + o1) * ns) : nullptr;
+            for (int j0 = 0; j0 < n; j0 += 2) {
+                int has_t1 = (j0 + 1 < n);
+                const float *xa = X + (size_t)(beg + j0) * Ic;
+                const float *xb = has_t1 ? (xa + Ic) : nullptr;
+                float c00 = 0.f, c10 = 0.f, c01 = 0.f, c11 = 0.f;
+                for (int g = lane; g < n8; g += 32) {
+                    uint2 v0 = __ldcs(w0 + g);
+                    float sc0 = dev_ue8m0(__ldcs(s0 + (g >> 2)));
+                    uint2 v1 = has1 ? __ldcs(w1 + g) : make_uint2(0u, 0u);
+                    float sc1 = has1 ? dev_ue8m0(__ldcs(s1 + (g >> 2))) : 0.f;
+                    const float4 *xav = reinterpret_cast<const float4 *>(xa + (g << 3));
+                    float4 a0 = __ldg(xav), a1 = __ldg(xav + 1);
+                    c00 += (dot_u32_e4m3(v0.x, a0) + dot_u32_e4m3(v0.y, a1)) * sc0;
+                    if (has1) c10 += (dot_u32_e4m3(v1.x, a0) + dot_u32_e4m3(v1.y, a1)) * sc1;
+                    if (has_t1) {
+                        const float4 *xbv = reinterpret_cast<const float4 *>(xb + (g << 3));
+                        float4 b0 = __ldg(xbv), b1 = __ldg(xbv + 1);
+                        c01 += (dot_u32_e4m3(v0.x, b0) + dot_u32_e4m3(v0.y, b1)) * sc0;
+                        if (has1) c11 += (dot_u32_e4m3(v1.x, b0) + dot_u32_e4m3(v1.y, b1)) * sc1;
+                    }
+                }
+                c00 = warp_sum(c00);
+                if (has1) c10 = warp_sum(c10);
+                if (!lane) {
+                    Y[(size_t)(beg + j0) * O + o0] = c00;
+                    if (has1) Y[(size_t)(beg + j0) * O + o1] = c10;
+                }
+                if (has_t1) {
+                    c01 = warp_sum(c01);
+                    if (has1) c11 = warp_sum(c11);
+                    if (!lane) {
+                        Y[(size_t)(beg + j0 + 1) * O + o0] = c01;
+                        if (has1) Y[(size_t)(beg + j0 + 1) * O + o1] = c11;
+                    }
+                }
+            }
+            return;
+        }
+    }
+
     for (int j = 0; j < n; j++) {
-        float v = dot_expert_row<FMT>(Q, S_ptr, alpha, X + (size_t)(beg + j) * Ic, e, o, O, Ic, lane);
-        if (!lane) Y[(size_t)(beg + j) * O + o] = v;
+        float v0 = dot_expert_row<FMT>(Q, S_ptr, alpha, X + (size_t)(beg + j) * Ic, e, o0, O, Ic, lane);
+        if (!lane) Y[(size_t)(beg + j) * O + o0] = v0;
+        if (has1) {
+            float v1 = dot_expert_row<FMT>(Q, S_ptr, alpha, X + (size_t)(beg + j) * Ic, e, o1, O, Ic, lane);
+            if (!lane) Y[(size_t)(beg + j) * O + o1] = v1;
+        }
     }
 }
 
@@ -3939,6 +4215,11 @@ static const Ink2CudaModel *g_dec_gm = nullptr;
 static const Ink2CudaState *g_dec_gs = nullptr;
 static uint64_t g_dec_sig = 0;
 
+static cudaGraphExec_t g_batch_exec = nullptr;
+static const Ink2CudaModel *g_batch_gm = nullptr;
+static int g_batch_B = 0;
+static uint64_t g_batch_sig = 0;
+
 static void invalidate_dec_graph(void) {
     if (g_dec_exec) {
         cudaGraphExecDestroy(g_dec_exec);
@@ -3947,6 +4228,16 @@ static void invalidate_dec_graph(void) {
     g_dec_gm = nullptr;
     g_dec_gs = nullptr;
     g_dec_sig = 0;
+}
+
+static void invalidate_batch_graph(void) {
+    if (g_batch_exec) {
+        cudaGraphExecDestroy(g_batch_exec);
+        g_batch_exec = nullptr;
+    }
+    g_batch_gm = nullptr;
+    g_batch_B = 0;
+    g_batch_sig = 0;
 }
 
 extern "C" int ink2_cuda_state_reserve(const Ink2CudaModel *gm, Ink2CudaState *gs, int need) {
@@ -3986,13 +4277,17 @@ extern "C" int ink2_cuda_state_reserve(const Ink2CudaModel *gm, Ink2CudaState *g
         st->cap = ncap;
         reallocated = 1;
     }
-    if (reallocated && gs == g_dec_gs) invalidate_dec_graph();
+    if (reallocated) {
+        if (gs == g_dec_gs) invalidate_dec_graph();
+        invalidate_batch_graph();
+    }
     return 0;
 }
 
 extern "C" void ink2_cuda_state_free(Ink2CudaState *gs) {
     if (!gs) return;
     if (gs == g_dec_gs) invalidate_dec_graph();
+    invalidate_batch_graph();
     if (!gs->l) return;
     for (int v = 0; v < gs->n_state; v++) {
         cudaFree(gs->l[v].d_K);
@@ -4152,15 +4447,15 @@ static int ensure_ws(const Ink2CudaCfg *c, int S, int logits_all, int has_logits
         grow_dev(&g_ws.d_w, &g_ws.c_w, (size_t)T * sizeof(float)) ||
         grow_dev(&g_ws.d_cnt, &g_ws.c_cnt, (size_t)c->E * sizeof(int)) ||
         grow_dev(&g_ws.d_beg, &g_ws.c_beg, (size_t)c->E * sizeof(int)) ||
-        grow_dev(&g_ws.d_cur, &g_ws.c_cur, (size_t)c->E * sizeof(int)) ||
+        grow_dev(&g_ws.d_cur, &g_ws.c_cur, (size_t)(c->E + 1) * sizeof(int)) ||
         grow_dev(&g_ws.d_grow, &g_ws.c_grow, (size_t)T * sizeof(int)) ||
         grow_dev(&g_ws.d_rowof, &g_ws.c_rowof, (size_t)T * sizeof(int)) ||
         grow_dev(&g_ws.d_glu, &g_ws.c_glu, (size_t)T * c->moe_I * sizeof(float)) ||
-        grow_dev(&g_ws.d_pos, &g_ws.c_pos, sizeof(int)) ||
+        grow_dev(&g_ws.d_pos, &g_ws.c_pos, (size_t)S * sizeof(int)) ||
         grow_dev(&g_ws.d_sdpa_part, &g_ws.c_sdpa_part, (size_t)maxH * INK2_SDPA_SPLITS * (maxHD + 2) * sizeof(float)) ||
         grow_dev(&g_ws.d_res_meta, &g_ws.c_res_meta, 256 * sizeof(float)) ||
         grow_pinned(&g_ws.h_emb, &g_ws.ch_emb, SD) ||
-        grow_pinned(&g_ws.h_pos, &g_ws.ch_pos, sizeof(int)) ||
+        grow_pinned(&g_ws.h_pos, &g_ws.ch_pos, (size_t)S * sizeof(int)) ||
         grow_pinned(&g_ws.h_moex, &g_ws.ch_moex, SD) ||
         grow_pinned(&g_ws.h_moeo, &g_ws.ch_moeo, SD))
         return -1;
@@ -4220,13 +4515,11 @@ static void launch_mmw(float *y, const float *x, Ink2CudaWt W, int S, int I, int
         }
         return;
     }
-    if (W.is_q8 && S <= 8) {
-        int grid = (O + 3) / 4;
-        gemm_q8_smalls_kernel<<<grid, 128, 0, g_st>>>((const int8_t *)W.d, W.s, x, y, S, I, O);
-    } else if (W.is_bf16 && S <= 8) {
-        int grid = (O + 3) / 4;
-        gemm_bf16_smalls_kernel<<<grid, 128, 0, g_st>>>((const __nv_bfloat16 *)W.d, x, y, S, I, O);
-    } else if ((W.is_q8 || W.is_bf16) && !f32_act && g_sm_major >= 8) {
+    if (S <= 8) {
+        dispatch_gemm_smalls(W, x, y, S, I, O, logit_cap);
+        return;
+    }
+    if ((W.is_q8 || W.is_bf16) && !f32_act && g_sm_major >= 8) {
         const __nv_bfloat16 *xh = xh_preconv;
         if (!xh) {
             size_t n = (size_t)S * I;
@@ -4398,16 +4691,19 @@ static void dispatch_moe_gpu_fmt(const Ink2CudaCfg *c, const Ink2CudaLayer *L,
             L->d_q_dn, L->d_s_dn, L->d_al_dn, (const __nv_bfloat16 *)g_ws.d_glu_bf16,
             (float *)g_ws.d_slot, (const int *)g_ws.d_beg, (const int *)g_ws.d_cnt, I, D);
     } else {
-        moe_group_warp_kernel<FMT><<<dim3((unsigned)((2 * I + 3) / 4), (unsigned)E), 128, 0, g_st>>>(
+        int max_act = T < E ? T : E;
+        moe_group_warp_kernel<FMT><<<dim3((unsigned)((2 * I + 7) / 8), (unsigned)max_act), 128, 0, g_st>>>(
             L->d_q_gu, L->d_s_gu, L->d_al_gu, (const float *)g_ws.d_xg,
-            (float *)g_ws.d_gu, (const int *)g_ws.d_beg, (const int *)g_ws.d_cnt, D, 2 * I);
+            (float *)g_ws.d_gu, (const int *)g_ws.d_beg, (const int *)g_ws.d_cnt,
+            (const int *)g_ws.d_cur, D, 2 * I);
         size_t tot_ti = (size_t)T * I;
         ink2_glu_rows_kernel<<<(unsigned)((tot_ti + 255) / 256), 256, 0, g_st>>>(
             (const float *)g_ws.d_gu, (float *)g_ws.d_glu, nullptr,
             T, I, c->gate_cap, c->up_cap, 0);
-        moe_group_warp_kernel<FMT><<<dim3((unsigned)((D + 3) / 4), (unsigned)E), 128, 0, g_st>>>(
+        moe_group_warp_kernel<FMT><<<dim3((unsigned)((D + 7) / 8), (unsigned)max_act), 128, 0, g_st>>>(
             L->d_q_dn, L->d_s_dn, L->d_al_dn, (const float *)g_ws.d_glu,
-            (float *)g_ws.d_slot, (const int *)g_ws.d_beg, (const int *)g_ws.d_cnt, I, D);
+            (float *)g_ws.d_slot, (const int *)g_ws.d_beg, (const int *)g_ws.d_cnt,
+            (const int *)g_ws.d_cur, I, D);
     }
     size_t tot_sd = (size_t)S * D;
     combine_rank_kernel<<<(unsigned)((tot_sd + 255) / 256), 256, 0, g_st>>>(
@@ -4435,9 +4731,71 @@ static void launch_moe(const Ink2CudaCfg *c, const Ink2CudaLayer *L, int li,
     }
 }
 
+static void launch_sdpa_s1_slot(const Ink2CudaCfg *c, const Ink2CudaLayer *L, const Ink2CudaLState *st,
+                                const float *dq, const void *dk_cur, const void *dv_cur,
+                                const float *drr, const float *dsk, const float *dgt, float *dctx,
+                                const int *d_pos, int H, int KV, int hd, int dr, int ext, int local) {
+    const int kvdim = KV * hd;
+    const int stride = st->cap;
+    const int grp = H / KV;
+    float *d_part = (float *)g_ws.d_sdpa_part;
+    if (st->kv_bf16) {
+        if (hd == 128 && grp == 3) {
+            sdpa_s1_gqa_splitk_kernel<1, 3><<<dim3((unsigned)KV, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
+                dq, dk_cur, dv_cur, st->d_K, st->d_V,
+                drr, L->relp, d_part, d_pos,
+                KV, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
+        } else if (hd == 128 && grp == 4) {
+            sdpa_s1_gqa_splitk_kernel<1, 4><<<dim3((unsigned)KV, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
+                dq, dk_cur, dv_cur, st->d_K, st->d_V,
+                drr, L->relp, d_part, d_pos,
+                KV, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
+        } else if (hd == 128 && grp == 6) {
+            sdpa_s1_gqa_splitk_kernel<1, 6><<<dim3((unsigned)KV, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
+                dq, dk_cur, dv_cur, st->d_K, st->d_V,
+                drr, L->relp, d_part, d_pos,
+                KV, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
+        } else {
+            sdpa_s1_splitk_kernel<1><<<dim3((unsigned)H, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
+                dq, dk_cur, dv_cur, st->d_K, st->d_V,
+                drr, L->relp, d_part, d_pos,
+                H, KV, hd, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
+        }
+        sdpa_s1_reduce_kernel<<<(unsigned)H, 128, 0, g_st>>>(d_part, dsk, dgt, dctx, H, hd);
+        kv_commit_s1_kernel<1><<<(unsigned)((kvdim + 255) / 256), 256, 0, g_st>>>(
+            st->d_K, st->d_V, dk_cur, dv_cur, d_pos, KV, hd, stride, local);
+    } else {
+        if (hd == 128 && grp == 3) {
+            sdpa_s1_gqa_splitk_kernel<0, 3><<<dim3((unsigned)KV, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
+                dq, dk_cur, dv_cur, st->d_K, st->d_V,
+                drr, L->relp, d_part, d_pos,
+                KV, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
+        } else if (hd == 128 && grp == 4) {
+            sdpa_s1_gqa_splitk_kernel<0, 4><<<dim3((unsigned)KV, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
+                dq, dk_cur, dv_cur, st->d_K, st->d_V,
+                drr, L->relp, d_part, d_pos,
+                KV, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
+        } else if (hd == 128 && grp == 6) {
+            sdpa_s1_gqa_splitk_kernel<0, 6><<<dim3((unsigned)KV, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
+                dq, dk_cur, dv_cur, st->d_K, st->d_V,
+                drr, L->relp, d_part, d_pos,
+                KV, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
+        } else {
+            sdpa_s1_splitk_kernel<0><<<dim3((unsigned)H, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
+                dq, dk_cur, dv_cur, st->d_K, st->d_V,
+                drr, L->relp, d_part, d_pos,
+                H, KV, hd, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
+        }
+        sdpa_s1_reduce_kernel<<<(unsigned)H, 128, 0, g_st>>>(d_part, dsk, dgt, dctx, H, hd);
+        kv_commit_s1_kernel<0><<<(unsigned)((kvdim + 255) / 256), 256, 0, g_st>>>(
+            st->d_K, st->d_V, dk_cur, dv_cur, d_pos, KV, hd, stride, local);
+    }
+}
+
 static void launch_attention(const Ink2CudaCfg *c, const Ink2CudaLayer *L, Ink2CudaLState *st, int li,
                              const float *d_xq, const float *d_xk, const float *d_xv,
-                             int S, int pos0, float *d_out, int f32_act, Ink2CudaProf *prof) {
+                             int S, int pos0, float *d_out, int f32_act, Ink2CudaProf *prof,
+                             Ink2CudaState *const *gs_arr = nullptr, int v_sl = 0) {
     const int D = c->D, H = cfg_l_heads(c, li), KV = cfg_l_kv(c, li), hd = cfg_l_hd(c, li), ext = cfg_l_ext(c, li);
     const int local = c->local[li], dr = c->d_rel, qdim = H * hd, kvdim = KV * hd;
     float *dq = (float *)g_ws.d_q, *dk = (float *)g_ws.d_k, *dv = (float *)g_ws.d_v;
@@ -4447,7 +4805,7 @@ static void launch_attention(const Ink2CudaCfg *c, const Ink2CudaLayer *L, Ink2C
     double t0 = 0.0;
     if (prof) { cudaStreamSynchronize(g_st); t0 = host_now_s(); }
 
-    if (S == 1) {
+    if (S == 1 && !gs_arr) {
         Proj6 P;
         const Ink2CudaWt ws[6] = { L->q, L->k, L->v, L->r, L->ag, L->sink };
         const float *xs[6] = { d_xq, d_xk, d_xv, d_xq, d_xq, d_xq };
@@ -4486,7 +4844,31 @@ static void launch_attention(const Ink2CudaCfg *c, const Ink2CudaLayer *L, Ink2C
     }
     if (prof) { cudaStreamSynchronize(g_st); double now = host_now_s(); prof->aproj += now - t0; t0 = now; }
 
-    if (local) {
+    if (gs_arr) {
+        if (local) {
+            for (int b = 0; b < S; b++) {
+                Ink2CudaLState *stb = &gs_arr[b]->l[v_sl];
+                sconv_static_kv_s1_kernel<<<dim3((unsigned)((kvdim + 255) / 256), 2), 256, 0, g_st>>>(
+                    dk + (size_t)b * kvdim, dv + (size_t)b * kvdim,
+                    L->k_cw, L->v_cw, stb->d_cs[0], stb->d_cs[1], kvdim, c->conv_k);
+            }
+        } else {
+            Ink2CudaWt Wk = { (void *)L->k_wp, nullptr, 0, 0 };
+            launch_mmw((float *)g_ws.d_dyn, d_xk, Wk, S, D, KV * c->conv_k, f32_act, 0.f, nullptr);
+            for (int b = 0; b < S; b++) {
+                sconv_dynamic_s1_kernel<<<(unsigned)((kvdim + 255) / 256), 256, 0, g_st>>>(
+                    dk + (size_t)b * kvdim, (const float *)g_ws.d_dyn + (size_t)b * KV * c->conv_k,
+                    L->k_st, gs_arr[b]->l[v_sl].d_cs[0], kvdim, hd, c->conv_k);
+            }
+            Ink2CudaWt Wv = { (void *)L->v_wp, nullptr, 0, 0 };
+            launch_mmw((float *)g_ws.d_dyn, d_xv, Wv, S, D, KV * c->conv_k, f32_act, 0.f, nullptr);
+            for (int b = 0; b < S; b++) {
+                sconv_dynamic_s1_kernel<<<(unsigned)((kvdim + 255) / 256), 256, 0, g_st>>>(
+                    dv + (size_t)b * kvdim, (const float *)g_ws.d_dyn + (size_t)b * KV * c->conv_k,
+                    L->v_st, gs_arr[b]->l[v_sl].d_cs[1], kvdim, hd, c->conv_k);
+            }
+        }
+    } else if (local) {
         if (S == 1) {
             sconv_static_kv_s1_kernel<<<dim3((unsigned)((kvdim + 255) / 256), 2), 256, 0, g_st>>>(
                 dk, dv, L->k_cw, L->v_cw, st->d_cs[0], st->d_cs[1], kvdim, c->conv_k);
@@ -4500,67 +4882,32 @@ static void launch_attention(const Ink2CudaCfg *c, const Ink2CudaLayer *L, Ink2C
     }
     if (prof) { cudaStreamSynchronize(g_st); double now = host_now_s(); prof->conv += now - t0; t0 = now; }
 
+    const int kv_bf16 = gs_arr ? gs_arr[0]->l[v_sl].kv_bf16 : st->kv_bf16;
     attn_prep_kernel<<<dim3((unsigned)(H + KV), (unsigned)S), 32, 0, g_st>>>(
         dq, dk, dv, drr, (__nv_bfloat16 *)g_ws.d_k_bf16, (__nv_bfloat16 *)g_ws.d_v_bf16,
-        L->q_clip, L->r_clip, S, H, KV, hd, dr, c->qk_clip, c->rel_clip, c->eps, st->kv_bf16);
+        L->q_clip, L->r_clip, S, H, KV, hd, dr, c->qk_clip, c->rel_clip, c->eps, kv_bf16);
 
-    const int stride = st->cap;
-    if (S == 1) {
-        const int *d_pos = (const int *)g_ws.d_pos;
-        float *d_part = (float *)g_ws.d_sdpa_part;
-        const int grp = H / KV;
-        if (st->kv_bf16) {
-            if (hd == 128 && grp == 3) {
-                sdpa_s1_gqa_splitk_kernel<1, 3><<<dim3((unsigned)KV, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
-                    dq, g_ws.d_k_bf16, g_ws.d_v_bf16, st->d_K, st->d_V,
-                    drr, L->relp, d_part, d_pos,
-                    KV, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
-            } else if (hd == 128 && grp == 4) {
-                sdpa_s1_gqa_splitk_kernel<1, 4><<<dim3((unsigned)KV, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
-                    dq, g_ws.d_k_bf16, g_ws.d_v_bf16, st->d_K, st->d_V,
-                    drr, L->relp, d_part, d_pos,
-                    KV, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
-            } else if (hd == 128 && grp == 6) {
-                sdpa_s1_gqa_splitk_kernel<1, 6><<<dim3((unsigned)KV, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
-                    dq, g_ws.d_k_bf16, g_ws.d_v_bf16, st->d_K, st->d_V,
-                    drr, L->relp, d_part, d_pos,
-                    KV, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
-            } else {
-                sdpa_s1_splitk_kernel<1><<<dim3((unsigned)H, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
-                    dq, g_ws.d_k_bf16, g_ws.d_v_bf16, st->d_K, st->d_V,
-                    drr, L->relp, d_part, d_pos,
-                    H, KV, hd, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
-            }
-            sdpa_s1_reduce_kernel<<<(unsigned)H, 128, 0, g_st>>>(d_part, dsk, dgt, dctx, H, hd);
-            kv_commit_s1_kernel<1><<<(unsigned)((kvdim + 255) / 256), 256, 0, g_st>>>(
-                st->d_K, st->d_V, g_ws.d_k_bf16, g_ws.d_v_bf16, d_pos, KV, hd, stride, local);
-        } else {
-            if (hd == 128 && grp == 3) {
-                sdpa_s1_gqa_splitk_kernel<0, 3><<<dim3((unsigned)KV, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
-                    dq, dk, dv, st->d_K, st->d_V,
-                    drr, L->relp, d_part, d_pos,
-                    KV, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
-            } else if (hd == 128 && grp == 4) {
-                sdpa_s1_gqa_splitk_kernel<0, 4><<<dim3((unsigned)KV, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
-                    dq, dk, dv, st->d_K, st->d_V,
-                    drr, L->relp, d_part, d_pos,
-                    KV, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
-            } else if (hd == 128 && grp == 6) {
-                sdpa_s1_gqa_splitk_kernel<0, 6><<<dim3((unsigned)KV, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
-                    dq, dk, dv, st->d_K, st->d_V,
-                    drr, L->relp, d_part, d_pos,
-                    KV, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
-            } else {
-                sdpa_s1_splitk_kernel<0><<<dim3((unsigned)H, (unsigned)INK2_SDPA_SPLITS), 128, 0, g_st>>>(
-                    dq, dk, dv, st->d_K, st->d_V,
-                    drr, L->relp, d_part, d_pos,
-                    H, KV, hd, dr, ext, stride, local, c->window, c->log_floor, c->log_alpha);
-            }
-            sdpa_s1_reduce_kernel<<<(unsigned)H, 128, 0, g_st>>>(d_part, dsk, dgt, dctx, H, hd);
-            kv_commit_s1_kernel<0><<<(unsigned)((kvdim + 255) / 256), 256, 0, g_st>>>(
-                st->d_K, st->d_V, dk, dv, d_pos, KV, hd, stride, local);
+    if (gs_arr) {
+        const int *d_pos_base = (const int *)g_ws.d_pos;
+        const __nv_bfloat16 *dkb = (const __nv_bfloat16 *)g_ws.d_k_bf16;
+        const __nv_bfloat16 *dvb = (const __nv_bfloat16 *)g_ws.d_v_bf16;
+        for (int b = 0; b < S; b++) {
+            const Ink2CudaLState *stb = &gs_arr[b]->l[v_sl];
+            const void *kc = stb->kv_bf16 ? (const void *)(dkb + (size_t)b * kvdim) : (const void *)(dk + (size_t)b * kvdim);
+            const void *vc = stb->kv_bf16 ? (const void *)(dvb + (size_t)b * kvdim) : (const void *)(dv + (size_t)b * kvdim);
+            launch_sdpa_s1_slot(c, L, stb,
+                                dq + (size_t)b * qdim, kc, vc,
+                                drr + (size_t)b * H * dr, dsk + (size_t)b * H,
+                                dgt + (size_t)b * qdim, dctx + (size_t)b * qdim,
+                                d_pos_base + b, H, KV, hd, dr, ext, local);
         }
+    } else if (S == 1) {
+        const void *kc = st->kv_bf16 ? g_ws.d_k_bf16 : (const void *)dk;
+        const void *vc = st->kv_bf16 ? g_ws.d_v_bf16 : (const void *)dv;
+        launch_sdpa_s1_slot(c, L, st, dq, kc, vc, drr, dsk, dgt, dctx,
+                            (const int *)g_ws.d_pos, H, KV, hd, dr, ext, local);
     } else {
+        const int stride = st->cap;
         const int s0 = (local && S > stride) ? (S - stride) : 0;
         size_t commit_n = (size_t)(S - s0) * kvdim;
         const int use_sdpa_tc = (!f32_act && g_sm_major >= 8 && S >= 16 && hd == 128 && dr <= 32);
@@ -4656,7 +5003,8 @@ static void launch_attn_res_norm(const Ink2CudaCfg *c, const float *qs, int nq,
 static void run_layer_gpu(const Ink2CudaModel *gm, Ink2CudaState *gs, int i, int v,
                           float *d_x, int S, int pos0,
                           float **blocks, int *Bp, int maxb, float *const *msg,
-                          int f32_act, ink2_cpu_moe_fn cpu_moe, void *cpu_ctx, Ink2CudaProf *prof) {
+                          int f32_act, ink2_cpu_moe_fn cpu_moe, void *cpu_ctx, Ink2CudaProf *prof,
+                          Ink2CudaState *const *gs_arr = nullptr) {
     const Ink2CudaCfg *c = &gm->c;
     const int D = c->D, blk = c->res_block;
     const size_t SD = (size_t)S * D;
@@ -4667,6 +5015,7 @@ static void run_layer_gpu(const Ink2CudaModel *gm, Ink2CudaState *gs, int i, int
     float *d_hq = (float *)g_ws.d_hq, *d_hk = (float *)g_ws.d_hk, *d_hv = (float *)g_ws.d_hv;
     float *d_nq = (float *)g_ws.d_nq, *d_nk = (float *)g_ws.d_nk, *d_nv = (float *)g_ws.d_nv;
     float *d_a = (float *)g_ws.d_a, *d_res = (float *)g_ws.d_res;
+    Ink2CudaLState *st_single = gs ? &gs->l[v] : nullptr;
 
     double t0 = 0.0;
     if (L->aq && !msg && can_fuse_rn) {
@@ -4676,13 +5025,13 @@ static void run_layer_gpu(const Ink2CudaModel *gm, Ink2CudaState *gs, int i, int
             const float *gn1[1] = { L->in_ln };
             launch_attn_res_norm(c, L->aq, 1, blocks, B, d_x, S, outs1, gn1);
             if (prof) { cudaStreamSynchronize(g_st); prof->res += host_now_s() - t0; }
-            launch_attention(c, L, &gs->l[v], i, d_nq, d_nq, d_nq, S, pos0, d_a, f32_act, prof);
+            launch_attention(c, L, st_single, i, d_nq, d_nq, d_nq, S, pos0, d_a, f32_act, prof, gs_arr, v);
         } else {
             float *outs3[3] = { d_nq, d_nk, d_nv };
             const float *gn3[3] = { L->qin_ln, L->kin_ln, L->vin_ln };
             launch_attn_res_norm(c, L->aq, 3, blocks, B, d_x, S, outs3, gn3);
             if (prof) { cudaStreamSynchronize(g_st); prof->res += host_now_s() - t0; }
-            launch_attention(c, L, &gs->l[v], i, d_nq, d_nk, d_nv, S, pos0, d_a, f32_act, prof);
+            launch_attention(c, L, st_single, i, d_nq, d_nk, d_nv, S, pos0, d_a, f32_act, prof, gs_arr, v);
         }
     } else {
         if (prof) { cudaStreamSynchronize(g_st); t0 = host_now_s(); }
@@ -4696,7 +5045,7 @@ static void run_layer_gpu(const Ink2CudaModel *gm, Ink2CudaState *gs, int i, int
 
         if (msg) {
             if (prof) { cudaStreamSynchronize(g_st); t0 = host_now_s(); }
-            if (S == 1) {
+            if (S == 1 && !gs_arr) {
                 launch_loop_gate3_s1(c, L, d_hq, d_hk, d_hv, iq, ik, iv, msg);
             } else {
                 launch_loop_gate(c, L->lg_down[1], L->lg_fgt[1], L->lg_gain[1], d_hk, ik, msg[1], S, f32_act);
@@ -4709,17 +5058,17 @@ static void run_layer_gpu(const Ink2CudaModel *gm, Ink2CudaState *gs, int i, int
 
         if (local && !msg) {
             rmsnorm_kernel<<<S, 256, 0, g_st>>>(d_nq, iq, L->in_ln, D, c->eps);
-            launch_attention(c, L, &gs->l[v], i, d_nq, d_nq, d_nq, S, pos0, d_a, f32_act, prof);
+            launch_attention(c, L, st_single, i, d_nq, d_nq, d_nq, S, pos0, d_a, f32_act, prof, gs_arr, v);
         } else {
             const float *gq = local ? L->in_ln : L->qin_ln;
             const float *gk = local ? L->in_ln : L->kin_ln;
             const float *gv = local ? L->in_ln : L->vin_ln;
             rmsnorm3_kernel<<<dim3((unsigned)S, 3), 256, 0, g_st>>>(d_nq, d_nk, d_nv, iq, ik, iv, gq, gk, gv, D, c->eps);
-            launch_attention(c, L, &gs->l[v], i, d_nq, d_nk, d_nv, S, pos0, d_a, f32_act, prof);
+            launch_attention(c, L, st_single, i, d_nq, d_nk, d_nv, S, pos0, d_a, f32_act, prof, gs_arr, v);
         }
     }
 
-    if (S == 1) {
+    if (S == 1 && !gs_arr) {
         if (prof) { cudaStreamSynchronize(g_st); t0 = host_now_s(); }
         float *bptr = nullptr;
         if (i % blk == 0) {
@@ -4732,7 +5081,13 @@ static void run_layer_gpu(const Ink2CudaModel *gm, Ink2CudaState *gs, int i, int
         if (prof) { cudaStreamSynchronize(g_st); prof->conv += host_now_s() - t0; }
     } else {
         if (prof) { cudaStreamSynchronize(g_st); t0 = host_now_s(); }
-        launch_sconv_static(d_a, S, D, L->a_cw, gs->l[v].d_cs[2], c->conv_k);
+        if (gs_arr) {
+            for (int b = 0; b < S; b++)
+                sconv_static_s1_kernel<<<(unsigned)((D + 255) / 256), 256, 0, g_st>>>(
+                    d_a + (size_t)b * D, L->a_cw, gs_arr[b]->l[v].d_cs[2], D, c->conv_k);
+        } else {
+            launch_sconv_static(d_a, S, D, L->a_cw, gs->l[v].d_cs[2], c->conv_k);
+        }
         if (prof) { cudaStreamSynchronize(g_st); prof->conv += host_now_s() - t0; }
 
         if (i % blk == 0) {
@@ -4768,14 +5123,20 @@ static void run_layer_gpu(const Ink2CudaModel *gm, Ink2CudaState *gs, int i, int
     }
     launch_moe(c, L, i, d_nq, mo, S, f32_act, cpu_moe, cpu_ctx, prof);
 
-    if (S == 1) {
+    if (S == 1 && !gs_arr) {
         if (prof) { cudaStreamSynchronize(g_st); t0 = host_now_s(); }
         sconv_static_res_s1_kernel<<<(unsigned)((D + 255) / 256), 256, 0, g_st>>>(
             mo, L->m_cw, gs->l[v].d_cs[3], d_res, d_x, nullptr, D, c->conv_k);
         if (prof) { cudaStreamSynchronize(g_st); prof->conv += host_now_s() - t0; }
     } else {
         if (prof) { cudaStreamSynchronize(g_st); t0 = host_now_s(); }
-        launch_sconv_static(mo, S, D, L->m_cw, gs->l[v].d_cs[3], c->conv_k);
+        if (gs_arr) {
+            for (int b = 0; b < S; b++)
+                sconv_static_s1_kernel<<<(unsigned)((D + 255) / 256), 256, 0, g_st>>>(
+                    mo + (size_t)b * D, L->m_cw, gs_arr[b]->l[v].d_cs[3], D, c->conv_k);
+        } else {
+            launch_sconv_static(mo, S, D, L->m_cw, gs->l[v].d_cs[3], c->conv_k);
+        }
         if (prof) { cudaStreamSynchronize(g_st); prof->conv += host_now_s() - t0; }
 
         add_vec_kernel<<<(unsigned)((SD + 255) / 256), 256, 0, g_st>>>(d_x, d_res, mo, SD);
@@ -4811,17 +5172,44 @@ static uint64_t compute_dec_sig(const Ink2CudaModel *gm, const Ink2CudaState *gs
     return h;
 }
 
+static uint64_t compute_batch_sig(const Ink2CudaModel *gm, Ink2CudaState *const *gs_arr, int B, int f32_act) {
+    uint64_t h = 14695981039346656037ULL;
+    h = fnv1a_u64(h, (uint64_t)(uintptr_t)gm);
+    h = fnv1a_u64(h, (uint64_t)(uintptr_t)gm->L);
+    h = fnv1a_u64(h, (uint64_t)(uintptr_t)gm->lm_head.d);
+    h = fnv1a_u64(h, (uint64_t)(uintptr_t)gm->final_norm);
+    h = fnv1a_u64(h, (uint64_t)B);
+    h = fnv1a_u64(h, (uint64_t)f32_act);
+    h = fnv1a_u64(h, g_ws_gen);
+    for (int b = 0; b < B; b++) {
+        const Ink2CudaState *gs = gs_arr[b];
+        h = fnv1a_u64(h, (uint64_t)(uintptr_t)gs);
+        h = fnv1a_u64(h, (uint64_t)gs->n_state);
+        for (int v = 0; v < gs->n_state; v++) {
+            h = fnv1a_u64(h, (uint64_t)(uintptr_t)gs->l[v].d_K);
+            h = fnv1a_u64(h, (uint64_t)(uintptr_t)gs->l[v].d_V);
+            h = fnv1a_u64(h, (uint64_t)gs->l[v].cap);
+            h = fnv1a_u64(h, (uint64_t)gs->l[v].kv_bf16);
+            h = fnv1a_u64(h, (uint64_t)(uintptr_t)gs->l[v].d_cs[0]);
+        }
+    }
+    return h;
+}
+
 static void enqueue_forward_body(const Ink2CudaModel *gm, Ink2CudaState *gs,
                                  int S, int pos0, int has_logits, int logits_all,
                                  int f32_act, ink2_cpu_moe_fn cpu_moe, void *cpu_ctx,
-                                 Ink2CudaProf *prof, double *t_head0) {
+                                 Ink2CudaProf *prof, double *t_head0,
+                                 Ink2CudaState *const *gs_arr = nullptr) {
     const Ink2CudaCfg *c = &gm->c;
     const int D = c->D, L = c->n_layers, blk = c->res_block, V = c->unpad_vocab;
     const size_t SD = (size_t)S * D;
     const int maxb = (L + blk - 1) / blk;
 
     cudaMemcpyAsync(g_ws.d_x, g_ws.h_emb, SD * sizeof(float), cudaMemcpyHostToDevice, g_st);
-    if (S == 1)
+    if (gs_arr)
+        cudaMemcpyAsync(g_ws.d_pos, g_ws.h_pos, (size_t)S * sizeof(int), cudaMemcpyHostToDevice, g_st);
+    else if (S == 1)
         cudaMemcpyAsync(g_ws.d_pos, g_ws.h_pos, sizeof(int), cudaMemcpyHostToDevice, g_st);
 
     float *d_x = (float *)g_ws.d_x;
@@ -4834,7 +5222,7 @@ static void enqueue_forward_body(const Ink2CudaModel *gm, Ink2CudaState *gs,
     const int le = loop ? c->loop_e : L;
 
     for (int i = 0; i < ls; i++)
-        run_layer_gpu(gm, gs, i, i, d_x, S, pos0, blocks, &B, maxb, nullptr, f32_act, cpu_moe, cpu_ctx, prof);
+        run_layer_gpu(gm, gs, i, i, d_x, S, pos0, blocks, &B, maxb, nullptr, f32_act, cpu_moe, cpu_ctx, prof, gs_arr);
 
     if (loop) {
         float *d_pre = (float *)g_ws.d_pre;
@@ -4868,13 +5256,13 @@ static void enqueue_forward_body(const Ink2CudaModel *gm, Ink2CudaState *gs,
                     if (prof) { cudaStreamSynchronize(g_st); prof->res += host_now_s() - t0; }
                 }
                 run_layer_gpu(gm, gs, i, cfg_sl_of(c, p, i), d_x, S, pos0, blocks, &B, maxb,
-                              p > 0 ? mbuf : nullptr, f32_act, cpu_moe, cpu_ctx, prof);
+                              p > 0 ? mbuf : nullptr, f32_act, cpu_moe, cpu_ctx, prof, gs_arr);
             }
         }
     }
 
     for (int i = le; i < L; i++)
-        run_layer_gpu(gm, gs, i, i, d_x, S, pos0, blocks, &B, maxb, nullptr, f32_act, cpu_moe, cpu_ctx, prof);
+        run_layer_gpu(gm, gs, i, i, d_x, S, pos0, blocks, &B, maxb, nullptr, f32_act, cpu_moe, cpu_ctx, prof, gs_arr);
 
     if (has_logits) {
         const int can_fuse_rn = ((D & 3) == 0 && D <= 4096);
@@ -4979,6 +5367,86 @@ extern "C" int ink2_cuda_forward(const Ink2CudaModel *gm, Ink2CudaState *gs,
         memcpy(logits_host, g_ws.h_logits, ln);
         if (prof) prof->head += host_now_s() - t_head0;
     }
+    return 0;
+}
+
+extern "C" int ink2_cuda_forward_batch(const Ink2CudaModel *gm, Ink2CudaState *const *gs_arr,
+                                       const float *x_emb_host, const int *pos_arr, int B,
+                                       float *logits_host, int f32_act,
+                                       ink2_cpu_moe_fn cpu_moe, void *cpu_ctx,
+                                       Ink2CudaProf *prof) {
+    if (!g_ok || !gm->active || B <= 0 || !gs_arr || !pos_arr || !logits_host) return -1;
+    if (B == 1) {
+        return ink2_cuda_forward(gm, gs_arr[0], x_emb_host, 1, pos_arr[0],
+                                 logits_host, 0, f32_act, cpu_moe, cpu_ctx, prof);
+    }
+    check_sm_arch();
+    const Ink2CudaCfg *c = &gm->c;
+    const int D = c->D, L = c->n_layers, blk = c->res_block, V = c->unpad_vocab;
+    const size_t BD = (size_t)B * D;
+    const int maxb = (L + blk - 1) / blk;
+    if (maxb > 31) return -1;
+
+    for (int b = 0; b < B; b++) {
+        if (ink2_cuda_state_reserve(gm, gs_arr[b], pos_arr[b] + 1) != 0) return -1;
+    }
+    if (ensure_ws(c, B, 1, 1) != 0) return -1;
+
+    memcpy(g_ws.h_emb, x_emb_host, BD * sizeof(float));
+    memcpy(g_ws.h_pos, pos_arr, (size_t)B * sizeof(int));
+
+    static int no_graph = -1;
+    if (no_graph < 0) no_graph = (getenv("INK2_NOGRAPH") && atoi(getenv("INK2_NOGRAPH")) != 0) ? 1 : 0;
+    const int use_graph = (!no_graph && !prof && gm->n_exp_gpu == L);
+
+    if (use_graph) {
+        uint64_t sig = compute_batch_sig(gm, gs_arr, B, f32_act);
+        if (!g_batch_exec || g_batch_gm != gm || g_batch_B != B || g_batch_sig != sig) {
+            invalidate_batch_graph();
+            cudaStreamSynchronize(g_st);
+            if (cudaStreamBeginCapture(g_st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                enqueue_forward_body(gm, nullptr, B, 0, 1, 1, f32_act, nullptr, nullptr, nullptr, nullptr, gs_arr);
+                cudaGraph_t graph = nullptr;
+                cudaError_t cerr = cudaStreamEndCapture(g_st, &graph);
+                if (cerr == cudaSuccess && graph) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 12000
+                    cudaError_t ierr = cudaGraphInstantiate(&g_batch_exec, graph, 0);
+#else
+                    cudaError_t ierr = cudaGraphInstantiate(&g_batch_exec, graph, nullptr, nullptr, 0);
+#endif
+                    cudaGraphDestroy(graph);
+                    if (ierr == cudaSuccess && g_batch_exec) {
+                        g_batch_gm = gm;
+                        g_batch_B = B;
+                        g_batch_sig = sig;
+                    } else {
+                        g_batch_exec = nullptr;
+                    }
+                } else if (graph) {
+                    cudaGraphDestroy(graph);
+                }
+            }
+        }
+        if (g_batch_exec) {
+            if (cudaGraphLaunch(g_batch_exec, g_st) != cudaSuccess) return -1;
+            if (cudaStreamSynchronize(g_st) != cudaSuccess) return -1;
+            for (int b = 0; b < B; b++) {
+                if (pos_arr[b] + 1 > gs_arr[b]->len) gs_arr[b]->len = pos_arr[b] + 1;
+            }
+            memcpy(logits_host, g_ws.h_logits, (size_t)B * V * sizeof(float));
+            return 0;
+        }
+    }
+
+    double t_head0 = 0.0;
+    enqueue_forward_body(gm, nullptr, B, 0, 1, 1, f32_act, cpu_moe, cpu_ctx, prof, &t_head0, gs_arr);
+
+    for (int b = 0; b < B; b++) {
+        if (pos_arr[b] + 1 > gs_arr[b]->len) gs_arr[b]->len = pos_arr[b] + 1;
+    }
+    if (cudaStreamSynchronize(g_st) != cudaSuccess) return -1;
+    memcpy(logits_host, g_ws.h_logits, (size_t)B * V * sizeof(float));
+    if (prof) prof->head += host_now_s() - t_head0;
     return 0;
 }
 

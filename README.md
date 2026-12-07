@@ -9,10 +9,12 @@ HuggingFace `transformers`.
 Its star model is **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)**
 (25.8B looped MoE, ~4B effective active parameters across 3 loop passes): it runs
 **CPU-only in 15–18 GB RAM** right off the shipped NVFP4+MXFP8 checkpoint (or a
-15.2 GiB int4 container) at **94–204 tok/s prefill** and **~7 tok/s decode** on a
-12-core desktop CPU, and scales cleanly onto a single GPU (`CUDA=1`) — from **2.3 GB**
-dense-only offload (**17–20 tok/s**) and **9 GB** loop-core offload (**36–42 tok/s**) up
-to **1,453–1,587 tok/s prefill** and **72.5–75.1 tok/s decode** full-GPU on an RTX A6000.
+15.2 GiB int4 container) at **163–201 tok/s prefill**, **9.5–10.0 tok/s single-stream decode**,
+and up to **49.2 agg tok/s** batched (`KV_SLOTS=8`) on a 12-core desktop CPU, and scales
+cleanly onto a single GPU (`CUDA=1`) — from **1.3 GB** dense-only offload (**18–22 tok/s**)
+and **7.5–8.2 GB** loop-core offload (**41–49 tok/s**) up to **1,832–1,973 tok/s prefill**,
+**108–112 tok/s single-stream decode**, and **179–214 agg tok/s** batched (`KV_SLOTS=8`)
+full-GPU on an RTX A6000.
 The same shared runtime scales up to a 118B coding model on one 48 GB GPU (`laguna`) and a
 975B model streamed from NVMe (`inkling`).
 
@@ -29,7 +31,7 @@ tiny-model `transformers` oracle.
 
 | Engine | Model | Size (total / active) | Notes |
 |---|---|---|---|
-| **`inkling2`** | **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** ★ | 25.8B / ~4B eff. (3 loop passes) | **Star model.** Looped MoE (`inkling2_loop`, also runs plain `inkling2`), AttnRes + hybrid local/global attention. Runs native **NVFP4+MXFP8** directly (18.4 GB RSS / 18.0 GB VRAM) or `int4-g64` / `int4` (15.3 GB RSS / 14.7 GB VRAM): **CPU-only** up to **204 tok/s prefill / 7.4 tok/s decode**, or **`CUDA=1`** (full-GPU & loop-aware partial offload) up to **1,587 tok/s prefill / 75.1 tok/s decode** on RTX A6000 ([docs](docs/inkling2.md)) |
+| **`inkling2`** | **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** ★ | 25.8B / ~4B eff. (3 loop passes) | **Star model.** Looped MoE (`inkling2_loop`, also runs plain `inkling2`), AttnRes + hybrid local/global attention. Runs native **NVFP4+MXFP8** directly (18.2 GB RSS / 17.0 GB VRAM) or `int4-g64` / `int4` (15.1 GB RSS / 13.7 GB VRAM): **CPU-only** up to **201 tok/s prefill / 10.0 tok/s decode** (**49.2 agg tok/s** at `KV_SLOTS=8`), or **`CUDA=1`** (full-GPU & loop-aware partial offload) up to **1,973 tok/s prefill / 112 tok/s decode** (**214 agg tok/s** at `KV_SLOTS=8`) on RTX A6000 ([docs](docs/inkling2.md)) |
 | `laguna` | [Poolside Laguna-S-2.1](https://huggingface.co/poolside/Laguna-S-2.1) | 118B / 8B | Agentic coding model; **fits one 48 GB GPU** with batched serving + group-by-expert CUDA kernels. YaRN + sliding attention, softplus gate, 256 experts top-10 + shared ([docs](docs/laguna.md)) |
 | `qwen35` | [Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) | 35B / 3B | Hybrid gated-delta-net linear attention (30 of 40 layers) + full attention, 256 experts top-8 + shared ([docs](docs/linear-attention.md), [bench](docs/engine-comparison.md)) |
 | `inkling` | [Thinking Machines Inkling](https://huggingface.co/thinkingmachines/Inkling) | 975B / 41B | Streamed from NVMe on a workstation. Learned rel-bias, short-convs, MTP, LoRA ([docs](docs/inkling.md)) |
@@ -69,8 +71,8 @@ INK2_CUDA_GB=10 SNAP=~/models/Inkling-2-Mini ./inkling2 -p "Write a C function f
 hf download sabrewing-engine/Inkling-2-Mini-sabrewing-int4 --local-dir ~/models/inkling2_mini_i4
 SNAP=~/models/inkling2_mini_i4 ./inkling2 -p "Write a C function for binary search." -n 128
 
-# OpenAI + Anthropic API + web chat UI on http://127.0.0.1:8000 (auto-detects inkling2)
-python3 openai_server.py --engine ./inkling2 --model ~/models/Inkling-2-Mini
+# OpenAI + Anthropic API + web chat UI on http://127.0.0.1:8000 (auto-detects inkling2; add --kv-slots 4..8 for continuous batching)
+python3 openai_server.py --engine ./inkling2 --model ~/models/Inkling-2-Mini --kv-slots 4
 ```
 
 See [`docs/inkling2.md`](docs/inkling2.md) for all `INK2_*` tuning knobs, planar
@@ -105,10 +107,11 @@ See [`docs/laguna.md`](docs/laguna.md) for GPU-tier knobs (`RES8=1`, `LAG_IDOT=1
   with a hierarchy that keeps hot weights close: an expert VRAM cache on GPU, a
   RAM cache, and an NVMe stream for the truly enormous. Laguna's 118B fits one
   A6000; Inkling's 975B streams on a 187 GB workstation.
-- **Batched serving (Laguna / colibri)** — decode many requests together so
-  resident weights and distinct routed experts are read once per step
-  (group-by-expert GEMM): **47 tok/s aggregate at batch 32 vs 16 single-stream**,
-  every stream bit-identical to single-stream.
+- **Batched serving (`inkling2` / `laguna` / `colibri`)** — continuous batching
+  (`KV_SLOTS=2..16` / `--kv-slots N`) decodes concurrent requests together so dense
+  weights and shared routed experts are read once per step: **Inkling-2-Mini** reaches
+  **49.2 agg tok/s** on 12-core CPU and **214.3 agg tok/s** on RTX A6000 (`B = 8`);
+  **Laguna 118B** reaches **47.2 agg tok/s** at batch 32 vs 16 single-stream.
 - **OpenAI + Anthropic APIs** (`/v1/chat/completions`, `/v1/messages`, streaming,
   reasoning/thinking channels, tool calling) with each model's chat template, plus
   a browser chat UI.
@@ -117,43 +120,35 @@ See [`docs/laguna.md`](docs/laguna.md) for GPU-tier knobs (`RES8=1`, `LAG_IDOT=1
 
 Ryzen 9 7900 (12C/24T, AVX-512+BF16+VNNI) · 187 GB DDR5 · RTX A6000 · NVMe.
 
-### Inkling-2-Mini (CPU-only, 12 cores, idle)
+### Inkling-2-Mini (`CUDA=1` & CPU-only, RTX A6000 48 GB + Ryzen 9 7900)
 
-Measured on real checkpoints (731-token prompt, `-n 64 -t 0`, `OMP_NUM_THREADS=12`,
-default BF16 KV cache):
+Measured on real checkpoints (1,396-token prompt, `-n 64 -t 0`, `OMP_NUM_THREADS=12`,
+default dense Q8_0 + BF16 KV cache + CUDA Graph, pure-CUDA `sm_80+` BF16 WMMA Tensor Cores
+and loop-aware `passes / bytes` partial offloading; full sweep in [`docs/inkling2.md`](docs/inkling2.md)):
 
-| Build (`ARCH=`) | ISA Features | Checkpoint | Load | Prefill (731 tok) | Decode (64 tok) | Peak RSS |
-|---|---|---|---:|---:|---:|---:|
-| `x86-64-v3` | AVX2 + FMA + F16C | NVFP4+MXFP8 | 10.6s | **93.8 tok/s** (7.79s) | **6.85 tok/s** | 18.4 GB |
-| `x86-64-v3` | AVX2 + FMA + F16C | `int4` | 5.9s | **92.6 tok/s** (7.90s) | **7.08 tok/s** | 15.3 GB |
-| `x86-64-v4` | AVX-512F/BW/DQ/VL | NVFP4+MXFP8 | 10.5s | **102.7 tok/s** (7.11s) | **7.11 tok/s** | 18.4 GB |
-| `x86-64-v4` | AVX-512F/BW/DQ/VL | `int4` | 5.8s | **104.5 tok/s** (6.99s) | **7.33 tok/s** | 15.3 GB |
-| `native` | AVX-512 + BF16 + VNNI | NVFP4+MXFP8 | 10.6s | **171.1 tok/s** (4.27s) | **7.16 tok/s** | 18.4 GB |
-| `native` | AVX-512 + BF16 + VNNI | `int4` (VNNI) | 5.9s | **204.4 tok/s** (3.58s) | **7.38 tok/s** | 15.3 GB |
-
-With the **3-slot serve prefix cache** (`SERVE=1`, `native` `int4`, 12 cores), a
-second turn reusing 781 of 842 prompt tokens drops TTFT from **4.17s → 0.71s**
-(**5.9× faster**) at 15.4 GB RSS.
-
-### Inkling-2-Mini (`CUDA=1`, RTX A6000 48 GB + Ryzen 9 7900)
-
-Same 731-token prompt (`-n 64 -t 0`, `OMP_NUM_THREADS=12`), pure-CUDA backend with
-`sm_80+` BF16 WMMA Tensor Cores, CUDA Graph decode, and loop-aware `passes / bytes`
-partial offloading (full sweep in [`docs/inkling2.md`](docs/inkling2.md)):
-
-| Checkpoint | Mode | VRAM | GPU MoE Passes | Prefill (731 tok) | Decode (64 tok) |
+| Checkpoint | Mode | VRAM | GPU MoE Passes | Prefill (1,396 tok) | Decode (64 tok) |
 |---|---|---:|---|---:|---:|
-| NVFP4+MXFP8 | Full GPU | 17.96 GB | 48/48 (100%) | **1,453.1 tok/s** (0.50s) | **72.51 tok/s** |
-| NVFP4+MXFP8 | `INK2_CUDA_GB=14` (16 GB GPU) | 13.76 GB | 44/48 (91.7%) | **994.6 tok/s** (0.73s) | **47.01 tok/s** |
-| NVFP4+MXFP8 | `INK2_GPU_LAYERS=12` (loop core) | 9.17 GB | 36/48 (75.0%) | **656.5 tok/s** (1.11s) | **35.74 tok/s** |
-| NVFP4+MXFP8 | `INK2_GPU_LAYERS=0` (dense only) | 2.29 GB | 0/48 (0%) | **262.1 tok/s** (2.79s) | **17.48 tok/s** |
-| `int4` | Full GPU (16 GB GPU) | 14.65 GB | 48/48 (100%) | **1,586.5 tok/s** (0.46s) | **75.05 tok/s** |
-| `int4` | `INK2_GPU_LAYERS=12` (loop core) | 8.51 GB | 36/48 (75.0%) | **873.3 tok/s** (0.84s) | **42.35 tok/s** |
-| `int4` | `INK2_GPU_LAYERS=0` (dense only) | 2.37 GB | 0/48 (0%) | **388.0 tok/s** (1.88s) | **20.10 tok/s** |
+| NVFP4+MXFP8 | Full GPU | 16.96 GB | 48/48 (100%) | **1,973.3 tok/s** (0.71s) | **97.48 tok/s** *(107.6 short ctx)* |
+| NVFP4+MXFP8 | `INK2_CUDA_GB=14` (16 GB GPU) | 13.81 GB | 45/48 (93.8%) | **1,336.8 tok/s** (1.04s) | **61.77 tok/s** |
+| NVFP4+MXFP8 | `INK2_GPU_LAYERS=12` (loop core) | 8.17 GB | 36/48 (75.0%) | **712.6 tok/s** (1.96s) | **41.20 tok/s** |
+| NVFP4+MXFP8 | `INK2_GPU_LAYERS=0` (dense only) | 1.29 GB | 0/48 (0%) | **262.7 tok/s** (5.31s) | **18.49 tok/s** |
+| NVFP4+MXFP8 | CPU-only (`INK2_NOCUDA=1`, 12C) | 0 GB | — (18.1 GB RSS) | **163.0 tok/s** (8.57s) | **9.46 tok/s** |
+| `int4` | Full GPU (16 GB GPU) | 13.69 GB | 48/48 (100%) | **1,832.1 tok/s** (0.76s) | **101.29 tok/s** *(112.4 short ctx)* |
+| `int4` | `INK2_GPU_LAYERS=12` (loop core) | 7.54 GB | 36/48 (75.0%) | **920.1 tok/s** (1.52s) | **49.49 tok/s** |
+| `int4` | `INK2_GPU_LAYERS=0` (dense only) | 1.40 GB | 0/48 (0%) | **374.4 tok/s** (3.73s) | **21.55 tok/s** |
+| `int4` | CPU-only (`INK2_NOCUDA=1`, 12C) | 0 GB | — (15.0 GB RSS) | **201.3 tok/s** (6.93s) | **9.74 tok/s** |
 
-With `SERVE=1` prefix caching on GPU (NVFP4+MXFP8, host-RAM KV/conv snapshots pinning
-`0 B` extra VRAM), reusing 741/776 prompt tokens drops TTFT from **789 ms → 279 ms**
-at **70.7 tok/s** decode.
+**Continuous batching (`KV_SLOTS` / `INK2_BATCH_BENCH`, short context):**
+
+| Batch `B` | GPU NVFP4+MXFP8 (agg / stream) | GPU `int4` (agg / stream) | CPU NVFP4+MXFP8 (agg / stream) | CPU `int4` (agg / stream) |
+|---:|---:|---:|---:|---:|
+| 1 | **107.6** / 107.6 tok/s | **112.4** / 112.4 tok/s | **9.87** / 9.87 tok/s | **10.04** / 10.04 tok/s |
+| 2 | **124.0** / 62.0 tok/s | **137.8** / 68.9 tok/s | **14.10** / 7.05 tok/s | **14.81** / 7.41 tok/s |
+| 4 | **153.8** / 38.4 tok/s | **180.5** / 45.1 tok/s | **24.30** / 6.08 tok/s | **26.63** / 6.66 tok/s |
+| 8 | **178.5** / 22.3 tok/s | **214.3** / 26.8 tok/s | **44.51** / 5.56 tok/s | **49.15** / 6.14 tok/s |
+
+See [`docs/inkling2.md`](docs/inkling2.md) for the per-ISA CPU tier sweep
+(`ARCH=x86-64-v3`, `x86-64-v4`, `native`), prefix cache TTFT measurements, and all `INK2_*` knobs.
 
 ### Laguna 118B (single A6000 48 GB)
 
