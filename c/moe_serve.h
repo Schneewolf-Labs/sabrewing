@@ -99,7 +99,11 @@ static int serve_read_cmd(const char *cur_id) {
  * demand (OpenAI semantics), so a long agent prompt gets a shorter answer instead of an
  * error. Returns the error text, or NULL with *max_tok possibly lowered. */
 static const char *serve_fit(int np, int *max_tok, int ctx_max) {
-    if (np >= ctx_max) return "context exceeds CTX_MAX";
+    if (np >= ctx_max) {
+        static char msg[64];
+        snprintf(msg, sizeof(msg), "CONTEXT_EXCEEDED %d %d", np, ctx_max);
+        return msg;
+    }
     if (*max_tok > ctx_max - np) *max_tok = ctx_max - np;
     return NULL;
 }

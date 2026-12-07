@@ -280,6 +280,14 @@ static void cfg_load(Cfg *c, const char *dir) {
     c->up_cap      = (float)jnum(o, "mlp_up_softcap", 25.0);
     c->logit_cap   = (float)jnum(o, "final_logit_softcapping", 30.0);
     c->ctx_max     = (int)jnum(o, "max_position_embeddings", 65536);
+    {
+        const char *ce = getenv("CTX_MAX");
+        if (!ce || !*ce) ce = getenv("CTX");
+        if (ce && *ce) {
+            int v = atoi(ce);
+            if (v > 0 && v < c->ctx_max) c->ctx_max = v;
+        }
+    }
 
     c->loop_p = 1; c->loop_s = c->loop_e = c->loop_r = 0;
     jval *lc = json_get(o, "loop_config");
