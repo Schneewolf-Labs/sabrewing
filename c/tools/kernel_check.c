@@ -107,7 +107,7 @@ static int check_batched_bitexact(void) {
                     ok = 0;
                 }
             }
-#if defined(__AVX512F__) && defined(__AVX512BF16__)
+#if defined(MOE_HAS_BF16)
             if (I % 64 == 0 && S == 7 && O == 258) {
                 uint16_t *xh = malloc((size_t)S * I * 2), *wb = malloc((size_t)MOE_TO * I * 2);
                 float *yr = malloc((size_t)S * O * 4);
@@ -129,13 +129,31 @@ static int check_batched_bitexact(void) {
                 free(xh); free(wb); free(yr);
             }
 #endif
-#if defined(__AVX512F__) && defined(__AVX512VNNI__)
-            if (I % 64 == 0 && S == 7 && O == 258) {
+#if defined(MOE_HAS_VNNI)
+            if (I % MOE_VNNI_KALIGN == 0 && S == 7 && O == 258) {
                 int8_t *xi = malloc((size_t)S * I);
                 float *xsc = malloc((size_t)S * 4), *yr = malloc((size_t)S * O * 4);
                 int32_t *xsum = malloc((size_t)S * 4);
                 uint8_t *wu = malloc((size_t)MOE_TO * I);
                 moe_quant_x_i8_rows(xi, xsc, xsum, x, S, I);
+                for (int s = 0; s < S; s++) {
+                    int32_t ref_sum = 0;
+                    const float inv = 1.f / xsc[s];
+                    for (int k = 0; k < I; k++) {
+                        int q = (int)lrintf(x[(size_t)s * I + k] * inv);
+                        if (q < -127) q = -127; else if (q > 127) q = 127;
+                        if (xi[(size_t)s * I + k] != (int8_t)q) {
+                            printf("  FAIL: q4_vnni quant mismatch I=%d s=%d k=%d got=%d exp=%d\n",
+                                   I, s, k, (int)xi[(size_t)s * I + k], q);
+                            ok = 0; break;
+                        }
+                        ref_sum += q;
+                    }
+                    if (ref_sum != xsum[s]) {
+                        printf("  FAIL: q4_vnni xsum mismatch I=%d s=%d got=%d exp=%d\n", I, s, xsum[s], ref_sum);
+                        ok = 0;
+                    }
+                }
                 matmul_q4_kb(yr, x, pk, sc, S, I, O, MOE_Q4_F32, 0);
                 moe_gemm_vnni_q4_tiled_st(yb, xi, xsc, xsum, S, I, O, pk, sc, wu);
                 double num = 0, den = 0;
@@ -152,6 +170,52 @@ static int check_batched_bitexact(void) {
                         break;
                     }
                 }
+#if !defined(MOE_HAS_BF16) && !defined(MOE_USE_AVX512)
+                {
+                    float *wf = malloc((size_t)MOE_TO * I * 4);
+                    moe_nvfp4_aux nvaux = { nvsc, 0.0037f };
+                    /* verify moe_quant_w_u8_rows exact parity against scalar reference */
+                    float wsc[MOE_TO];
+                    moe_quant_w_u8_rows(wu, wsc, W, MOE_TO, I);
+                    for (int r = 0; r < MOE_TO; r++) {
+                        const float inv = 1.f / wsc[r];
+                        for (int k = 0; k < I; k++) {
+                            int q = (int)lrintf(W[(size_t)r * I + k] * inv);
+                            if (q < -127) q = -127; else if (q > 127) q = 127;
+                            if (wu[(size_t)r * I + k] != (uint8_t)(q + 128)) {
+                                printf("  FAIL: vnni_w quant mismatch I=%d r=%d k=%d got=%u exp=%d\n",
+                                       I, r, k, (unsigned)wu[(size_t)r * I + k], q + 128);
+                                ok = 0; break;
+                            }
+                        }
+                    }
+                    static const char *vnm[] = {"f32_vnni", "q4g64_vnni", "nvfp4_vnni", "mxfp8_vnni"};
+                    for (int q = 0; q < 4; q++) {
+                        if (q == 1 && (I % 64 != 0)) continue;
+                        if (q == 0) { matmul_f32(yr, x, W, S, I, O, 0); moe_gemm_vnni_f32w_tiled_st(yb, xi, xsc, xsum, S, I, O, W, NULL, NULL, wf, wu); }
+                        if (q == 1) { matmul_q4g64_kb(yr, x, pk, sc64, S, I, O, MOE_Q4_F32, 0); moe_gemm_vnni_f32w_tiled_st(yb, xi, xsc, xsum, S, I, O, pk, moe_deq_q4g64, sc64, wf, wu); }
+                        if (q == 2) { matmul_nvfp4_kb(yr, x, pk, nvsc, 0.0037f, S, I, O, 0); moe_gemm_vnni_f32w_tiled_st(yb, xi, xsc, xsum, S, I, O, pk, moe_deq_nvfp4, &nvaux, wf, wu); }
+                        if (q == 3) { matmul_mxfp8_kb(yr, x, fp8w, es, S, I, O, 0); moe_gemm_vnni_f32w_tiled_st(yb, xi, xsc, xsum, S, I, O, fp8w, moe_deq_mxfp8, es, wf, wu); }
+                        double vn = 0, vd = 0;
+                        for (int64_t j = 0; j < (int64_t)S * O; j++) { double d = (double)yb[j] - yr[j]; vn += d * d; vd += (double)yr[j] * yr[j]; }
+                        if (sqrt(vn / (vd + 1e-30)) >= 3e-2) {
+                            printf("  FAIL: %s I=%d O=%d S=%d L2rel=%.3e\n", vnm[q], I, O, S, sqrt(vn / (vd + 1e-30)));
+                            ok = 0;
+                        }
+                        for (int s = 0; s < S; s++) {
+                            if (q == 0) moe_gemm_vnni_f32w_tiled_st(y1, xi + (size_t)s * I, xsc + s, xsum + s, 1, I, O, W, NULL, NULL, wf, wu);
+                            if (q == 1) moe_gemm_vnni_f32w_tiled_st(y1, xi + (size_t)s * I, xsc + s, xsum + s, 1, I, O, pk, moe_deq_q4g64, sc64, wf, wu);
+                            if (q == 2) moe_gemm_vnni_f32w_tiled_st(y1, xi + (size_t)s * I, xsc + s, xsum + s, 1, I, O, pk, moe_deq_nvfp4, &nvaux, wf, wu);
+                            if (q == 3) moe_gemm_vnni_f32w_tiled_st(y1, xi + (size_t)s * I, xsc + s, xsum + s, 1, I, O, fp8w, moe_deq_mxfp8, es, wf, wu);
+                            if (memcmp(y1, yb + (size_t)s * O, (size_t)O * 4)) {
+                                printf("  FAIL: %s I=%d O=%d S=%d row %d differs from S=1\n", vnm[q], I, O, S, s);
+                                ok = 0; break;
+                            }
+                        }
+                    }
+                    free(wf);
+                }
+#endif
                 free(xi); free(xsc); free(xsum); free(wu); free(yr);
             }
 #endif
@@ -344,7 +408,7 @@ int main(void) {
             if (b & 0x80) ref = -ref;
             if (moe_e4m3((uint8_t)b) != (float)ref) bad_e4++;
         }
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
         for (int b = 0; b < 256; b += 16) {
             uint8_t raw[16]; float got[16];
             for (int k = 0; k < 16; k++) raw[k] = (uint8_t)(b + k);

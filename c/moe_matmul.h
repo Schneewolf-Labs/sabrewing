@@ -23,10 +23,13 @@
 #include <immintrin.h>
 #define MOE_HAS_TILED 1
 #endif
+#if defined(__AVX512F__) && !defined(MOE_FORCE_AVX2)
+#define MOE_USE_AVX512 1
+#endif
 
 #if defined(__GNUC__) || defined(__clang__)
 #define MOE_NOINLINE __attribute__((noinline))
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
 #define MOE_PIN_VEC(v) __asm__("" : "+v"(v))
 #elif defined(__AVX2__)
 #define MOE_PIN_VEC(v) __asm__("" : "+x"(v))
@@ -57,7 +60,7 @@
  * via a per-thread dequant of the tile's 4 rows (amortized over up to MOE_SCHUNK
  * activation rows). Activations are walked in MOE_SCHUNK-row chunks so a long
  * prefill's x stays cache-resident across all output tiles. */
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
 #define MOE_TO     4     /* output rows per tile */
 #define MOE_TS     4     /* activation rows per tile */
 #define MOE_SCHUNK 64    /* activation rows per cache chunk (64 x 2304 f32 = 576 KB, fits in L2) */
@@ -248,6 +251,7 @@ static void moe_bf16_gemv_range(float *y, const float *x, const uint16_t *W, int
 }
 
 #if defined(__AVX512BF16__)
+#define MOE_HAS_BF16 1
 /* Convert S rows of I f32 values to bf16 (I % 32 == 0). */
 static inline void moe_f32_to_bf16_rows(uint16_t *dst, const float *src, int S, int I) {
     for (int s = 0; s < S; s++) {
@@ -382,6 +386,8 @@ static void moe_gemm_bf16_tiled_st(float *y, const uint16_t *xh, int S, int I, i
 #endif
 
 #if defined(__AVX512VNNI__)
+#define MOE_HAS_VNNI 1
+#define MOE_VNNI_KALIGN 64
 /* Per-row dynamic symmetric int8 activation quantization for u8*s8 vpdpbusd GEMM (I % 16 == 0).
  * Stores signed int8 activations in xi[S, I], per-row scale in xsc[S], and row sum in xsum[S]
  * so the (nibble - 8) zero-point bias is subtracted once at the tile epilogue (-8 * xsum[s]). */
@@ -697,6 +703,229 @@ static void moe_bf16_gemv_range(float *y, const float *x, const uint16_t *W, int
         y[o] = sm;
     }
 }
+
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
+#define MOE_HAS_VNNI 1
+#define MOE_VNNI_KALIGN 32
+
+static inline int32_t moe_hsum256_epi32(__m256i v) {
+    __m128i lo = _mm256_castsi256_si128(v);
+    __m128i hi = _mm256_extracti128_si256(v, 1);
+    __m128i s  = _mm_add_epi32(lo, hi);
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(1, 0, 3, 2)));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, _MM_SHUFFLE(2, 3, 0, 1)));
+    return _mm_cvtsi128_si32(s);
+}
+
+static inline float moe_hmax256_ps(__m256 v) {
+    __m128 lo = _mm256_castps256_ps128(v);
+    __m128 hi = _mm256_extractf128_ps(v, 1);
+    __m128 m  = _mm_max_ps(lo, hi);
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    return _mm_cvtss_f32(_mm_max_ss(m, _mm_shuffle_ps(m, m, 1)));
+}
+
+/* Per-row dynamic symmetric int8 activation quantization for 256-bit vpdpbusd GEMM (I % 32 == 0).
+ * Stores signed int8 activations in xi[S, I], per-row scale in xsc[S], and row sum in xsum[S]
+ * so the (nibble - 8) zero-point bias is subtracted once at the tile epilogue (-8 * xsum[s]). */
+static inline void moe_quant_x_i8_rows(int8_t *xi, float *xsc, int32_t *xsum, const float *x, int S, int I) {
+    const __m256 vabs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i vlo = _mm256_set1_epi32(-127), vhi = _mm256_set1_epi32(127);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (int s = 0; s < S; s++) {
+        const float *xs = x + (int64_t)s * I;
+        int8_t *xd = xi + (int64_t)s * I;
+        __m256 vmax = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 8 <= I; i += 8)
+            vmax = _mm256_max_ps(vmax, _mm256_and_ps(_mm256_loadu_ps(xs + i), vabs));
+        float amax = moe_hmax256_ps(vmax);
+        for (; i < I; i++) { float a = xs[i] < 0.f ? -xs[i] : xs[i]; if (a > amax) amax = a; }
+        float sc = amax / 127.f;
+        if (sc < 1e-12f) sc = 1e-12f;
+        xsc[s] = sc;
+        const float inv = 1.f / sc;
+        const __m256 vinv = _mm256_set1_ps(inv);
+        __m256i vsum = _mm256_setzero_si256();
+        i = 0;
+        for (; i + 32 <= I; i += 32) {
+            __m256i q0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs + i),      vinv)), vlo), vhi);
+            __m256i q1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs + i + 8),  vinv)), vlo), vhi);
+            __m256i q2 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs + i + 16), vinv)), vlo), vhi);
+            __m256i q3 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xs + i + 24), vinv)), vlo), vhi);
+            vsum = _mm256_add_epi32(vsum, _mm256_add_epi32(_mm256_add_epi32(q0, q1), _mm256_add_epi32(q2, q3)));
+            __m256i b = _mm256_packs_epi16(_mm256_packs_epi32(q0, q1), _mm256_packs_epi32(q2, q3));
+            _mm256_storeu_si256((__m256i*)(xd + i), _mm256_permutevar8x32_epi32(b, perm));
+        }
+        int32_t sum = moe_hsum256_epi32(vsum);
+        for (; i < I; i++) {
+            int q = (int)lrintf(xs[i] * inv);
+            if (q < -127) q = -127; else if (q > 127) q = 127;
+            xd[i] = (int8_t)q;
+            sum += q;
+        }
+        xsum[s] = sum;
+    }
+}
+
+/* Per-row symmetric int8 weight quantization shifted by +128 -> uint8 [1..255] for vpdpbusd
+ * (wbias = 128). xor 0x80 maps signed [-127..127] directly to unsigned [1..255]. */
+static inline void moe_quant_w_u8_rows(uint8_t *wu, float *wsc, const float *wf, int n, int I) {
+    const __m256 vabs = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i vlo = _mm256_set1_epi32(-127), vhi = _mm256_set1_epi32(127);
+    const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256i x80 = _mm256_set1_epi8((char)0x80);
+    for (int r = 0; r < n; r++) {
+        const float *ws = wf + (int64_t)r * I;
+        uint8_t *wd = wu + (int64_t)r * I;
+        __m256 vmax = _mm256_setzero_ps();
+        int i = 0;
+        for (; i + 8 <= I; i += 8)
+            vmax = _mm256_max_ps(vmax, _mm256_and_ps(_mm256_loadu_ps(ws + i), vabs));
+        float amax = moe_hmax256_ps(vmax);
+        for (; i < I; i++) { float a = ws[i] < 0.f ? -ws[i] : ws[i]; if (a > amax) amax = a; }
+        float sc = amax / 127.f;
+        if (sc < 1e-12f) sc = 1e-12f;
+        wsc[r] = sc;
+        const float inv = 1.f / sc;
+        const __m256 vinv = _mm256_set1_ps(inv);
+        i = 0;
+        for (; i + 32 <= I; i += 32) {
+            __m256i q0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(ws + i),      vinv)), vlo), vhi);
+            __m256i q1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(ws + i + 8),  vinv)), vlo), vhi);
+            __m256i q2 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(ws + i + 16), vinv)), vlo), vhi);
+            __m256i q3 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(ws + i + 24), vinv)), vlo), vhi);
+            __m256i b = _mm256_packs_epi16(_mm256_packs_epi32(q0, q1), _mm256_packs_epi32(q2, q3));
+            _mm256_storeu_si256((__m256i*)(wd + i), _mm256_xor_si256(_mm256_permutevar8x32_epi32(b, perm), x80));
+        }
+        for (; i < I; i++) {
+            int q = (int)lrintf(ws[i] * inv);
+            if (q < -127) q = -127; else if (q > 127) q = 127;
+            wd[i] = (uint8_t)(q + 128);
+        }
+    }
+}
+
+/* Register-blocked 4x{1..3} 256-bit vpdpbusd tile: wu is unsigned (shifted by wbias:
+ * 8 for int4 nibbles [0..15], 128 for shifted symmetric int8 [1..255]), xi is signed int8 (I % 32 == 0). */
+static inline __attribute__((always_inline))
+void moe_tile_vnni_u8s8_4xn(float *y, int64_t ldy, const int8_t *x, int64_t ldx,
+                            const float *xsc, const int32_t *xsum, int I,
+                            const uint8_t *w, int64_t ldw, const float *sc, int wbias, const int ns) {
+    __m256i acc[MOE_TO][MOE_TS];
+    for (int a = 0; a < MOE_TO; a++) for (int b = 0; b < ns; b++) acc[a][b] = _mm256_setzero_si256();
+    for (int i = 0; i < I; i += 32) {
+        __m256i xv[MOE_TS];
+        for (int b = 0; b < ns; b++) { xv[b] = _mm256_loadu_si256((const __m256i*)(x + b * ldx + i)); MOE_PIN_VEC(xv[b]); }
+        for (int a = 0; a < MOE_TO; a++) {
+            __m256i wv = _mm256_loadu_si256((const __m256i*)(w + a * ldw + i));
+            MOE_PIN_VEC(wv);
+            for (int b = 0; b < ns; b++) acc[a][b] = _mm256_dpbusd_epi32(acc[a][b], wv, xv[b]);
+        }
+    }
+    for (int b = 0; b < ns; b++) {
+        const float xb_sc = xsc[b];
+        const int32_t bias = wbias * xsum[b];
+        for (int a = 0; a < MOE_TO; a++) {
+            int32_t dot = moe_hsum256_epi32(acc[a][b]) - bias;
+            y[b * ldy + a] = (float)dot * xb_sc * (sc ? sc[a] : 1.f);
+        }
+    }
+}
+
+/* Isolated noinline 4x3 K-loop: 12 YMM accumulators + 3 pinned xv + 1 streaming wv = 16 YMMs.
+ * Keeping the horizontal epilogue out of this function avoids GCC IRA/LRA accumulator spills
+ * when all 16 YMM registers are live (21 insns / 384 MACs, zero spills on Alder Lake & Zen 4). */
+static MOE_NOINLINE
+void moe_vnni_kloop_4x3(int32_t *out, const int8_t *x0, const int8_t *x1, const int8_t *x2,
+                        const uint8_t *w0, const uint8_t *w1, const uint8_t *w2, const uint8_t *w3, int I) {
+    __m256i c00 = _mm256_setzero_si256(), c01 = _mm256_setzero_si256(), c02 = _mm256_setzero_si256();
+    __m256i c10 = _mm256_setzero_si256(), c11 = _mm256_setzero_si256(), c12 = _mm256_setzero_si256();
+    __m256i c20 = _mm256_setzero_si256(), c21 = _mm256_setzero_si256(), c22 = _mm256_setzero_si256();
+    __m256i c30 = _mm256_setzero_si256(), c31 = _mm256_setzero_si256(), c32 = _mm256_setzero_si256();
+    for (int i = 0; i < I; i += 32) {
+        __m256i xv0 = _mm256_loadu_si256((const __m256i*)(x0 + i)); MOE_PIN_VEC(xv0);
+        __m256i xv1 = _mm256_loadu_si256((const __m256i*)(x1 + i)); MOE_PIN_VEC(xv1);
+        __m256i xv2 = _mm256_loadu_si256((const __m256i*)(x2 + i)); MOE_PIN_VEC(xv2);
+        __m256i wv;
+        wv = _mm256_loadu_si256((const __m256i*)(w0 + i)); MOE_PIN_VEC(wv);
+        c00 = _mm256_dpbusd_epi32(c00, wv, xv0); c01 = _mm256_dpbusd_epi32(c01, wv, xv1); c02 = _mm256_dpbusd_epi32(c02, wv, xv2);
+        wv = _mm256_loadu_si256((const __m256i*)(w1 + i)); MOE_PIN_VEC(wv);
+        c10 = _mm256_dpbusd_epi32(c10, wv, xv0); c11 = _mm256_dpbusd_epi32(c11, wv, xv1); c12 = _mm256_dpbusd_epi32(c12, wv, xv2);
+        wv = _mm256_loadu_si256((const __m256i*)(w2 + i)); MOE_PIN_VEC(wv);
+        c20 = _mm256_dpbusd_epi32(c20, wv, xv0); c21 = _mm256_dpbusd_epi32(c21, wv, xv1); c22 = _mm256_dpbusd_epi32(c22, wv, xv2);
+        wv = _mm256_loadu_si256((const __m256i*)(w3 + i)); MOE_PIN_VEC(wv);
+        c30 = _mm256_dpbusd_epi32(c30, wv, xv0); c31 = _mm256_dpbusd_epi32(c31, wv, xv1); c32 = _mm256_dpbusd_epi32(c32, wv, xv2);
+    }
+    _mm256_storeu_si256((__m256i*)(out +  0), c00); _mm256_storeu_si256((__m256i*)(out +  8), c10);
+    _mm256_storeu_si256((__m256i*)(out + 16), c20); _mm256_storeu_si256((__m256i*)(out + 24), c30);
+    _mm256_storeu_si256((__m256i*)(out + 32), c01); _mm256_storeu_si256((__m256i*)(out + 40), c11);
+    _mm256_storeu_si256((__m256i*)(out + 48), c21); _mm256_storeu_si256((__m256i*)(out + 56), c31);
+    _mm256_storeu_si256((__m256i*)(out + 64), c02); _mm256_storeu_si256((__m256i*)(out + 72), c12);
+    _mm256_storeu_si256((__m256i*)(out + 80), c22); _mm256_storeu_si256((__m256i*)(out + 88), c32);
+}
+
+static void moe_tile_vnni_u8s8_4x3_loop(float *y, int64_t ldy, const int8_t *x, int64_t ldx,
+                                        const float *xsc, const int32_t *xsum, int S, int I,
+                                        const uint8_t *w, int64_t ldw, const float *sc, int wbias) {
+    const uint8_t *w0 = w, *w1 = w + ldw, *w2 = w + 2 * ldw, *w3 = w + 3 * ldw;
+    const float s0 = sc ? sc[0] : 1.f, s1 = sc ? sc[1] : 1.f, s2 = sc ? sc[2] : 1.f, s3 = sc ? sc[3] : 1.f;
+    int32_t acc[96];
+    for (int s = 0; s + 3 <= S; s += 3) {
+        const int8_t *x0 = x + (int64_t)s * ldx, *x1 = x0 + ldx, *x2 = x1 + ldx;
+        moe_vnni_kloop_4x3(acc, x0, x1, x2, w0, w1, w2, w3, I);
+        float *y0 = y + (int64_t)s * ldy, *y1 = y0 + ldy, *y2 = y1 + ldy;
+        const float xs0 = xsc[s], xs1 = xsc[s + 1], xs2 = xsc[s + 2];
+        const int32_t b0 = wbias * xsum[s], b1 = wbias * xsum[s + 1], b2 = wbias * xsum[s + 2];
+        y0[0] = (float)(moe_hsum256_epi32(_mm256_loadu_si256((const __m256i*)(acc +  0))) - b0) * xs0 * s0;
+        y0[1] = (float)(moe_hsum256_epi32(_mm256_loadu_si256((const __m256i*)(acc +  8))) - b0) * xs0 * s1;
+        y0[2] = (float)(moe_hsum256_epi32(_mm256_loadu_si256((const __m256i*)(acc + 16))) - b0) * xs0 * s2;
+        y0[3] = (float)(moe_hsum256_epi32(_mm256_loadu_si256((const __m256i*)(acc + 24))) - b0) * xs0 * s3;
+        y1[0] = (float)(moe_hsum256_epi32(_mm256_loadu_si256((const __m256i*)(acc + 32))) - b1) * xs1 * s0;
+        y1[1] = (float)(moe_hsum256_epi32(_mm256_loadu_si256((const __m256i*)(acc + 40))) - b1) * xs1 * s1;
+        y1[2] = (float)(moe_hsum256_epi32(_mm256_loadu_si256((const __m256i*)(acc + 48))) - b1) * xs1 * s2;
+        y1[3] = (float)(moe_hsum256_epi32(_mm256_loadu_si256((const __m256i*)(acc + 56))) - b1) * xs1 * s3;
+        y2[0] = (float)(moe_hsum256_epi32(_mm256_loadu_si256((const __m256i*)(acc + 64))) - b2) * xs2 * s0;
+        y2[1] = (float)(moe_hsum256_epi32(_mm256_loadu_si256((const __m256i*)(acc + 72))) - b2) * xs2 * s1;
+        y2[2] = (float)(moe_hsum256_epi32(_mm256_loadu_si256((const __m256i*)(acc + 80))) - b2) * xs2 * s2;
+        y2[3] = (float)(moe_hsum256_epi32(_mm256_loadu_si256((const __m256i*)(acc + 88))) - b2) * xs2 * s3;
+    }
+}
+
+static void moe_tile_vnni_u8s8_b(float *y, int64_t ldy, const int8_t *x, int64_t ldx,
+                                 const float *xsc, const int32_t *xsum, int S, int I,
+                                 const uint8_t *w, int64_t ldw, int mo, const float *sc, int wbias) {
+    if (mo == MOE_TO) {
+        int s3 = (S / 3) * 3;
+        if (s3) moe_tile_vnni_u8s8_4x3_loop(y, ldy, x, ldx, xsc, xsum, s3, I, w, ldw, sc, wbias);
+        switch (S - s3) {
+        case 2: moe_tile_vnni_u8s8_4xn(y + (int64_t)s3 * ldy, ldy, x + (int64_t)s3 * ldx, ldx, xsc + s3, xsum + s3, I, w, ldw, sc, wbias, 2); break;
+        case 1: moe_tile_vnni_u8s8_4xn(y + (int64_t)s3 * ldy, ldy, x + (int64_t)s3 * ldx, ldx, xsc + s3, xsum + s3, I, w, ldw, sc, wbias, 1); break;
+        }
+        return;
+    }
+    for (int s = 0; s < S; s++) {
+        const float xb_sc = xsc[s];
+        const int32_t bias = wbias * xsum[s];
+        const int8_t *xs = x + (int64_t)s * ldx;
+        for (int a = 0; a < mo; a++) {
+            const uint8_t *wa = w + (int64_t)a * ldw;
+            __m256i acc = _mm256_setzero_si256();
+            for (int i = 0; i < I; i += 32)
+                acc = _mm256_dpbusd_epi32(acc, _mm256_loadu_si256((const __m256i*)(wa + i)),
+                                               _mm256_loadu_si256((const __m256i*)(xs + i)));
+            int32_t dot = moe_hsum256_epi32(acc) - bias;
+            y[(int64_t)s * ldy + a] = (float)dot * xb_sc * (sc ? sc[a] : 1.f);
+        }
+    }
+}
+
+static inline void moe_tile_vnni_u8s8(float *y, int64_t ldy, const int8_t *x, int64_t ldx,
+                                      const float *xsc, const int32_t *xsum, int S, int I,
+                                      const uint8_t *w, int64_t ldw, int mo, const float *sc) {
+    moe_tile_vnni_u8s8_b(y, ldy, x, ldx, xsc, xsum, S, I, w, ldw, mo, sc, 8);
+}
+#endif
 #endif
 
 #if !defined(MOE_HAS_TILED)
@@ -781,7 +1010,7 @@ static void matmul_f32(float *y, const float *x, const float *W, int S, int I, i
  * S=1 the round_x=0 SIMD path is bit-identical to laguna's old matmul_bf16; the
  * round_x=1 dpbf16 path is bit-identical to inkling's matmul_h fast path. */
 static void matmul_bf16_k(float *y, const float *x, const uint16_t *W, int S, int I, int O, int round_x, int exact) {
-#if defined(__AVX512BF16__) && defined(__AVX512F__)
+#if defined(MOE_HAS_BF16)
     if (round_x && !exact && I % 32 == 0) {
         uint16_t xh_stk[4096];
         uint16_t *xh = (S == 1 && I <= 4096) ? xh_stk : (uint16_t*)malloc((size_t)S * I * sizeof(uint16_t));

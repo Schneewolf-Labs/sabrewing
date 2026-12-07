@@ -35,16 +35,17 @@ Both flat text configs (from `save_pretrained()`) and multimodal checkpoints (`t
 
 ## Building & CPU feature tiers
 
-`c/inkling2.c`, `c/moe_matmul.h`, and `c/moe_quant.h` ship tuned kernels for three
+`c/inkling2.c`, `c/moe_matmul.h`, and `c/moe_quant.h` ship tuned kernels for four
 x86-64 ISA tiers (selected with `make -C c inkling2 ARCH=...`):
 
 | Build flag | Target CPUs | What activates |
 |---|---|---|
 | `ARCH=x86-64-v3` (default) | Any AVX2+FMA CPU (Haswell+, Zen 1/2/3+, portable CI/release builds) | Register-blocked `4×3` AVX2+FMA tiled GEMM, AVX2 `S=1` GEMV for all quant formats (incl. branchless 8-lane E4M3), AVX2 elementwise/SDPA/MoE |
+| `ARCH=alderlake` (or `ARCH=native` on AVX-VNNI CPUs) | Intel 12th–15th Gen Core (Alder/Raptor/Meteor/Arrow Lake, AVX2+FMA+`AVX-VNNI`, no AVX-512) | All of `v3` plus 256-bit `vpdpbusd` (`u8 × s8`) `4×3` zero-spill tiled GEMM for `int4` MoE prefill (exact weights), dense `Q8_0`/BF16 attention & gate projections, and `NVFP4`/`MXFP8`/`int4-g64` MoE prefill, plus 256-bit `vpdpbusd` in `i8dot_block` (`INK2_IDOT=1`) |
 | `ARCH=x86-64-v4` | AVX-512F/BW/DQ/VL without BF16/VNNI (Skylake-X, Ice Lake, Rocket Lake) | Register-blocked `4×4` AVX-512 F32 tiled GEMM, AVX-512 `S=1` GEMV, grouped-Q SDPA, fused attention & MoE |
 | `ARCH=native` | Zen 4 / Sapphire Rapids+ (AVX-512 + `AVX512_BF16` + `AVX512_VNNI`) | All of `v4` plus `vdpbf16ps` BF16 `4×4` tiled GEMM (attention projections + NVFP4/MXFP8/g64 MoE prefill) and `vpdpbusd` (`u8 × s8`) VNNI `4×4` tiled MoE prefill on per-row `int4` |
 
-All four hot tiled GEMM inner loops keep their 12–16 vector accumulators in scalar
+All five hot tiled GEMM inner loops keep their 12–16 vector accumulators in scalar
 register variables (zero stack spills inside the K loop). `moe_omp_autotune()` pins
 OpenMP to physical cores by default (override with `OMP_NUM_THREADS`).
 
@@ -142,7 +143,7 @@ Audited directly from `c/inkling2.c`, `c/backend_cuda_ink2.cu`, and `c/moe_util.
 | `INK2_F32_KV` | unset (BF16 KV) | Store KV cache in FP32 instead of BF16 (CPU and GPU). |
 | `INK2_F32_ACT` | unset (BF16/VNNI/TC) | Disable BF16/VNNI/WMMA prefill activation rounding and dense Q8_0 quantization; run FP32 GEMM instead. |
 | `INK2_DENSE_BF16` | unset (dense Q8_0 on) | Keep dense BF16 weights (`q/k/v/r/ag/sink/o`, loop gates, router, `lm_head`) in BF16 instead of group-32 Q8_0 (CPU and GPU). |
-| `INK2_NO_VNNI` | unset (VNNI on) | Disable the AVX-512 VNNI (`vpdpbusd`) MoE prefill path on per-row `int4` (falls back to BF16/FP32). |
+| `INK2_NO_VNNI` | unset (VNNI on) | Disable VNNI (`vpdpbusd`) prefill GEMM — both 512-bit AVX-512 VNNI on per-row `int4` and 256-bit AVX-VNNI dense/MoE prefill (falls back to BF16/FP32). |
 | `INK2_IDOT` | unset | Opt-in int8-activation dot-product path for `S=1` decode on `int4`/`int4-g64` containers. |
 | `INK2_PREFIX_CACHE` | `1` (on) | Enable the 3-slot LRU serve prefix cache (`0` disables). |
 | `INK2_PROF` | unset | Print per-phase prefill & decode timing breakdown (`res`, `lgate`, `aproj`, `sdpa`, `conv`, `moer`, `moee`, `head`) to stderr. |
@@ -216,6 +217,20 @@ default dense Q8_0 adds +30–35% decode across all tiers, reaching **9.5–10.0
 | `x86-64-v4` (AVX-512) | `int4` | 5.8s | **104.5 tok/s** (6.99s) | 7.33 tok/s | 15.3 GB |
 | `native` (AVX-512+BF16+VNNI) | NVFP4+MXFP8 | 10.6s | **171.1 tok/s** (4.27s) | 7.16 tok/s | 18.4 GB |
 | `native` (AVX-512+BF16+VNNI) | `int4` (VNNI) | 5.9s | **204.4 tok/s** (3.58s) | 7.38 tok/s | 15.3 GB |
+
+### 256-bit AVX-VNNI prefill A/B (776-tok prompt, `-n 16 -t 0`)
+
+Same 256-bit binary (`-march=native -DMOE_FORCE_AVX2`, default dense Q8_0 + BF16 KV), toggling
+`INK2_NO_VNNI=1` (AVX2+FMA FP32) vs default 256-bit `vpdpbusd` on Ryzen 9 7900 (live-executed
+via EVEX 256-bit `vpdpbusd`; identical C kernel separately compiled and disassembly-verified for
+`-march=alderlake` with VEX `vpdpbusd`, `0` ZMM instructions, `0` K-loop spills):
+
+| Checkpoint | Threads | AVX2+FMA (`INK2_NO_VNNI=1`) | 256-bit AVX-VNNI | Speedup |
+|---|---:|---:|---:|---:|
+| `int4` (per-row) | 6 (6 P-core proxy) | 59.2 tok/s (13.10s) | **114.7 tok/s** (6.77s) | **1.94×** |
+| `int4` (per-row) | 12 | 73.3 tok/s (10.59s) | **170.3–172.2 tok/s** (4.51–4.56s) | **2.32–2.35×** |
+| NVFP4+MXFP8 | 6 (6 P-core proxy) | 52.0 tok/s (14.93s) | **93.0 tok/s** (8.35s) | **1.79×** |
+| NVFP4+MXFP8 | 12 | 58.3–59.1 tok/s (13.13–13.30s) | **135.3 tok/s** (5.73s) | **2.29–2.32×** |
 
 - **Gateway & tokenizer:** verified live through `c/openai_server.py` (auto-detected
   `inkling2`, thinking off & low, `--kv-slots 4`); `c/tok.h` 23/23 tokens bit-for-bit
