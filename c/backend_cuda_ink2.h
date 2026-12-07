@@ -33,8 +33,10 @@ enum {
 };
 
 typedef struct {
-    void *d;       /* device pointer: __nv_bfloat16* if is_bf16 else float* */
+    void *d;       /* device pointer: __nv_bfloat16* (is_bf16=1), int8_t* (is_q8=1), or float* */
+    float *s;      /* device pointer: group-32 f32 scales [O * (I / 32)] when is_q8=1, else NULL */
     int is_bf16;
+    int is_q8;
 } Ink2CudaWt;
 
 typedef struct {

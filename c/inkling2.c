@@ -63,7 +63,9 @@ static int g_no_vnni = 0;      /* INK2_NO_VNNI=1: disable AVX-512 VNNI u8*s8 pre
 static int g_prof = 0;
 static int g_gpu_layers = -1;  /* INK2_GPU_LAYERS=N: cap expert layers on GPU (-1 = auto-fit VRAM) */
 static int g_oracle_gpu = 0;   /* INK2_ORACLE_GPU=1: run oracle against GPU backend */
+static int g_dense_q8 = 1;     /* Q8_0 (group-32) dense weights by default; INK2_DENSE_BF16=1 disables */
 static inline int use_bf16_kv(void) { return !g_exact && !g_f32_kv; }
+static inline int use_dense_q8(void) { return g_dense_q8 && !g_exact && !g_f32_act; }
 static double g_t_res, g_t_lgate, g_t_aproj, g_t_sdpa, g_t_conv, g_t_moer, g_t_moee, g_t_head;
 static void prof_reset(void) {
     g_t_res = g_t_lgate = g_t_aproj = g_t_sdpa = g_t_conv = g_t_moer = g_t_moee = g_t_head = 0.0;
@@ -105,7 +107,7 @@ static inline int sl_of(const Cfg *c, int p, int i) {
 #define L_HD(c,i)    ((c)->local[i] ? (c)->swa_hd    : (c)->head_dim)
 #define L_EXT(c,i)   ((c)->local[i] ? (c)->window    : (c)->rel_extent)
 
-typedef struct { const float *f; const uint16_t *b; void *d; } Wt;
+typedef struct { const float *f; const uint16_t *b; void *d; const int8_t *q8; const float *q8s; } Wt;
 
 typedef struct {
     float *in_ln;                         /* local: attn_norm */
@@ -383,7 +385,7 @@ static Wt load_w(Model *m, const char *name, int64_t O, int64_t I) {
                 name, (long long)t->numel, (long long)O, (long long)I);
         exit(1);
     }
-    Wt w = {NULL, NULL, NULL};
+    Wt w = {NULL, NULL, NULL, NULL, NULL};
     if (t->dtype == 0) {
         uint16_t *p = malloc((size_t)t->numel * sizeof(uint16_t));
         if (!p) { fprintf(stderr, "OOM for %s\n", name); exit(1); }
@@ -393,7 +395,284 @@ static Wt load_w(Model *m, const char *name, int64_t O, int64_t I) {
     return w;
 }
 
+/* ---------- in-memory Q8_0 (group-32 symmetric int8 + f32 scale) dense weights ---------- */
+static void ink2_quant_bf16_q8_g32(const uint16_t *b, int64_t O, int64_t I,
+                                   int8_t **out_q, float **out_s) {
+    const int64_t ng = I / 32;
+    int8_t *q = (int8_t *)malloc((size_t)O * (size_t)I);
+    float *s = (float *)malloc((size_t)O * (size_t)ng * sizeof(float));
+    if (!q || !s) { fprintf(stderr, "OOM Q8_0 dense quant\n"); exit(1); }
+    #pragma omp parallel for schedule(static) if (O >= 64)
+    for (int64_t o = 0; o < O; o++) {
+        const uint16_t *br = b + o * I;
+        int8_t *qr = q + o * I;
+        float *sr = s + o * ng;
+#if defined(__AVX512F__)
+        const __m512i v127 = _mm512_set1_epi32(127);
+        const __m512i vm127 = _mm512_set1_epi32(-127);
+        for (int64_t g = 0; g < ng; g++) {
+            __m512 v0 = moe_load_bf16_512(br + g * 32);
+            __m512 v1 = moe_load_bf16_512(br + g * 32 + 16);
+            __m512 am = _mm512_max_ps(_mm512_abs_ps(v0), _mm512_abs_ps(v1));
+            float mx = _mm512_reduce_max_ps(am);
+            if (mx > 0.f) {
+                sr[g] = mx * (1.f / 127.f);
+                __m512 inv = _mm512_set1_ps(127.f / mx);
+                __m512i q0 = _mm512_cvtps_epi32(_mm512_mul_ps(v0, inv));
+                __m512i q1 = _mm512_cvtps_epi32(_mm512_mul_ps(v1, inv));
+                q0 = _mm512_max_epi32(_mm512_min_epi32(q0, v127), vm127);
+                q1 = _mm512_max_epi32(_mm512_min_epi32(q1, v127), vm127);
+                _mm_storeu_si128((__m128i *)(qr + g * 32),      _mm512_cvtsepi32_epi8(q0));
+                _mm_storeu_si128((__m128i *)(qr + g * 32 + 16), _mm512_cvtsepi32_epi8(q1));
+            } else {
+                sr[g] = 0.f;
+                memset(qr + g * 32, 0, 32);
+            }
+        }
+#else
+        for (int64_t g = 0; g < ng; g++) {
+            float fv[32];
+            float mx = 0.f;
+            for (int k = 0; k < 32; k++) {
+                float v = bf16_f32(br[g * 32 + k]);
+                fv[k] = v;
+                float av = fabsf(v);
+                if (av > mx) mx = av;
+            }
+            if (mx > 0.f) {
+                sr[g] = mx * (1.f / 127.f);
+                float inv = 127.f / mx;
+                for (int k = 0; k < 32; k++) {
+                    int qi = (int)lrintf(fv[k] * inv);
+                    if (qi > 127) qi = 127;
+                    else if (qi < -127) qi = -127;
+                    qr[g * 32 + k] = (int8_t)qi;
+                }
+            } else {
+                sr[g] = 0.f;
+                memset(qr + g * 32, 0, 32);
+            }
+        }
+#endif
+    }
+    *out_q = q;
+    *out_s = s;
+}
+
+static inline float ink2_q8_dot_row(const int8_t *q, const float *s, const float *x, int n) {
+    const int ng = n >> 5;
+#if defined(__AVX512F__)
+    __m512 acc = _mm512_setzero_ps();
+    for (int g = 0; g < ng; g++) {
+        __m512 w0 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(q + g * 32))));
+        __m512 w1 = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(q + g * 32 + 16))));
+        __m512 t = _mm512_mul_ps(w0, _mm512_loadu_ps(x + g * 32));
+        t = _mm512_fmadd_ps(w1, _mm512_loadu_ps(x + g * 32 + 16), t);
+        acc = _mm512_fmadd_ps(t, _mm512_set1_ps(s[g]), acc);
+    }
+    return _mm512_reduce_add_ps(acc);
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 acc = _mm256_setzero_ps();
+    for (int g = 0; g < ng; g++) {
+        const int8_t *qg = q + g * 32;
+        const float *xg = x + g * 32;
+        __m256 w0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(qg))));
+        __m256 w1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(qg + 8))));
+        __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(qg + 16))));
+        __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(qg + 24))));
+        __m256 t = _mm256_mul_ps(w0, _mm256_loadu_ps(xg));
+        t = _mm256_fmadd_ps(w1, _mm256_loadu_ps(xg + 8), t);
+        t = _mm256_fmadd_ps(w2, _mm256_loadu_ps(xg + 16), t);
+        t = _mm256_fmadd_ps(w3, _mm256_loadu_ps(xg + 24), t);
+        acc = _mm256_fmadd_ps(t, _mm256_set1_ps(s[g]), acc);
+    }
+    return moe_simd_hsum256(acc);
+#else
+    float acc = 0.f;
+    for (int g = 0; g < ng; g++) {
+        float t = 0.f;
+        const int8_t *qg = q + g * 32;
+        const float *xg = x + g * 32;
+        for (int k = 0; k < 32; k++) t += (float)qg[k] * xg[k];
+        acc += t * s[g];
+    }
+    return acc;
+#endif
+}
+
+static void ink2_q8_gemv_range(float *y, const float *x, const int8_t *q, const float *s,
+                               int I, int o0, int o1) {
+    const int ng = I >> 5;
+    int o = o0;
+#if defined(__AVX512F__)
+    for (; o + 4 <= o1; o += 4) {
+        const int8_t *q0 = q + (int64_t)o * I, *q1 = q0 + I, *q2 = q1 + I, *q3 = q2 + I;
+        const float *s0 = s + (int64_t)o * ng, *s1 = s0 + ng, *s2 = s1 + ng, *s3 = s2 + ng;
+        __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+        __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+        for (int g = 0; g < ng; g++) {
+            const int k = g * 32;
+            __m512 x0 = _mm512_loadu_ps(x + k);
+            __m512 x1 = _mm512_loadu_ps(x + k + 16);
+            __m512 t0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(q0 + k)))), x0);
+            t0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(q0 + k + 16)))), x1, t0);
+            a0 = _mm512_fmadd_ps(t0, _mm512_set1_ps(s0[g]), a0);
+            __m512 t1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(q1 + k)))), x0);
+            t1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(q1 + k + 16)))), x1, t1);
+            a1 = _mm512_fmadd_ps(t1, _mm512_set1_ps(s1[g]), a1);
+            __m512 t2 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(q2 + k)))), x0);
+            t2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(q2 + k + 16)))), x1, t2);
+            a2 = _mm512_fmadd_ps(t2, _mm512_set1_ps(s2[g]), a2);
+            __m512 t3 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(q3 + k)))), x0);
+            t3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(q3 + k + 16)))), x1, t3);
+            a3 = _mm512_fmadd_ps(t3, _mm512_set1_ps(s3[g]), a3);
+        }
+        y[o]     = _mm512_reduce_add_ps(a0);
+        y[o + 1] = _mm512_reduce_add_ps(a1);
+        y[o + 2] = _mm512_reduce_add_ps(a2);
+        y[o + 3] = _mm512_reduce_add_ps(a3);
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    for (; o + 2 <= o1; o += 2) {
+        const int8_t *q0 = q + (int64_t)o * I, *q1 = q0 + I;
+        const float *s0 = s + (int64_t)o * ng, *s1 = s0 + ng;
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        for (int g = 0; g < ng; g++) {
+            const int k = g * 32;
+            __m256 x0 = _mm256_loadu_ps(x + k),      x1 = _mm256_loadu_ps(x + k + 8);
+            __m256 x2 = _mm256_loadu_ps(x + k + 16), x3 = _mm256_loadu_ps(x + k + 24);
+            __m256 t0 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(q0 + k)))), x0);
+            t0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(q0 + k + 8)))),  x1, t0);
+            t0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(q0 + k + 16)))), x2, t0);
+            t0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(q0 + k + 24)))), x3, t0);
+            a0 = _mm256_fmadd_ps(t0, _mm256_set1_ps(s0[g]), a0);
+            __m256 t1 = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(q1 + k)))), x0);
+            t1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(q1 + k + 8)))),  x1, t1);
+            t1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(q1 + k + 16)))), x2, t1);
+            t1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(q1 + k + 24)))), x3, t1);
+            a1 = _mm256_fmadd_ps(t1, _mm256_set1_ps(s1[g]), a1);
+        }
+        y[o]     = moe_simd_hsum256(a0);
+        y[o + 1] = moe_simd_hsum256(a1);
+    }
+#endif
+    for (; o < o1; o++)
+        y[o] = ink2_q8_dot_row(q + (int64_t)o * I, s + (int64_t)o * ng, x, I);
+}
+
+#if defined(__AVX512F__) && defined(__AVX512BF16__)
+static inline void ink2_deq_q8_bf16(uint16_t *dst, const int8_t *q, const float *s,
+                                    int o0, int mo, int I) {
+    const int ng = I >> 5;
+    for (int r = 0; r < mo; r++) {
+        const int8_t *qr = q + (int64_t)(o0 + r) * I;
+        const float *sr = s + (int64_t)(o0 + r) * ng;
+        uint16_t *dr = dst + (int64_t)r * I;
+        for (int g = 0; g < ng; g++) {
+            __m512 sc = _mm512_set1_ps(sr[g]);
+            __m512 v0 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(qr + g * 32)))), sc);
+            __m512 v1 = _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(qr + g * 32 + 16)))), sc);
+            _mm512_storeu_si512(dr + g * 32, (__m512i)_mm512_cvtne2ps_pbh(v1, v0));
+        }
+    }
+}
+#endif
+
+#if defined(MOE_HAS_TILED)
+static inline void ink2_deq_q8_f32(float *dst, const int8_t *q, const float *s,
+                                   int o0, int mo, int I) {
+    const int ng = I >> 5;
+    for (int r = 0; r < mo; r++) {
+        const int8_t *qr = q + (int64_t)(o0 + r) * I;
+        const float *sr = s + (int64_t)(o0 + r) * ng;
+        float *dr = dst + (int64_t)r * I;
+        for (int g = 0; g < ng; g++) {
+#if defined(__AVX512F__)
+            __m512 sc = _mm512_set1_ps(sr[g]);
+            _mm512_storeu_ps(dr + g * 32,      _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(qr + g * 32)))), sc));
+            _mm512_storeu_ps(dr + g * 32 + 16, _mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(qr + g * 32 + 16)))), sc));
+#elif defined(__AVX2__)
+            __m256 sc = _mm256_set1_ps(sr[g]);
+            for (int c = 0; c < 32; c += 8)
+                _mm256_storeu_ps(dr + g * 32 + c, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(qr + g * 32 + c)))), sc));
+#else
+            float sc = sr[g];
+            for (int c = 0; c < 32; c++) dr[g * 32 + c] = (float)qr[g * 32 + c] * sc;
+#endif
+        }
+    }
+}
+#endif
+
+static void matmul_q8_g32(float *y, const float *x, const int8_t *q, const float *s,
+                          int S, int I, int O) {
+    if (S == 1) {
+        const int blk = 64;
+        const int nt = (O + blk - 1) / blk;
+        #pragma omp parallel for schedule(static) if (nt >= 4)
+        for (int t = 0; t < nt; t++) {
+            int o0 = t * blk, o1 = o0 + blk < O ? o0 + blk : O;
+            ink2_q8_gemv_range(y, x, q, s, I, o0, o1);
+        }
+        return;
+    }
+#if defined(__AVX512F__) && defined(__AVX512BF16__)
+    if (!g_f32_act && (I % 32 == 0)) {
+        uint16_t *xh = u16alloc((int64_t)S * I);
+        #pragma omp parallel for schedule(static) if (S >= 8)
+        for (int s0 = 0; s0 < S; s0++)
+            moe_f32_to_bf16_rows(xh + (int64_t)s0 * I, x + (int64_t)s0 * I, 1, I);
+        const int nt = (O + MOE_TO - 1) / MOE_TO;
+        const int ch = S <= 128 ? S : 128;
+        #pragma omp parallel if (MOE_MM_PAR(S, O))
+        {
+            uint16_t wb_stk[MOE_TO * 4096];
+            uint16_t *wb = I <= 4096 ? wb_stk : u16alloc((int64_t)MOE_TO * I);
+            for (int s0 = 0; s0 < S; s0 += ch) {
+                const int sn = S - s0 < ch ? S - s0 : ch;
+                #pragma omp for schedule(static) nowait
+                for (int t = 0; t < nt; t++) {
+                    int o = t * MOE_TO, mo = O - o < MOE_TO ? O - o : MOE_TO;
+                    ink2_deq_q8_bf16(wb, q, s, o, mo, I);
+                    moe_tile_bf16(y + (int64_t)s0 * O + o, O,
+                                  xh + (int64_t)s0 * I, I, sn, I, wb, I, mo, NULL);
+                }
+            }
+            if (I > 4096) free(wb);
+        }
+        free(xh);
+        return;
+    }
+#endif
+#if defined(MOE_HAS_TILED)
+    {
+        const int nt = (O + MOE_TO - 1) / MOE_TO;
+        #pragma omp parallel if (MOE_MM_PAR(S, O))
+        {
+            float wf_stk[MOE_TO * 4096];
+            float *wf = I <= 4096 ? wf_stk : falloc((int64_t)MOE_TO * I);
+            for (int s0 = 0; s0 < S; s0 += MOE_SCHUNK) {
+                const int sn = S - s0 < MOE_SCHUNK ? S - s0 : MOE_SCHUNK;
+                #pragma omp for schedule(static) nowait
+                for (int t = 0; t < nt; t++) {
+                    int o = t * MOE_TO, mo = O - o < MOE_TO ? O - o : MOE_TO;
+                    ink2_deq_q8_f32(wf, q, s, o, mo, I);
+                    moe_tile(y + (int64_t)s0 * O + o, O,
+                             x + (int64_t)s0 * I, I, sn, I, wf, I, mo, NULL);
+                }
+            }
+            if (I > 4096) free(wf);
+        }
+        return;
+    }
+#endif
+    #pragma omp parallel for schedule(static) if (S * O >= 256)
+    for (int s0 = 0; s0 < S; s0++)
+        ink2_q8_gemv_range(y + (int64_t)s0 * O, x + (int64_t)s0 * I, q, s, I, 0, O);
+}
+
 static void mmw(float *y, const float *x, Wt w, int S, int I, int O) {
+    if (w.q8) { matmul_q8_g32(y, x, w.q8, w.q8s, S, I, O); return; }
     int rx = (!g_exact && !g_f32_act && S > 1);
     if (w.b) matmul_bf16_k(y, x, w.b, S, I, O, rx, g_exact);
     else     matmul_f32(y, x, w.f, S, I, O, g_exact);
@@ -538,13 +817,30 @@ static void load_experts(Model *m, Layer *L, int i) {
 }
 
 #ifdef COLI_CUDA
-static size_t cuda_wt_bytes(Wt w, int64_t n) { return (size_t)n * (w.b ? sizeof(uint16_t) : sizeof(float)); }
+static size_t cuda_wt_bytes(Wt w, int64_t O, int64_t I) {
+    if (w.b && use_dense_q8() && (I % 32 == 0))
+        return (size_t)O * (size_t)I + (size_t)O * (size_t)(I / 32) * sizeof(float);
+    return (size_t)O * (size_t)I * (w.b ? sizeof(uint16_t) : sizeof(float));
+}
 
-static Ink2CudaWt cuda_up_wt(Wt w, int64_t n, int *ok) {
-    Ink2CudaWt cw = { NULL, w.b != NULL };
+static Ink2CudaWt cuda_up_wt(Wt w, int64_t O, int64_t I, int *ok) {
+    Ink2CudaWt cw = { NULL, NULL, 0, 0 };
     if (!*ok) return cw;
+    if (w.b && use_dense_q8() && (I % 32 == 0)) {
+        int8_t *hq = NULL;
+        float *hs = NULL;
+        ink2_quant_bf16_q8_g32(w.b, O, I, &hq, &hs);
+        cw.d = ink2_cuda_upload(hq, (size_t)O * (size_t)I);
+        cw.s = (float *)ink2_cuda_upload(hs, (size_t)O * (size_t)(I / 32) * sizeof(float));
+        free(hq);
+        free(hs);
+        cw.is_q8 = 1;
+        if (!cw.d || !cw.s) *ok = 0;
+        return cw;
+    }
+    cw.is_bf16 = (w.b != NULL);
     const void *src = w.b ? (const void *)w.b : (const void *)w.f;
-    cw.d = ink2_cuda_upload(src, cuda_wt_bytes(w, n));
+    cw.d = ink2_cuda_upload(src, (size_t)O * (size_t)I * (w.b ? sizeof(uint16_t) : sizeof(float)));
     if (!cw.d) *ok = 0;
     return cw;
 }
@@ -601,30 +897,30 @@ static void cuda_upload_model(Model *m) {
 
     const int D = c->D, K = c->conv_k, dr = c->d_rel;
     size_t dense_bytes = (size_t)D * sizeof(float) * 2
-        + cuda_wt_bytes(m->lm_head, (int64_t)c->unpad_vocab * D);
+        + cuda_wt_bytes(m->lm_head, c->unpad_vocab, D);
     if (c->loop_p > 1) dense_bytes += (size_t)(c->loop_e - c->loop_s) * 4 * D * sizeof(float);
     for (int i = 0; i < c->n_layers; i++) {
         const Layer *L = &m->L[i];
         const int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i), ext = L_EXT(c, i);
         const int qdim = H * hd, kvdim = KV * hd;
         dense_bytes += (size_t)(c->local[i] ? 2 : 4) * D * sizeof(float);
-        dense_bytes += cuda_wt_bytes(L->q, (int64_t)qdim * D) + cuda_wt_bytes(L->k, (int64_t)kvdim * D)
-            + cuda_wt_bytes(L->v, (int64_t)kvdim * D) + cuda_wt_bytes(L->r, (int64_t)H * dr * D)
-            + cuda_wt_bytes(L->o, (int64_t)D * qdim) + cuda_wt_bytes(L->ag, (int64_t)qdim * D)
-            + cuda_wt_bytes(L->sink, (int64_t)H * D);
+        dense_bytes += cuda_wt_bytes(L->q, qdim, D) + cuda_wt_bytes(L->k, kvdim, D)
+            + cuda_wt_bytes(L->v, kvdim, D) + cuda_wt_bytes(L->r, (int64_t)H * dr, D)
+            + cuda_wt_bytes(L->o, D, qdim) + cuda_wt_bytes(L->ag, qdim, D)
+            + cuda_wt_bytes(L->sink, H, D);
         dense_bytes += ((size_t)qdim + (size_t)H * dr + (size_t)dr * ext) * sizeof(float);
         if (c->local[i]) dense_bytes += (size_t)kvdim * K * 2 * sizeof(float);
         else dense_bytes += ((size_t)K * kvdim * 2 + (size_t)KV * K * D * 2) * sizeof(float);
         dense_bytes += (size_t)D * K * 2 * sizeof(float);
-        dense_bytes += cuda_wt_bytes(L->router, (int64_t)c->E * D) + (size_t)c->E * sizeof(float);
+        dense_bytes += cuda_wt_bytes(L->router, c->E, D) + (size_t)c->E * sizeof(float);
         if (L->aq) dense_bytes += (size_t)L->naq * D * sizeof(float);
         dense_bytes += (size_t)D * sizeof(float);
         if (c->loop_p > 1 && i >= c->loop_s && i < c->loop_e) {
             const int64_t r = c->loop_r;
             for (int j = 0; j < 4; j++) {
-                dense_bytes += cuda_wt_bytes(L->lg_down[j], r * 2 * D)
-                    + cuda_wt_bytes(L->lg_fgt[j], (int64_t)D * r)
-                    + cuda_wt_bytes(L->lg_gain[j], (int64_t)D * r);
+                dense_bytes += cuda_wt_bytes(L->lg_down[j], r, 2 * D)
+                    + cuda_wt_bytes(L->lg_fgt[j], D, r)
+                    + cuda_wt_bytes(L->lg_gain[j], D, r);
             }
         }
     }
@@ -650,7 +946,7 @@ static void cuda_upload_model(Model *m) {
     gm->final_norm = cuda_up_f(m->final_norm, D, &ok);
     gm->out_query  = cuda_up_f(m->out_query, D, &ok);
     if (m->loopq) gm->loopq = cuda_up_f(m->loopq, (int64_t)(c->loop_e - c->loop_s) * 4 * D, &ok);
-    gm->lm_head    = cuda_up_wt(m->lm_head, (int64_t)c->unpad_vocab * D, &ok);
+    gm->lm_head    = cuda_up_wt(m->lm_head, c->unpad_vocab, D, &ok);
 
     for (int i = 0; i < c->n_layers && ok; i++) {
         const Layer *L = &m->L[i];
@@ -664,13 +960,13 @@ static void cuda_upload_model(Model *m) {
             gL->vin_ln = cuda_up_f(L->vin_ln, D, &ok);
         }
         gL->post_ln = cuda_up_f(L->post_ln, D, &ok);
-        gL->q    = cuda_up_wt(L->q, (int64_t)qdim * D, &ok);
-        gL->k    = cuda_up_wt(L->k, (int64_t)kvdim * D, &ok);
-        gL->v    = cuda_up_wt(L->v, (int64_t)kvdim * D, &ok);
-        gL->r    = cuda_up_wt(L->r, (int64_t)H * dr * D, &ok);
-        gL->o    = cuda_up_wt(L->o, (int64_t)D * qdim, &ok);
-        gL->ag   = cuda_up_wt(L->ag, (int64_t)qdim * D, &ok);
-        gL->sink = cuda_up_wt(L->sink, (int64_t)H * D, &ok);
+        gL->q    = cuda_up_wt(L->q, qdim, D, &ok);
+        gL->k    = cuda_up_wt(L->k, kvdim, D, &ok);
+        gL->v    = cuda_up_wt(L->v, kvdim, D, &ok);
+        gL->r    = cuda_up_wt(L->r, (int64_t)H * dr, D, &ok);
+        gL->o    = cuda_up_wt(L->o, D, qdim, &ok);
+        gL->ag   = cuda_up_wt(L->ag, qdim, D, &ok);
+        gL->sink = cuda_up_wt(L->sink, H, D, &ok);
         gL->q_clip = cuda_up_f(L->q_clip, qdim, &ok);
         gL->r_clip = cuda_up_f(L->r_clip, (int64_t)H * dr, &ok);
         gL->relp   = cuda_up_f(L->relp, (int64_t)dr * ext, &ok);
@@ -685,16 +981,16 @@ static void cuda_upload_model(Model *m) {
         }
         gL->a_cw = cuda_up_f(L->a_cw, (int64_t)D * K, &ok);
         gL->m_cw = cuda_up_f(L->m_cw, (int64_t)D * K, &ok);
-        gL->router = cuda_up_wt(L->router, (int64_t)c->E * D, &ok);
+        gL->router = cuda_up_wt(L->router, c->E, D, &ok);
         gL->rbias  = cuda_up_f(L->rbias, c->E, &ok);
         if (L->aq) { gL->naq = L->naq; gL->aq = cuda_up_f(L->aq, (int64_t)L->naq * D, &ok); }
         gL->mq = cuda_up_f(L->mq, D, &ok);
         if (c->loop_p > 1 && i >= c->loop_s && i < c->loop_e) {
             const int64_t r = c->loop_r;
             for (int j = 0; j < 4; j++) {
-                gL->lg_down[j] = cuda_up_wt(L->lg_down[j], r * 2 * D, &ok);
-                gL->lg_fgt[j]  = cuda_up_wt(L->lg_fgt[j], (int64_t)D * r, &ok);
-                gL->lg_gain[j] = cuda_up_wt(L->lg_gain[j], (int64_t)D * r, &ok);
+                gL->lg_down[j] = cuda_up_wt(L->lg_down[j], r, 2 * D, &ok);
+                gL->lg_fgt[j]  = cuda_up_wt(L->lg_fgt[j], D, r, &ok);
+                gL->lg_gain[j] = cuda_up_wt(L->lg_gain[j], D, r, &ok);
             }
         }
         gL->xfmt = L->xfmt;
@@ -796,10 +1092,51 @@ static void cuda_upload_model(Model *m) {
 
     gm->active = 1;
     gm->n_exp_gpu = n_exp_gpu;
-    fprintf(stderr, "[inkling2] cuda: %.2f GB VRAM (%.2f GB dense + %d/%d expert layers, %d/%d MoE passes on GPU)\n",
-            used_bytes / 1e9, dense_bytes / 1e9, n_exp_gpu, c->n_layers, gpu_passes, total_passes);
+    fprintf(stderr, "[inkling2] cuda: %.2f GB VRAM (%.2f GB dense %s + %d/%d expert layers, %d/%d MoE passes on GPU)\n",
+            used_bytes / 1e9, dense_bytes / 1e9,
+            (use_dense_q8() && (D % 32 == 0) && m->lm_head.b) ? "Q8" : "BF16",
+            n_exp_gpu, c->n_layers, gpu_passes, total_passes);
 }
 #endif
+
+static void wt_quantize_cpu(Wt *w, int64_t O, int64_t I) {
+    if (!w->b || (I % 32 != 0)) return;
+    int8_t *q = NULL;
+    float *s = NULL;
+    ink2_quant_bf16_q8_g32(w->b, O, I, &q, &s);
+    free((void *)w->b);
+    w->b = NULL;
+    w->q8 = q;
+    w->q8s = s;
+}
+
+static void quantize_model_cpu_q8(Model *m) {
+    const Cfg *c = &m->c;
+    const int D = c->D, dr = c->d_rel;
+    if (!m->lm_head.b && !m->L[0].q.b) return;
+    wt_quantize_cpu(&m->lm_head, c->unpad_vocab, D);
+    for (int i = 0; i < c->n_layers; i++) {
+        Layer *L = &m->L[i];
+        const int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i);
+        const int qdim = H * hd, kvdim = KV * hd;
+        wt_quantize_cpu(&L->q, qdim, D);
+        wt_quantize_cpu(&L->k, kvdim, D);
+        wt_quantize_cpu(&L->v, kvdim, D);
+        wt_quantize_cpu(&L->r, (int64_t)H * dr, D);
+        wt_quantize_cpu(&L->o, D, qdim);
+        wt_quantize_cpu(&L->ag, qdim, D);
+        wt_quantize_cpu(&L->sink, H, D);
+        wt_quantize_cpu(&L->router, c->E, D);
+        if (c->loop_p > 1 && i >= c->loop_s && i < c->loop_e) {
+            const int64_t r = c->loop_r;
+            for (int j = 0; j < 4; j++) {
+                wt_quantize_cpu(&L->lg_down[j], r, 2 * D);
+                wt_quantize_cpu(&L->lg_fgt[j], D, r);
+                wt_quantize_cpu(&L->lg_gain[j], D, r);
+            }
+        }
+    }
+}
 
 static void model_load(Model *m, const char *dir) {
     memset(m, 0, sizeof(*m));
@@ -890,6 +1227,9 @@ static void model_load(Model *m, const char *dir) {
     }
 #ifdef COLI_CUDA
     cuda_upload_model(m);
+    if (!m->gm.active && use_dense_q8()) quantize_model_cpu_q8(m);
+#else
+    if (use_dense_q8()) quantize_model_cpu_q8(m);
 #endif
 }
 
@@ -1190,15 +1530,16 @@ static void ink2_attn_proj6(const Layer *L, int D, int qdim, int kvdim, int H, i
             while (job >= off[p + 1]) p++;
             int bi = job - off[p];
             int o0 = bi * blk, o1 = o0 + blk < ps[p].O ? o0 + blk : ps[p].O;
-            if (ps[p].w.b) moe_bf16_gemv_range(ps[p].y, ps[p].x, ps[p].w.b, D, o0, o1);
-            else           moe_f32_gemv_range(ps[p].y, ps[p].x, ps[p].w.f, D, o0, o1);
+            if (ps[p].w.q8)     ink2_q8_gemv_range(ps[p].y, ps[p].x, ps[p].w.q8, ps[p].w.q8s, D, o0, o1);
+            else if (ps[p].w.b) moe_bf16_gemv_range(ps[p].y, ps[p].x, ps[p].w.b, D, o0, o1);
+            else                moe_f32_gemv_range(ps[p].y, ps[p].x, ps[p].w.f, D, o0, o1);
         }
         return;
     }
 #endif
 #if defined(__AVX512F__) && defined(__AVX512BF16__)
     if (S > 1 && !g_exact && !g_f32_act && D % 32 == 0 &&
-        L->q.b && L->k.b && L->v.b && L->ag.b &&
+        (L->q.b || L->q.q8) && (L->k.b || L->k.q8) && (L->v.b || L->v.q8) && (L->ag.b || L->ag.q8) &&
         !L->q.d && !L->k.d && !L->v.d && !L->r.d && !L->ag.d && !L->sink.d) {
         uint16_t *xh_q = u16alloc((int64_t)S * D);
         uint16_t *xh_k = (xk == xq) ? xh_q : u16alloc((int64_t)S * D);
@@ -1209,21 +1550,23 @@ static void ink2_attn_proj6(const Layer *L, int D, int qdim, int kvdim, int H, i
             if (xh_k != xh_q) moe_f32_to_bf16_rows(xh_k + (int64_t)s * D, xk + (int64_t)s * D, 1, D);
             if (xh_v != xh_q && xh_v != xh_k) moe_f32_to_bf16_rows(xh_v + (int64_t)s * D, xv + (int64_t)s * D, 1, D);
         }
-        typedef struct { float *y; const uint16_t *xh; const uint16_t *W; int O; } BF16Proj;
+        typedef struct { float *y; const uint16_t *xh; Wt w; int O; } BF16Proj;
         BF16Proj ps[6];
         int nps = 0;
-        ps[nps++] = (BF16Proj){ q,  xh_q, L->q.b,  qdim  };
-        ps[nps++] = (BF16Proj){ k,  xh_k, L->k.b,  kvdim };
-        ps[nps++] = (BF16Proj){ vv, xh_v, L->v.b,  kvdim };
-        if (L->r.b)    ps[nps++] = (BF16Proj){ rr, xh_q, L->r.b,    H * dr };
-        ps[nps++] = (BF16Proj){ gt, xh_q, L->ag.b, qdim  };
-        if (L->sink.b) ps[nps++] = (BF16Proj){ sk, xh_q, L->sink.b, H      };
+        ps[nps++] = (BF16Proj){ q,  xh_q, L->q,  qdim  };
+        ps[nps++] = (BF16Proj){ k,  xh_k, L->k,  kvdim };
+        ps[nps++] = (BF16Proj){ vv, xh_v, L->v,  kvdim };
+        if (L->r.b || L->r.q8)       ps[nps++] = (BF16Proj){ rr, xh_q, L->r,    H * dr };
+        ps[nps++] = (BF16Proj){ gt, xh_q, L->ag, qdim  };
+        if (L->sink.b || L->sink.q8) ps[nps++] = (BF16Proj){ sk, xh_q, L->sink, H      };
         int off[7]; off[0] = 0;
         for (int p = 0; p < nps; p++) off[p + 1] = off[p] + (ps[p].O + MOE_TO - 1) / MOE_TO;
         const int tot = off[nps];
         const int ch = S <= 128 ? S : 128;
         #pragma omp parallel if (MOE_MM_PAR(S, qdim))
         {
+            uint16_t wb_stk[MOE_TO * 4096];
+            uint16_t *wb = D <= 4096 ? wb_stk : u16alloc((int64_t)MOE_TO * D);
             for (int s0 = 0; s0 < S; s0 += ch) {
                 const int sn = S - s0 < ch ? S - s0 : ch;
                 #pragma omp for schedule(static) nowait
@@ -1232,17 +1575,21 @@ static void ink2_attn_proj6(const Layer *L, int D, int qdim, int kvdim, int H, i
                     while (job >= off[p + 1]) p++;
                     int t = job - off[p];
                     int o = t * MOE_TO, mo = ps[p].O - o < MOE_TO ? ps[p].O - o : MOE_TO;
+                    const uint16_t *wptr;
+                    if (ps[p].w.q8) { ink2_deq_q8_bf16(wb, ps[p].w.q8, ps[p].w.q8s, o, mo, D); wptr = wb; }
+                    else            { wptr = ps[p].w.b + (int64_t)o * D; }
                     moe_tile_bf16(ps[p].y + (int64_t)s0 * ps[p].O + o, ps[p].O,
                                   ps[p].xh + (int64_t)s0 * D, D, sn, D,
-                                  ps[p].W + (int64_t)o * D, D, mo, NULL);
+                                  wptr, D, mo, NULL);
                 }
             }
+            if (D > 4096) free(wb);
         }
         if (xh_v != xh_q && xh_v != xh_k) free(xh_v);
         if (xh_k != xh_q) free(xh_k);
         free(xh_q);
-        if (!L->r.b)    mmw(rr, xq, L->r,    S, D, H * dr);
-        if (!L->sink.b) mmw(sk, xq, L->sink, S, D, H);
+        if (!L->r.b && !L->r.q8)       mmw(rr, xq, L->r,    S, D, H * dr);
+        if (!L->sink.b && !L->sink.q8) mmw(sk, xq, L->sink, S, D, H);
         return;
     }
 #endif
@@ -1268,8 +1615,9 @@ static void ink2_attn_proj6(const Layer *L, int D, int qdim, int kvdim, int H, i
                     int t = job - off[p];
                     int o = t * MOE_TO, mo = ps[p].O - o < MOE_TO ? ps[p].O - o : MOE_TO;
                     const float *w;
-                    if (ps[p].w.b) { moe_deq_bf16(wf, ps[p].w.b, NULL, o, mo, D); w = wf; }
-                    else           { w = ps[p].w.f + (int64_t)o * D; }
+                    if (ps[p].w.q8)     { ink2_deq_q8_f32(wf, ps[p].w.q8, ps[p].w.q8s, o, mo, D); w = wf; }
+                    else if (ps[p].w.b) { moe_deq_bf16(wf, ps[p].w.b, NULL, o, mo, D); w = wf; }
+                    else                { w = ps[p].w.f + (int64_t)o * D; }
                     moe_tile(ps[p].y + (int64_t)s0 * ps[p].O + o, ps[p].O,
                              ps[p].x + (int64_t)s0 * D, D, sn, D, w, D, mo, NULL);
                 }
@@ -1973,6 +2321,7 @@ static void attn_res(const Cfg *c, const float *qs, int nq, float *const *blocks
 }
 
 static inline float wt_dot_row(Wt W, int64_t row, const float *x, int n) {
+    if (W.q8) return ink2_q8_dot_row(W.q8 + row * n, W.q8s + row * (n >> 5), x, n);
     if (!W.b) return dot_exact(W.f + row * n, x, n);
     const uint16_t *w = W.b + row * n;
 #if defined(__AVX512F__)
@@ -2916,6 +3265,7 @@ int main(int argc, char **argv) {
     if (getenv("INK2_PROF")) g_prof = 1;
     if (getenv("INK2_GPU_LAYERS")) g_gpu_layers = atoi(getenv("INK2_GPU_LAYERS"));
     if (getenv("INK2_ORACLE_GPU")) g_oracle_gpu = 1;
+    if (getenv("INK2_DENSE_BF16") && atoi(getenv("INK2_DENSE_BF16")) != 0) g_dense_q8 = 0;
     const char *ref = NULL, *pfile = NULL, *prompt = NULL;
     int n_gen = 64;
     float temp = 0.f, top_p = 0.95f;
