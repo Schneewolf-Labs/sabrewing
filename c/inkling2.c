@@ -59,7 +59,7 @@ static int g_exact = 0;        /* double-accumulate GEMMs: the oracle contract *
 static int g_idot = 0;         /* INK2_IDOT=1: int8-act VNNI for int4/int4-g64 experts */
 static int g_f32_act = 0;      /* INK2_F32_ACT=1: force f32 activations (disable vdpbf16ps prefill) */
 static int g_f32_kv = 0;       /* INK2_F32_KV=1: force fp32 KV cache instead of bf16 */
-static int g_no_vnni = 0;      /* INK2_NO_VNNI=1: disable AVX-512 VNNI u8*s8 prefill for int4 experts */
+static int g_no_vnni = 0;      /* INK2_NO_VNNI=1: disable VNNI u8*s8 prefill GEMM */
 static int g_prof = 0;
 static int g_gpu_layers = -1;  /* INK2_GPU_LAYERS=N: cap expert layers on GPU (-1 = auto-fit VRAM) */
 static int g_oracle_gpu = 0;   /* INK2_ORACLE_GPU=1: run oracle against GPU backend */
@@ -568,7 +568,7 @@ static void ink2_q8_gemv_range(float *y, const float *x, const int8_t *q, const 
         y[o] = ink2_q8_dot_row(q + (int64_t)o * I, s + (int64_t)o * ng, x, I);
 }
 
-#if defined(__AVX512F__) && defined(__AVX512BF16__)
+#if defined(MOE_HAS_BF16)
 static inline void ink2_deq_q8_bf16(uint16_t *dst, const int8_t *q, const float *s,
                                     int o0, int mo, int I) {
     const int ng = I >> 5;
@@ -624,7 +624,7 @@ static void matmul_q8_g32(float *y, const float *x, const int8_t *q, const float
         }
         return;
     }
-#if defined(__AVX512F__) && defined(__AVX512BF16__)
+#if defined(MOE_HAS_BF16)
     if (!g_f32_act && (I % 32 == 0)) {
         uint16_t *xh = u16alloc((int64_t)S * I);
         #pragma omp parallel for schedule(static) if (S >= 8)
@@ -649,6 +649,42 @@ static void matmul_q8_g32(float *y, const float *x, const int8_t *q, const float
             if (I > 4096) free(wb);
         }
         free(xh);
+        return;
+    }
+#elif defined(MOE_HAS_VNNI) && !defined(MOE_USE_AVX512)
+    if (!g_f32_act && !g_no_vnni && (I % MOE_VNNI_KALIGN == 0)) {
+        int8_t *xi = malloc((size_t)S * I);
+        float *xsc = falloc(S);
+        int32_t *xsum = malloc((size_t)S * sizeof(int32_t));
+        if (!xi || !xsum) { fprintf(stderr, "OOM\n"); exit(1); }
+        #pragma omp parallel for schedule(static) if (S >= 8)
+        for (int s0 = 0; s0 < S; s0++)
+            moe_quant_x_i8_rows(xi + (int64_t)s0 * I, xsc + s0, xsum + s0, x + (int64_t)s0 * I, 1, I);
+        const int nt = (O + MOE_TO - 1) / MOE_TO;
+        const int ch = S <= 128 ? S : 128;
+        #pragma omp parallel if (MOE_MM_PAR(S, O))
+        {
+            float wf_stk[MOE_TO * 4096];
+            uint8_t wu_stk[MOE_TO * 4096];
+            float *wf = I <= 4096 ? wf_stk : falloc((int64_t)MOE_TO * I);
+            uint8_t *wu = I <= 4096 ? wu_stk : malloc((size_t)MOE_TO * I);
+            if (!wu) { fprintf(stderr, "OOM\n"); exit(1); }
+            for (int s0 = 0; s0 < S; s0 += ch) {
+                const int sn = S - s0 < ch ? S - s0 : ch;
+                #pragma omp for schedule(static) nowait
+                for (int t = 0; t < nt; t++) {
+                    int o = t * MOE_TO, mo = O - o < MOE_TO ? O - o : MOE_TO;
+                    float wsc[MOE_TO];
+                    ink2_deq_q8_f32(wf, q, s, o, mo, I);
+                    moe_quant_w_u8_rows(wu, wsc, wf, mo, I);
+                    moe_tile_vnni_u8s8_b(y + (int64_t)s0 * O + o, O,
+                                         xi + (int64_t)s0 * I, I, xsc + s0, xsum + s0,
+                                         sn, I, wu, I, mo, wsc, 128);
+                }
+            }
+            if (I > 4096) { free(wf); free(wu); }
+        }
+        free(xi); free(xsc); free(xsum);
         return;
     }
 #endif
@@ -1545,7 +1581,7 @@ static void ink2_attn_proj6(const Layer *L, int D, int qdim, int kvdim, int H, i
         return;
     }
 #endif
-#if defined(__AVX512F__) && defined(__AVX512BF16__)
+#if defined(MOE_HAS_BF16)
     if (S > 1 && !g_exact && !g_f32_act && D % 32 == 0 &&
         (L->q.b || L->q.q8) && (L->k.b || L->k.q8) && (L->v.b || L->v.q8) && (L->ag.b || L->ag.q8) &&
         !L->q.d && !L->k.d && !L->v.d && !L->r.d && !L->ag.d && !L->sink.d) {
@@ -1598,6 +1634,71 @@ static void ink2_attn_proj6(const Layer *L, int D, int qdim, int kvdim, int H, i
         free(xh_q);
         if (!L->r.b && !L->r.q8)       mmw(rr, xq, L->r,    S, D, H * dr);
         if (!L->sink.b && !L->sink.q8) mmw(sk, xq, L->sink, S, D, H);
+        return;
+    }
+#elif defined(MOE_HAS_VNNI) && !defined(MOE_USE_AVX512)
+    if (S > 1 && !g_exact && !g_f32_act && !g_no_vnni && D % MOE_VNNI_KALIGN == 0 &&
+        !L->q.d && !L->k.d && !L->v.d && !L->r.d && !L->ag.d && !L->sink.d) {
+        int8_t *xi_q = malloc((size_t)S * D);
+        float *xs_q = falloc(S);
+        int32_t *xm_q = malloc((size_t)S * sizeof(int32_t));
+        int8_t *xi_k = (xk == xq) ? xi_q : malloc((size_t)S * D);
+        float *xs_k = (xk == xq) ? xs_q : falloc(S);
+        int32_t *xm_k = (xk == xq) ? xm_q : malloc((size_t)S * sizeof(int32_t));
+        int8_t *xi_v = (xv == xq) ? xi_q : (xv == xk ? xi_k : malloc((size_t)S * D));
+        float *xs_v = (xv == xq) ? xs_q : (xv == xk ? xs_k : falloc(S));
+        int32_t *xm_v = (xv == xq) ? xm_q : (xv == xk ? xm_k : malloc((size_t)S * sizeof(int32_t)));
+        if (!xi_q || !xm_q || !xi_k || !xm_k || !xi_v || !xm_v) { fprintf(stderr, "OOM\n"); exit(1); }
+        #pragma omp parallel for schedule(static) if (S >= 8)
+        for (int s = 0; s < S; s++) {
+            moe_quant_x_i8_rows(xi_q + (int64_t)s * D, xs_q + s, xm_q + s, xq + (int64_t)s * D, 1, D);
+            if (xi_k != xi_q) moe_quant_x_i8_rows(xi_k + (int64_t)s * D, xs_k + s, xm_k + s, xk + (int64_t)s * D, 1, D);
+            if (xi_v != xi_q && xi_v != xi_k) moe_quant_x_i8_rows(xi_v + (int64_t)s * D, xs_v + s, xm_v + s, xv + (int64_t)s * D, 1, D);
+        }
+        typedef struct { float *y; const int8_t *xi; const float *xsc; const int32_t *xsum; Wt w; int O; } VnniProj;
+        VnniProj ps[6] = {
+            { q,  xi_q, xs_q, xm_q, L->q,    qdim   },
+            { k,  xi_k, xs_k, xm_k, L->k,    kvdim  },
+            { vv, xi_v, xs_v, xm_v, L->v,    kvdim  },
+            { rr, xi_q, xs_q, xm_q, L->r,    H * dr },
+            { gt, xi_q, xs_q, xm_q, L->ag,   qdim   },
+            { sk, xi_q, xs_q, xm_q, L->sink, H      }
+        };
+        int off[7]; off[0] = 0;
+        for (int p = 0; p < 6; p++) off[p + 1] = off[p] + (ps[p].O + MOE_TO - 1) / MOE_TO;
+        const int tot = off[6];
+        const int ch = S <= 128 ? S : 128;
+        #pragma omp parallel if (MOE_MM_PAR(S, qdim))
+        {
+            float wf_stk[MOE_TO * 4096];
+            uint8_t wu_stk[MOE_TO * 4096];
+            float *wf = D <= 4096 ? wf_stk : falloc((int64_t)MOE_TO * D);
+            uint8_t *wu = D <= 4096 ? wu_stk : malloc((size_t)MOE_TO * D);
+            if (!wu) { fprintf(stderr, "OOM\n"); exit(1); }
+            for (int s0 = 0; s0 < S; s0 += ch) {
+                const int sn = S - s0 < ch ? S - s0 : ch;
+                #pragma omp for schedule(static) nowait
+                for (int job = 0; job < tot; job++) {
+                    int p = 0;
+                    while (job >= off[p + 1]) p++;
+                    int t = job - off[p];
+                    int o = t * MOE_TO, mo = ps[p].O - o < MOE_TO ? ps[p].O - o : MOE_TO;
+                    const float *wsrc;
+                    if (ps[p].w.q8)     { ink2_deq_q8_f32(wf, ps[p].w.q8, ps[p].w.q8s, o, mo, D); wsrc = wf; }
+                    else if (ps[p].w.b) { moe_deq_bf16(wf, ps[p].w.b, NULL, o, mo, D); wsrc = wf; }
+                    else                { wsrc = ps[p].w.f + (int64_t)o * D; }
+                    float wsc[MOE_TO];
+                    moe_quant_w_u8_rows(wu, wsc, wsrc, mo, D);
+                    moe_tile_vnni_u8s8_b(ps[p].y + (int64_t)s0 * ps[p].O + o, ps[p].O,
+                                         ps[p].xi + (int64_t)s0 * D, D, ps[p].xsc + s0, ps[p].xsum + s0,
+                                         sn, D, wu, D, mo, wsc, 128);
+                }
+            }
+            if (D > 4096) { free(wf); free(wu); }
+        }
+        if (xi_v != xi_q && xi_v != xi_k) { free(xi_v); free(xs_v); free(xm_v); }
+        if (xi_k != xi_q) { free(xi_k); free(xs_k); free(xm_k); }
+        free(xi_q); free(xs_q); free(xm_q);
         return;
     }
 #endif
@@ -1815,7 +1916,7 @@ static void attention_sdpa_and_commit(const Model *m, const Layer *L, LState *st
                     if (kv_bf16) {
                         const uint16_t *Khb = st->Kb + (int64_t)g * stride * 128, *Vhb = st->Vb + (int64_t)g * stride * 128;
                         const uint16_t *Kbb = k_bf16 + (int64_t)g * 128,          *Vbb = v_bf16 + (int64_t)g * 128;
-#if defined(__AVX512BF16__)
+#if defined(MOE_HAS_BF16)
                         if (!g_f32_act) {
                             if (group == 3) {
                                 const float *q0 = qvs[0], *q1 = qvs[1], *q2 = qvs[2];
@@ -2683,8 +2784,12 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
         }
         float *y_all = sc->moe_y;
         int use_vnni = 0;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__)
-        use_vnni = !g_f32_act && !g_no_vnni && (L->xfmt == XF_Q4) && (D % 64 == 0) && (I % 64 == 0);
+#if defined(MOE_HAS_VNNI)
+#if defined(MOE_HAS_BF16) || defined(MOE_USE_AVX512)
+        use_vnni = !g_f32_act && !g_no_vnni && (L->xfmt == XF_Q4) && (D % MOE_VNNI_KALIGN == 0) && (I % MOE_VNNI_KALIGN == 0);
+#else
+        use_vnni = !g_f32_act && !g_no_vnni && (L->xfmt != XF_F32) && (D % MOE_VNNI_KALIGN == 0) && (I % MOE_VNNI_KALIGN == 0);
+#endif
         int8_t *xi_all = NULL;
         float *xsc_all = NULL;
         int32_t *xsum_all = NULL;
@@ -2702,7 +2807,7 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
         }
 #endif
         int use_bf16 = 0;
-#if defined(__AVX512BF16__)
+#if defined(MOE_HAS_BF16)
         use_bf16 = !use_vnni && !g_f32_act && (D % 32 == 0) && (I % 32 == 0) && (L->xfmt != XF_F32);
         uint16_t *xh_all = NULL;
         if (use_bf16) {
@@ -2731,8 +2836,9 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
             float *tb     = sc->moe_tbuf + (size_t)tid * per_t;
             float *h_buf  = tb, *yg_buf = tb + n_h, *xg_f = tb + n_h + n_yg;
             float wf_stk[MOE_TO * 4096];
-            float *wf = (!use_bf16 && !use_vnni) ? (max_di <= 4096 ? wf_stk : falloc((int64_t)MOE_TO * max_di)) : NULL;
-#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+            int need_wf = (!use_bf16 && !use_vnni) || (use_vnni && L->xfmt != XF_Q4);
+            float *wf = need_wf ? (max_di <= 4096 ? wf_stk : falloc((int64_t)MOE_TO * max_di)) : NULL;
+#if defined(MOE_HAS_VNNI)
             uint8_t wu_stk[MOE_TO * 4096];
             uint8_t *wu     = use_vnni ? (max_di <= 4096 ? wu_stk : malloc((size_t)MOE_TO * max_di)) : NULL;
             int8_t *xg_i    = use_vnni ? (int8_t*)xg_f : NULL;
@@ -2742,7 +2848,7 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
             int32_t *xg_sum = (int32_t*)(vmeta + 2 * max_ne), *hi_sum = (int32_t*)(vmeta + 3 * max_ne);
             if (use_vnni && !wu) { fprintf(stderr, "OOM\n"); exit(1); }
 #endif
-#if defined(__AVX512BF16__)
+#if defined(MOE_HAS_BF16)
             uint16_t wb_stk[MOE_TO * 4096];
             uint16_t *wb     = use_bf16 ? (max_di <= 4096 ? wb_stk : u16alloc((int64_t)MOE_TO * max_di)) : NULL;
             uint16_t *xg_h   = use_bf16 ? (uint16_t*)xg_f : NULL;
@@ -2752,25 +2858,33 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
             for (int ai = 0; ai < na; ai++) {
                 const int e = act[ai], ne = cnt[e];
                 const int *r = rows + start[e];
-#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+#if defined(MOE_HAS_VNNI)
                 if (use_vnni) {
                     for (int j = 0; j < ne; j++) {
                         int tok = r[j] / K;
                         memcpy(xg_i + (int64_t)j * D, xi_all + (int64_t)tok * D, (size_t)D);
                         xg_sc[j] = xsc_all[tok]; xg_sum[j] = xsum_all[tok];
                     }
+#if defined(MOE_HAS_BF16) || defined(MOE_USE_AVX512)
                     moe_gemm_vnni_q4_tiled_st(h_buf, xg_i, xg_sc, xg_sum, ne, D, 2 * I,
                                               L->q_gu + (int64_t)e * 2 * I * (D / 2), L->s_gu + (int64_t)e * 2 * I, wu);
+#else
+                    moe_xbank_gemm_vnni_st(&gu, e, h_buf, xg_i, xg_sc, xg_sum, ne, wf, wu);
+#endif
                     for (int j = 0; j < ne; j++) {
                         float *g = h_buf + (int64_t)j * 2 * I;
                         ink2_glu(c, g, g + I, I);
                         moe_quant_x_i8_rows(hi_buf + (int64_t)j * I, hi_sc + j, hi_sum + j, g, 1, I);
                     }
+#if defined(MOE_HAS_BF16) || defined(MOE_USE_AVX512)
                     moe_gemm_vnni_q4_tiled_st(yg_buf, hi_buf, hi_sc, hi_sum, ne, I, D,
                                               L->q_dn + (int64_t)e * D * (I / 2), L->s_dn + (int64_t)e * D, wu);
+#else
+                    moe_xbank_gemm_vnni_st(&dn, e, yg_buf, hi_buf, hi_sc, hi_sum, ne, wf, wu);
+#endif
                 } else
 #endif
-#if defined(__AVX512BF16__)
+#if defined(MOE_HAS_BF16)
                 if (use_bf16) {
                     for (int j = 0; j < ne; j++)
                         memcpy(xg_h + (int64_t)j * D, xh_all + (int64_t)(r[j] / K) * D, (size_t)D * sizeof(uint16_t));
@@ -2801,10 +2915,10 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
             for (int t = 0; t < S; t++)
                 moe_weighted_combine_row(out + (int64_t)t * D, w + (int64_t)t * K, y_all + (int64_t)t * K * D, K, D);
             if (wf && wf != wf_stk) free(wf);
-#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+#if defined(MOE_HAS_VNNI)
             if (wu && wu != wu_stk) free(wu);
 #endif
-#if defined(__AVX512BF16__)
+#if defined(MOE_HAS_BF16)
             if (wb && wb != wb_stk) free(wb);
 #endif
         }

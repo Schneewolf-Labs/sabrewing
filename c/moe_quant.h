@@ -49,7 +49,7 @@ static void moe_rdeq_q8(float *dst, const void *W, const void *aux, int64_t o, i
 static inline __m256i i8dot_block(__m256i acc, __m256i a, __m256i b) {
     __m256i ax = _mm256_sign_epi8(a, a);        /* |a| as u8 */
     __m256i sy = _mm256_sign_epi8(b, a);        /* b * sign(a) */
-#if defined(__AVX512VNNI__) && defined(__AVX512VL__)
+#if defined(__AVXVNNI__) || (defined(__AVX512VNNI__) && defined(__AVX512VL__))
     return _mm256_dpbusd_epi32(acc, ax, sy);
 #else
     __m256i p = _mm256_maddubs_epi16(ax, sy);
@@ -58,7 +58,7 @@ static inline __m256i i8dot_block(__m256i acc, __m256i a, __m256i b) {
 }
 #endif
 
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
 /* S=1 int4 (MOE_Q4_F32) GEMV over output rows [o0, o1): single prefetch stream, bit-identical. */
 static void moe_q4_gemv_range(float *y, const float *x, const uint8_t *packed, const float *scale,
                               int I, int o0, int o1) {
@@ -189,7 +189,7 @@ static void matmul_q4_k(float *y, const float *x, const uint8_t *packed, const f
     }
 }
 
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
 /* int4 rows -> f32 (nibble - 8, scale applied by the caller): exactly the values the
  * S=1 kernel feeds its FMAs. I % 32 == 0. */
 static void moe_deq_q4(float *dst, const void *W, const void *aux, int64_t o, int n, int I) {
@@ -365,7 +365,7 @@ static void moe_rdeq_fp4(float *dst, const void *W, const void *aux, int64_t o, 
  * reference, which is the oracle contract the f32 path is compared against. */
 static void matmul_fp4_k(float *y, const float *x, const uint8_t *packed, const uint8_t *es,
                          int I, int O, int exact) {
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
     if (!exact && I % 32 == 0) {
         const __m512 lut = _mm512_loadu_ps(moe_fp4_lut);
         #pragma omp parallel for schedule(static) if(O >= 512)
@@ -441,7 +441,7 @@ static void matmul_fp4_k(float *y, const float *x, const uint8_t *packed, const 
     }
 }
 
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
 /* fp4 rows -> f32 (LUT * 2^k, exact), the values matmul_fp4_k's FMAs consume. */
 static void moe_deq_fp4(float *dst, const void *W, const void *aux, int64_t o, int n, int I) {
     const __m512 lut = _mm512_loadu_ps(moe_fp4_lut);
@@ -538,7 +538,7 @@ static void matmul_q8_k(float *y, const float *x, const int8_t *q, const float *
         return;
     }
 #endif
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
     if (mode == MOE_Q8_F32 && !exact) {
         #pragma omp parallel for schedule(static) if(O >= 512)   /* single-row kernel: O is the whole work */
         for (int o = 0; o < O; o++) {
@@ -608,7 +608,7 @@ static void moe_rdeq_q4g64(float *dst, const void *W, const void *aux, int64_t o
 }
 #endif
 
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
 /* S=1 planar int4-g64 (MOE_Q4_F32) GEMV over [o0, o1): single prefetch stream, bit-identical. */
 static void moe_q4g64_gemv_range(float *y, const float *x, const uint8_t *packed, const float *scale,
                                  int I, int o0, int o1) {
@@ -744,7 +744,7 @@ static void matmul_q4g64_k(float *y, const float *x, const uint8_t *packed, cons
     }
 }
 
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
 static void moe_deq_q4g64(float *dst, const void *W, const void *aux, int64_t o, int n, int I) {
     const int ng = I / 64;
     const __m128i m0f = _mm_set1_epi8(0x0F);
@@ -909,7 +909,7 @@ static inline float moe_e4m3(uint8_t b) { return moe_e4m3_lut[b]; }
 
 typedef struct { const uint8_t *sc; float alpha; } moe_nvfp4_aux;
 
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
 /* S=1 NVFP4 GEMV over output rows [o0, o1): single prefetch stream, bit-identical to tiled. */
 static void moe_nvfp4_gemv_range(float *y, const float *x, const uint8_t *packed, const uint8_t *sc,
                                  float alpha, int I, int o0, int o1) {
@@ -1015,7 +1015,7 @@ static void matmul_nvfp4_k(float *y, const float *x, const uint8_t *packed, cons
     }
 }
 
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
 static void moe_deq_nvfp4(float *dst, const void *W, const void *aux, int64_t o, int n, int I) {
     const moe_nvfp4_aux *a = (const moe_nvfp4_aux*)aux;
     const __m512 lut = _mm512_loadu_ps(moe_fp4_lut);
@@ -1083,7 +1083,7 @@ static void matmul_nvfp4_kb(float *y, const float *x, const uint8_t *packed, con
 }
 
 /* MXFP8: w [O, I] F8_E4M3 + es [O, I/32] U8 (ue8m0). */
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
 /* Branchless 16-lane OCP FP8 E4M3FN -> f32; bit-identical to moe_e4m3() for all 256 byte values. */
 static inline __m512 moe_e4m3_avx512(__m128i raw) {
     __m512i b   = _mm512_cvtepu8_epi32(raw);
@@ -1152,7 +1152,7 @@ static void moe_rdeq_mxfp8(float *dst, const void *W, const void *aux, int64_t o
 }
 #endif
 
-#if defined(__AVX512F__)
+#if defined(MOE_USE_AVX512)
 /* S=1 MXFP8 GEMV over output rows [o0, o1): single prefetch stream, bit-identical to tiled. */
 static void moe_mxfp8_gemv_range(float *y, const float *x, const uint8_t *w, const uint8_t *es,
                                  int I, int o0, int o1) {
@@ -1241,7 +1241,7 @@ static void matmul_mxfp8_kb(float *y, const float *x, const uint8_t *w, const ui
         matmul_mxfp8_k(y + (int64_t)s * O, x + (int64_t)s * I, w, es, I, O, exact);
 }
 
-#if defined(__AVX512F__) && defined(__AVX512BF16__)
+#if defined(MOE_HAS_BF16)
 /* Register-fused quant -> bf16 expanders for moe_gemm_bf16_tiled_st (zero f32 temp buffer). */
 static void moe_deq_q4_bf16(uint16_t *dst, const void *W, const void *aux, int64_t o, int n, int I) {
     (void)aux;
@@ -1319,7 +1319,7 @@ static void moe_deq_mxfp8_bf16(uint16_t *dst, const void *W, const void *aux, in
 }
 #endif
 
-#if defined(__AVX512F__) && defined(__AVX512VNNI__)
+#if defined(MOE_HAS_VNNI)
 /* Unpack interleaved int4 nibbles [0..15] to contiguous uint8 bytes for vpdpbusd (I % 32 == 0). */
 static void moe_deq_q4_u8(uint8_t *dst, const uint8_t *packed, int64_t o, int n, int I) {
     const __m128i m0f = _mm_set1_epi8(0x0F);
@@ -1336,7 +1336,8 @@ static void moe_deq_q4_u8(uint8_t *dst, const uint8_t *packed, int64_t o, int n,
     }
 }
 
-/* Single-threaded vpdpbusd int4 GEMM for callers inside an OpenMP parallel region (I % 64 == 0).
+/* Single-threaded vpdpbusd int4 GEMM for callers inside an OpenMP parallel region
+ * (I % MOE_VNNI_KALIGN == 0: 64 on AVX-512 VNNI, 32 on 256-bit AVX-VNNI).
  * xi/xsc/xsum come from moe_quant_x_i8_rows(); wu is a scratch buffer of MOE_TO * I bytes. */
 static void moe_gemm_vnni_q4_tiled_st(float *y, const int8_t *xi, const float *xsc, const int32_t *xsum,
                                       int S, int I, int O, const uint8_t *packed, const float *scale,
@@ -1353,6 +1354,30 @@ static void moe_gemm_vnni_q4_tiled_st(float *y, const int8_t *xi, const float *x
         }
     }
 }
+
+#if !defined(MOE_HAS_BF16) && !defined(MOE_USE_AVX512)
+/* Single-threaded 256-bit vpdpbusd GEMM for non-Q4 quantized weights on AVX-VNNI CPUs
+ * lacking AVX-512 BF16: dequantizes each 4-row tile via deq_f32 into wf, quantizes per-row
+ * to shifted uint8 [1..255] (wbias = 128) in wu once per S-chunk, and runs the 4x3 VNNI core. */
+static void moe_gemm_vnni_f32w_tiled_st(float *y, const int8_t *xi, const float *xsc, const int32_t *xsum,
+                                        int S, int I, int O, const void *W, moe_deq_fn deq,
+                                        const void *aux, float *wf, uint8_t *wu) {
+    int nt = (O + MOE_TO - 1) / MOE_TO;
+    int ch = S <= 256 ? S : 128;
+    for (int s0 = 0; s0 < S; s0 += ch) {
+        int sn = S - s0 < ch ? S - s0 : ch;
+        for (int t = 0; t < nt; t++) {
+            int o = t * MOE_TO, mo = O - o < MOE_TO ? O - o : MOE_TO;
+            const float *wsrc = (const float*)W + (int64_t)o * I;
+            if (deq) { deq(wf, W, aux, o, mo, I); wsrc = wf; }
+            float wsc[MOE_TO];
+            moe_quant_w_u8_rows(wu, wsc, wsrc, mo, I);
+            moe_tile_vnni_u8s8_b(y + (int64_t)s0 * O + o, O, xi + (int64_t)s0 * I, I,
+                                 xsc + s0, xsum + s0, sn, I, wu, I, mo, wsc, 128);
+        }
+    }
+}
+#endif
 #endif
 
 /* ---------- unified multi-format expert bank dispatchers ----------
@@ -1429,7 +1454,7 @@ static inline void moe_xbank_gemm_f32_st(const MoeExpertBank *b, int e, float *y
 }
 #endif
 
-#if defined(__AVX512BF16__)
+#if defined(MOE_HAS_BF16)
 static inline void moe_xbank_gemm_bf16_st(const MoeExpertBank *b, int e, float *y,
                                           const uint16_t *xh, int S, uint16_t *wb) {
     const int64_t I = b->I, O = b->O;
@@ -1451,6 +1476,36 @@ static inline void moe_xbank_gemm_bf16_st(const MoeExpertBank *b, int e, float *
     case MOE_XF_MXFP8:
         moe_gemm_bf16_tiled_st(y, xh, S, (int)I, (int)O, b->q + (int64_t)e * O * I,
                                moe_deq_mxfp8_bf16, b->bs + (int64_t)e * O * (I / 32), NULL, wb);
+        break;
+    default:
+        break;
+    }
+}
+#elif defined(MOE_HAS_VNNI) && !defined(MOE_USE_AVX512)
+static inline void moe_xbank_gemm_vnni_st(const MoeExpertBank *b, int e, float *y,
+                                          const int8_t *xi, const float *xsc, const int32_t *xsum,
+                                          int S, float *wf, uint8_t *wu) {
+    const int64_t I = b->I, O = b->O;
+    switch (b->fmt) {
+    case MOE_XF_Q4:
+        moe_gemm_vnni_q4_tiled_st(y, xi, xsc, xsum, S, (int)I, (int)O,
+                                  b->q + (int64_t)e * O * (I / 2), b->sf + (int64_t)e * O, wu);
+        break;
+    case MOE_XF_Q4G64:
+        moe_gemm_vnni_f32w_tiled_st(y, xi, xsc, xsum, S, (int)I, (int)O,
+                                    b->q + (int64_t)e * O * (I / 2), moe_deq_q4g64,
+                                    b->sf + (int64_t)e * O * (I / 64), wf, wu);
+        break;
+    case MOE_XF_NVFP4: {
+        moe_nvfp4_aux aux = { b->bs + (int64_t)e * O * (I / 16), b->al[e] };
+        moe_gemm_vnni_f32w_tiled_st(y, xi, xsc, xsum, S, (int)I, (int)O,
+                                    b->q + (int64_t)e * O * (I / 2), moe_deq_nvfp4, &aux, wf, wu);
+        break;
+    }
+    case MOE_XF_MXFP8:
+        moe_gemm_vnni_f32w_tiled_st(y, xi, xsc, xsum, S, (int)I, (int)O,
+                                    b->q + (int64_t)e * O * I, moe_deq_mxfp8,
+                                    b->bs + (int64_t)e * O * (I / 32), wf, wu);
         break;
     default:
         break;
