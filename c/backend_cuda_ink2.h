@@ -134,6 +134,18 @@ int ink2_cuda_forward(const Ink2CudaModel *gm, Ink2CudaState *gs,
                       ink2_cpu_moe_fn cpu_moe, void *cpu_ctx,
                       Ink2CudaProf *prof);
 
+/* Batched S=1 decode across B independent sequence states (1 token per slot).
+ * x_emb_host: [B, D] embedded (+ embed_norm) f32 input on host.
+ * pos_arr:    [B] per-slot token positions.
+ * gs_arr:     [B] per-slot device KV/conv states.
+ * logits_host: [B, unpad_vocab] output logits for all B slots.
+ * Returns 0 on success, -1 on CUDA error. */
+int ink2_cuda_forward_batch(const Ink2CudaModel *gm, Ink2CudaState *const *gs_arr,
+                            const float *x_emb_host, const int *pos_arr, int B,
+                            float *logits_host, int f32_act,
+                            ink2_cpu_moe_fn cpu_moe, void *cpu_ctx,
+                            Ink2CudaProf *prof);
+
 /* Built-in kernel unit self-test (no model needed; returns 0 on PASS). */
 int ink2_cuda_selftest(void);
 

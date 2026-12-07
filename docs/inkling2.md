@@ -74,16 +74,26 @@ python3 c/tools/convert_inkling2_int4.py \
 `inkling2.c` auto-detects the expert format per layer (`XF_NVFP4`, `XF_MXFP8`, `XF_Q4G64` via 3D
 `.qs`, `XF_Q4` via 2D `.qs`, or `XF_F32`).
 
-### Serving, prefix cache & memory
+### Serving, continuous batching, prefix cache & memory
 
-- **512-token chunked prefill**: long prompts are processed in 512-token chunks so scratch
-  activations stay bounded instead of growing linearly with context length.
-- **Default BF16 KV cache**: halves KV cache RAM and memory bandwidth with negligible
-  numerical difference (verified token-for-token identical on 1,245-tok greedy decode).
-  Set `INK2_F32_KV=1` to force FP32 KV (`EXACT=1` always uses FP32 KV).
-- **3-slot LRU prefix cache (`SERVE=1`)**: automatically snapshots KV + conv + AttnRes
-  block state on `<|message_user|>` turn boundaries and reuses the longest matching prefix
-  across multi-turn agent conversations (disable with `INK2_PREFIX_CACHE=0`).
+- **Continuous batching (`SERVE=1 KV_SLOTS=N`, GPU & CPU):** set `KV_SLOTS=2..16` (or pass
+  `--kv-slots N` to `c/openai_server.py`) to serve multiple concurrent requests in lockstep
+  via `forward_batch()`. Dense projections (`q/k/v/r/ag/sink/o`, `lm_head`, loop gates) and
+  shared routed experts are loaded once per batch step; full-GPU batches (`B >= 2`) capture
+  and replay a dedicated CUDA Graph. Chunked prefill (`INK2_PREFILL_CHUNK`, default `512` on
+  GPU / `128` on CPU) interleaves one prefilling slot per step so active decoders stay
+  responsive, and per-slot persistent KV caches reuse exact conversation prefixes alongside
+  the shared host-RAM prefix cache.
+- **Chunked prefill:** long prompts are processed in bounded chunks so scratch activations
+  stay small instead of growing linearly with context length.
+- **Default BF16 KV cache & dense Q8_0:** halves KV cache RAM/VRAM and cuts dense weight
+  bandwidth (`1.29–1.40 GB` vs `2.3 GB` BF16) with negligible numerical difference. Set
+  `INK2_F32_KV=1` for FP32 KV, `INK2_DENSE_BF16=1` for BF16 dense weights, or `EXACT=1` for
+  strict double-precision oracle mode.
+- **3-slot LRU prefix cache (`SERVE=1`):** automatically snapshots KV + conv + AttnRes
+  block state on `<|message_user|>` turn boundaries into host RAM (`0 B` pinned VRAM) and
+  reuses the longest matching prefix across multi-turn agent conversations (disable with
+  `INK2_PREFIX_CACHE=0`).
 
 ### CUDA backend & loop-aware partial offloading (`CUDA=1`)
 
@@ -91,24 +101,29 @@ python3 c/tools/convert_inkling2_int4.py \
 and `sm_80+` BF16 WMMA Tensor Cores via `<mma.h>`, no cuBLAS/CUTLASS) supporting all five
 Inkling-2 expert formats (`F32`, `Q4`, `Q4G64`, `NVFP4`, `MXFP8`) end-to-end on GPU:
 
-- **Full-GPU inference:** keeps all dense projections, KV cache, conv states, Block AttnRes
-  buffers, loop controllers, MoE routing/experts, and `lm_head` on GPU (`17.96 GB` VRAM for
-  native NVFP4+MXFP8, `14.65 GB` VRAM for `int4`).
-  - **Prefill (`S > 1`):** `64×64×32` BF16 WMMA Tensor Core GEMM for dense projections and
+- **Full-GPU inference:** keeps all dense projections (group-32 Q8_0 by default), KV cache,
+  conv states, Block AttnRes buffers, loop controllers, MoE routing/experts, and `lm_head`
+  on GPU (`16.96 GB` VRAM for native NVFP4+MXFP8, `13.69 GB` VRAM for `int4`).
+  - **Prefill (`S > 1`):** `64×64×64` BF16 WMMA Tensor Core GEMM for dense projections and
     grouped quantized MoE experts (`BM=64`), with branchless ALU FP4/FP8 decoders and
-    vectorized online-softmax SDPA.
-  - **Decode (`S = 1`):** fused 6-projection attention GEMV, Split-K (`8×`) online-softmax
-    SDPA with coalesced relative-bias precompute, warp-parallel top-K routing, `SHFL.IDX`
-    warp-register FP4 decode, and full-pass **CUDA Graph** capture/replay (one `cudaGraphLaunch`
-    per token, H2D input through D2H logits; disable with `INK2_NOGRAPH=1`).
+    WMMA Tensor Core FlashAttention SDPA (`sdpa_tc`).
+  - **Single-stream decode (`S = 1`):** fused 6-projection Q8_0 attention GEMV (`uint2` +
+    `__ldcs`), 4-row/warp Q8_0 `lm_head` (`709 GB/s`, 92% of A6000 peak), multi-SM 2-pass
+    Block AttnRes, fused 1-wave router, 4-way K-split MoE down+reduce with `SHFL.IDX`
+    warp-register FP4 decode, Split-K (`8×`) online-softmax SDPA with incremental ring-buffer
+    slot indexing, and full-pass **CUDA Graph** capture/replay (one `cudaGraphLaunch` per
+    token; disable with `INK2_NOGRAPH=1`).
+  - **Batched decode (`B = 2..8`):** templated small-S Q8_0/BF16/F32 GEMMs with fused logit
+    softcap, active-expert-compacted `2×2` micro-tile grouped MoE kernels (`uint32` zero-tail
+    8-weight/lane NVFP4/Q4 and `uint2` MXFP8), per-slot causal conv + Split-K SDPA, and
+    full-pass batched **CUDA Graph** capture/replay.
 - **Loop-aware partial layer offloading:** when VRAM is tight (or capped via `INK2_CUDA_GB=G`
-  or `INK2_GPU_LAYERS=N`), `embed.weight` stays in host RAM, dense weights + KV + conv state
-  stay on GPU (`~2.3 GB` VRAM), and expert layers are placed on GPU in descending
+  or `INK2_GPU_LAYERS=N`), `embed.weight` stays in host RAM, dense Q8 weights + KV + conv
+  state stay on GPU (`1.29–1.40 GB` VRAM), and expert layers are placed on GPU in descending
   **`passes / bytes`** order. Because the 12 looped core layers (`6..17`) execute **3× per
-  token**, placing just those 12 layers (`8.5–9.2 GB` total VRAM) puts **36/48 (75%)** of all
-  MoE passes on GPU; on NVFP4+MXFP8, `INK2_CUDA_GB=14` (`13.76 GB`) places all 12 loop layers
-  plus all 8 NVFP4 outer layers (**44/48 = 91.7%** of MoE passes) and leaves only the 4 heavy
-  `1.05 GB` MXFP8 outer layers on CPU.
+  token**, placing just those 12 layers (`7.54–8.17 GB` total VRAM — fits an 8–12 GB GPU)
+  puts **36/48 (75%)** of all MoE passes on GPU; on NVFP4+MXFP8, `INK2_CUDA_GB=14`
+  (`13.81 GB`) places **21/24 layers (45/48 = 93.8% of MoE passes)** on GPU.
 - **Zero-VRAM prefix cache (`SERVE=1`):** `PCSlot` snapshots copy GPU KV/conv state to host
   RAM and restore on prefix hit, pinning `0 B` of extra VRAM between turns.
 
@@ -120,6 +135,8 @@ Audited directly from `c/inkling2.c`, `c/backend_cuda_ink2.cu`, and `c/moe_util.
 |---|---|---|
 | `SNAP` | *(required)* | Model snapshot directory (native NVFP4+MXFP8 or converted container). |
 | `SERVE` | unset | Run the `moe_serve.h` mux stdin/stdout serve loop (used by `openai_server.py`). |
+| `KV_SLOTS` | `1` | Number of concurrent continuous-batching KV slots (`1..16`, `SERVE=1`; also set via `--kv-slots` in `openai_server.py`). |
+| `INK2_PREFILL_CHUNK` | `512` (GPU) / `128` (CPU) | Max prefill tokens per scheduling step in batched `SERVE=1` (`KV_SLOTS > 1`) mode. |
 | `EXACT` | unset | Force double-precision reference paths and FP32 KV cache (oracle mode). |
 | `SEED` | clock-mixed | Explicit `uint64_t` RNG seed for reproducible sampling. |
 | `INK2_F32_KV` | unset (BF16 KV) | Store KV cache in FP32 instead of BF16 (CPU and GPU). |
@@ -132,67 +149,77 @@ Audited directly from `c/inkling2.c`, `c/backend_cuda_ink2.cu`, and `c/moe_util.
 | `INK2_NOCUDA` | unset | Disable the `CUDA=1` GPU backend at runtime (force CPU-only). |
 | `INK2_CUDA_GB` | `0` (auto) | Cap VRAM budget (GB) for `CUDA=1` loop-aware auto-placement. |
 | `INK2_GPU_LAYERS` | unset (auto) | Pin an exact count `0..N` of expert layers on GPU (ranked by `passes / bytes`; `0` = dense+SDPA+head on GPU, all MoE on CPU). |
-| `INK2_NOGRAPH` | unset (graph on) | Disable `S=1` full-GPU CUDA Graph capture/replay. |
+| `INK2_NOGRAPH` | unset (graph on) | Disable full-GPU CUDA Graph capture/replay (`S=1` and batched `B >= 2`). |
 | `INK2_CUDA_TEST` | unset | Run the standalone GPU kernel self-test (BF16/Q8_0 GEMV/TC, all 5 `moe_group_tc` formats, and WMMA/GQA SDPA) and exit. |
+| `INK2_BATCH_TEST` | unset | Validate `forward_batch()` (`B=3`, ragged positions `{5, 9, 13}`, 8 steps) against serial `forward()` and exit. |
+| `INK2_BATCH_BENCH` | unset | Benchmark `forward_batch()` at batch size `B` (`1..16`, with 1 warmup step for CUDA Graph capture) for `-n N` decode steps. |
 | `INK2_ORACLE_GPU` | unset | Run `run_oracle()` on the CUDA backend instead of CPU (pair with `INK2_F32_ACT=1 INK2_F32_KV=1` for strict fp32 parity). |
 | `OMP_NUM_THREADS` | physical cores | Override `moe_omp_autotune()` thread count. |
 | `MOE_NO_OMP_AUTOTUNE` | unset | Disable `moe_omp_autotune()` (let OpenMP default thread count stand). |
 
-## Live CPU benchmarks
+## Live benchmarks (RTX A6000 + Ryzen 9 7900)
 
-Ryzen 9 7900 (12-core / 24-thread, AVX-512 + BF16 + VNNI), 187 GB DDR5, NVMe,
-idle host (`load < 1.0`), `OMP_NUM_THREADS=12`, CPU-only, 731-token prompt, `-n 64 -t 0`:
+Measured on **RTX A6000 48 GB** (`sm_86`, 768 GB/s, CUDA 12.9) + **AMD Ryzen 9 7900**
+(12-core / 24-thread, AVX-512 + BF16 + VNNI, 187 GB DDR5), `make -C c inkling2 CUDA=1 ARCH=native`,
+default dense Q8_0 + BF16 KV cache + CUDA Graph enabled.
 
-| Build (`ARCH=`) | Checkpoint | Load | Prefill (731 tok) | Decode (64 tok) | Peak RSS |
-|---|---|---:|---:|---:|---:|
-| `x86-64-v3` (AVX2+FMA) | NVFP4+MXFP8 | 10.6s | **93.8 tok/s** (7.79s) | **6.85 tok/s** | 18.4 GB |
-| `x86-64-v3` (AVX2+FMA) | `int4` | 5.9s | **92.6 tok/s** (7.90s) | **7.08 tok/s** | 15.3 GB |
-| `x86-64-v4` (AVX-512) | NVFP4+MXFP8 | 10.5s | **102.7 tok/s** (7.11s) | **7.11 tok/s** | 18.4 GB |
-| `x86-64-v4` (AVX-512) | `int4` | 5.8s | **104.5 tok/s** (6.99s) | **7.33 tok/s** | 15.3 GB |
-| `native` (AVX-512+BF16+VNNI) | NVFP4+MXFP8 | 10.6s | **171.1 tok/s** (4.27s) | **7.16 tok/s** | 18.4 GB |
-| `native` (AVX-512+BF16+VNNI) | `int4` (VNNI) | 5.9s | **204.4 tok/s** (3.58s) | **7.38 tok/s** | 15.3 GB |
-
-- **Serve prefix cache (`SERVE=1`, `native` `int4`, 12 cores):** turn 1 cold (781 prompt
-  tokens) TTFT **4.17s**; turn 2 warm (`reuse 781/842 tok`, 61 new tokens) TTFT **0.71s**
-  (**5.9× faster**), decode **7.76 tok/s**, RSS **15.4 GB**.
-- **Gateway & tokenizer:** verified live through `c/openai_server.py` (auto-detected
-  `inkling2`, thinking off & low); `c/tok.h` 23/23 tokens bit-for-bit identical to HF
-  `AutoTokenizer`.
-
-## Live GPU & partial-offload benchmarks (RTX A6000)
-
-RTX A6000 48 GB (`sm_86`, 768 GB/s, CUDA 12.9) + Ryzen 9 7900 (`OMP_NUM_THREADS=12`),
-`make -C c inkling2 CUDA=1 ARCH=native`, 731-token prompt, `-n 64 -t 0`, default BF16 KV
-and CUDA Graph enabled (full GPU):
+### Full-GPU, loop-aware partial offload & CPU-only (1,396-token prompt, `-n 64 -t 0`)
 
 **Native NVFP4+MXFP8 (`thinkingmachines/Inkling-2-Mini`, zero conversion):**
 
-| Mode / Knob | VRAM | GPU Expert Layers (MoE Passes) | Prefill (731 tok) | Decode (64 tok) | vs CPU Decode |
+| Mode / Knob | VRAM | GPU Expert Layers (MoE Passes) | Prefill (1,396 tok) | Decode (64 tok) | vs CPU Decode |
 |---|---:|---|---:|---:|---:|
-| Full GPU (`INK2_GPU_LAYERS=24`) | 17.96 GB | 24/24 (48/48, 100%) | **1,453.1 tok/s** (0.50s) | **72.51 tok/s** (0.88s) | **10.2×** |
-| `INK2_CUDA_GB=14` / `GPU_LAYERS=20` | 13.76 GB | 20/24 (44/48, 91.7%) | **994.6 tok/s** (0.73s) | **47.01 tok/s** (1.36s) | **6.6×** |
-| `INK2_CUDA_GB=10` (12 GB-class GPU) | 9.74 GB | 13/24 (37/48, 77.1%) | **685.6 tok/s** (1.07s) | **36.76 tok/s** (1.74s) | **5.2×** |
-| Loop core only (`INK2_GPU_LAYERS=12`) | 9.17 GB | 12/24 (36/48, 75.0%) | **656.5 tok/s** (1.11s) | **35.74 tok/s** (1.79s) | **5.0×** |
-| Half loop (`INK2_GPU_LAYERS=6`) | 5.73 GB | 6/24 (18/48, 37.5%) | **374.7 tok/s** (1.95s) | **23.90 tok/s** (2.68s) | **3.4×** |
-| Dense only (`INK2_GPU_LAYERS=0`) | 2.29 GB | 0/24 (0/48, 0%) | **262.1 tok/s** (2.79s) | **17.48 tok/s** (3.66s) | **2.5×** |
-| CPU-only (`INK2_NOCUDA=1`) | 0 GB | — | 171.6 tok/s (4.26s) | 7.09 tok/s (9.03s) | 1.0× |
+| Full GPU (`INK2_GPU_LAYERS=24`) | 16.96 GB | 24/24 (48/48, 100%) | **1,973.3 tok/s** (0.71s) | **97.48 tok/s** (0.66s) | **10.3×** |
+| `INK2_CUDA_GB=14` (16 GB-class GPU) | 13.81 GB | 21/24 (45/48, 93.8%) | **1,336.8 tok/s** (1.04s) | **61.77 tok/s** (1.04s) | **6.5×** |
+| Loop core only (`INK2_GPU_LAYERS=12`) | 8.17 GB | 12/24 (36/48, 75.0%) | **712.6 tok/s** (1.96s) | **41.20 tok/s** (1.55s) | **4.4×** |
+| Dense only (`INK2_GPU_LAYERS=0`) | 1.29 GB | 0/24 (0/48, 0%) | **262.7 tok/s** (5.31s) | **18.49 tok/s** (3.46s) | **2.0×** |
+| CPU-only (`INK2_NOCUDA=1`, 12C) | 0 GB | — (18.1 GB RSS) | 163.0 tok/s (8.57s) | **9.46 tok/s** (6.77s) | 1.0× |
 
 **Per-row `int4` (`Inkling-2-Mini-sabrewing-int4`, fits a 16 GB GPU in full):**
 
-| Mode / Knob | VRAM | GPU Expert Layers (MoE Passes) | Prefill (731 tok) | Decode (64 tok) | vs CPU Decode |
+| Mode / Knob | VRAM | GPU Expert Layers (MoE Passes) | Prefill (1,396 tok) | Decode (64 tok) | vs CPU Decode |
 |---|---:|---|---:|---:|---:|
-| Full GPU (`INK2_GPU_LAYERS=24`) | 14.65 GB | 24/24 (48/48, 100%) | **1,586.5 tok/s** (0.46s) | **75.05 tok/s** (0.85s) | **10.2×** |
-| `INK2_GPU_LAYERS=18` | 11.58 GB | 18/24 (42/48, 87.5%) | **1,098.0 tok/s** (0.67s) | **51.59 tok/s** (1.24s) | **7.0×** |
-| `INK2_CUDA_GB=10` (12 GB-class GPU) | 9.53 GB | 14/24 (38/48, 79.2%) | **940.0 tok/s** (0.78s) | **43.93 tok/s** (1.46s) | **5.9×** |
-| Loop core only (`INK2_GPU_LAYERS=12`) | 8.51 GB | 12/24 (36/48, 75.0%) | **873.3 tok/s** (0.84s) | **42.35 tok/s** (1.51s) | **5.7×** |
-| Half loop (`INK2_GPU_LAYERS=6`) | 5.44 GB | 6/24 (18/48, 37.5%) | **538.4 tok/s** (1.36s) | **27.62 tok/s** (2.32s) | **3.7×** |
-| Dense only (`INK2_GPU_LAYERS=0`) | 2.37 GB | 0/24 (0/48, 0%) | **388.0 tok/s** (1.88s) | **20.10 tok/s** (3.18s) | **2.7×** |
-| CPU-only (`INK2_NOCUDA=1`) | 0 GB | — | 208.0 tok/s (3.51s) | 7.39 tok/s (8.66s) | 1.0× |
+| Full GPU (`INK2_GPU_LAYERS=24`) | 13.69 GB | 24/24 (48/48, 100%) | **1,832.1 tok/s** (0.76s) | **101.29 tok/s** (0.63s) | **10.4×** |
+| Loop core only (`INK2_GPU_LAYERS=12`) | 7.54 GB | 12/24 (36/48, 75.0%) | **920.1 tok/s** (1.52s) | **49.49 tok/s** (1.29s) | **5.1×** |
+| Dense only (`INK2_GPU_LAYERS=0`) | 1.40 GB | 0/24 (0/48, 0%) | **374.4 tok/s** (3.73s) | **21.55 tok/s** (2.97s) | **2.2×** |
+| CPU-only (`INK2_NOCUDA=1`, 12C) | 0 GB | — (15.0 GB RSS) | 201.3 tok/s (6.93s) | **9.74 tok/s** (6.57s) | 1.0× |
 
-- **Serve prefix cache on GPU (`SERVE=1`, NVFP4+MXFP8, full GPU):** turn 1 cold (773 prompt
-  tokens) prefill **0.79s** (TTFT 789 ms); turn 2 warm (`reuse 741/776 tok`, host-RAM KV/conv
-  restore + 35 new tokens) prefill **0.20s** (TTFT **279 ms**, **2.8× faster**), decode
-  **70.7 tok/s**, **0 B extra VRAM** pinned between turns.
+At short context (~12-token prompt, `-n 128 -t 0`), full-GPU single-stream decode reaches
+**107.6 tok/s** (NVFP4+MXFP8) and **112.4 tok/s** (`int4`); at 5,642-token context,
+NVFP4+MXFP8 holds **95.0 tok/s** decode and **1,862 tok/s** prefill.
+
+### Continuous batching (`KV_SLOTS` / `INK2_BATCH_BENCH`, GPU & CPU)
+
+Steady-state batched decode (`INK2_BATCH_BENCH=B`, 12-token prompt, 1 warmup step, `-n 64` GPU / `-n 16` CPU):
+
+| Batch `B` | GPU NVFP4+MXFP8 (agg / stream) | GPU `int4` (agg / stream) | CPU NVFP4+MXFP8 (agg / stream) | CPU `int4` (agg / stream) |
+|---:|---:|---:|---:|---:|
+| 1 | **107.6** / 107.6 tok/s | **112.4** / 112.4 tok/s | **9.87** / 9.87 tok/s | **10.04** / 10.04 tok/s |
+| 2 | **124.0** / 62.0 tok/s | **137.8** / 68.9 tok/s | **14.10** / 7.05 tok/s | **14.81** / 7.41 tok/s |
+| 4 | **153.8** / 38.4 tok/s | **180.5** / 45.1 tok/s | **24.30** / 6.08 tok/s | **26.63** / 6.66 tok/s |
+| 8 | **178.5** / 22.3 tok/s | **214.3** / 26.8 tok/s | **44.51** / 5.56 tok/s | **49.15** / 6.14 tok/s |
+
+On CPU-only (12-core Ryzen 9 7900, 15.0 GB RSS), running 8 concurrent streams reaches
+**49.15 agg tok/s** (**4.9×** single-stream) — well suited for parallel background agent
+loops on ordinary 32–64 GB RAM nodes.
+
+### CPU ISA tier comparison (`ARCH=`, pre-Q8 BF16 dense baseline, 731-tok prompt)
+
+Prior ISA-tier sweep on the same Ryzen 9 7900 (`OMP_NUM_THREADS=12`, BF16 dense weights;
+default dense Q8_0 adds +30–35% decode across all tiers, reaching **9.5–10.0 tok/s** single-stream):
+
+| Build (`ARCH=`) | Checkpoint | Load | Prefill (731 tok) | Decode (64 tok, BF16 dense) | Peak RSS |
+|---|---|---:|---:|---:|---:|
+| `x86-64-v3` (AVX2+FMA) | NVFP4+MXFP8 | 10.6s | **93.8 tok/s** (7.79s) | 6.85 tok/s | 18.4 GB |
+| `x86-64-v3` (AVX2+FMA) | `int4` | 5.9s | **92.6 tok/s** (7.90s) | 7.08 tok/s | 15.3 GB |
+| `x86-64-v4` (AVX-512) | NVFP4+MXFP8 | 10.5s | **102.7 tok/s** (7.11s) | 7.11 tok/s | 18.4 GB |
+| `x86-64-v4` (AVX-512) | `int4` | 5.8s | **104.5 tok/s** (6.99s) | 7.33 tok/s | 15.3 GB |
+| `native` (AVX-512+BF16+VNNI) | NVFP4+MXFP8 | 10.6s | **171.1 tok/s** (4.27s) | 7.16 tok/s | 18.4 GB |
+| `native` (AVX-512+BF16+VNNI) | `int4` (VNNI) | 5.9s | **204.4 tok/s** (3.58s) | 7.38 tok/s | 15.3 GB |
+
+- **Gateway & tokenizer:** verified live through `c/openai_server.py` (auto-detected
+  `inkling2`, thinking off & low, `--kv-slots 4`); `c/tok.h` 23/23 tokens bit-for-bit
+  identical to HF `AutoTokenizer`.
 
 ## Validation
 
@@ -202,17 +229,19 @@ make kernel-check ARCH=native       # quant + VNNI + AVX2/AVX-512 tiled GEMM vs 
 make inkling2-test ARCH=native      # needs torch + transformers from tools/oracle-inkling2-loop-requirements.txt
 make inkling2-container ARCH=native # fabricated NVFP4+MXFP8 -> direct native, --xbits 0, int4, and planar int4-g64 oracles
 
-# CUDA backend validation (requires CUDA toolkit + GPU)
+# CUDA backend & continuous-batching validation
 make inkling2 CUDA=1 ARCH=native
-INK2_CUDA_TEST=1 ./inkling2         # BF16 GEMV/TC + all 5 moe_group_tc formats vs double reference
+INK2_CUDA_TEST=1 ./inkling2         # BF16/Q8_0 GEMV/TC + all 5 moe_group_tc formats + SDPA vs double reference
 INK2_ORACLE_GPU=1 INK2_F32_ACT=1 INK2_F32_KV=1 SNAP=tiny_inkling2_nvfp4 ./inkling2 tiny_inkling2_twin/ref_inkling2.json
+INK2_BATCH_TEST=1 SNAP=tiny_inkling2_nvfp4 ./inkling2 # ragged B=3 batched decode vs serial forward()
 ```
 
 All CPU targets are verified across `ARCH=x86-64-v3`, `ARCH=x86-64-v4`, and `ARCH=native`
 (18/18 `ORACLE PASS` across the 3 tiers, plus ASan+UBSan clean). The `CUDA=1` backend passes
 all 6 tiny-model `transformers` oracles (`42/42` teacher forcing, `24/24` greedy, `+0.00%`
-ppl, `max|diff| ≤ 5.6e-5`) in full-GPU (CUDA Graph active and `INK2_NOGRAPH=1`) and
-partial-offload (`INK2_GPU_LAYERS=6` and `0`) modes on RTX A6000.
+ppl, `max|diff| ≤ 5.6e-5`), `INK2_BATCH_TEST=1` across F32/NVFP4/int4/int4-g64/partial-offload,
+and `compute-sanitizer --tool memcheck` (0 errors) in full-GPU (CUDA Graph active and
+`INK2_NOGRAPH=1`) and partial-offload modes on RTX A6000.
 
 **The f32 oracles (`make inkling2-test`).** `tools/make_tiny_inkling2_loop.py` builds two tiny
 fixtures directly from `transformers`' `Inkling2LoopForCausalLM` (12 layers, loop `3..9 × 3`
@@ -239,12 +268,5 @@ against fresh `transformers` oracles on the matching dequantized weights:
 - **Real-checkpoint perplexity delta:** Per-row int4 and planar `int4-g64` outputs are coherent
   on coding and math prompts, but perplexity vs native NVFP4/MXFP8 has not been formally
   benchmarked yet.
-- **CPU decode optimization:** Prefill is compute-optimized across all three ISA tiers
-  (93–204 tok/s on 12 cores); single-stream decode is memory-bandwidth-bound at ~7.0–7.4 tok/s
-  (with `aproj` 3.9s, `moee` 2.5–3.0s, and `head` 1.4s per 64 tokens) — resident/unembed
-  quantization and decode-side layout optimizations are the next lever.
-- **Continuous batching (`KV_SLOTS`) on GPU:** single-stream full-GPU and partial-layer
-  offload are implemented in `backend_cuda_ink2.{h,cu}`; multi-request batched decode
-  (`KV_SLOTS` / `BATCH=N`) is not yet wired for `inkling2`.
 - **Not implemented:** vision encoder (`model.visual.*`), MTP drafter (`mtp.*`), and `response_format`
   GBNF grammar framing in serve mode.

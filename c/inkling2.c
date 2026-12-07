@@ -1764,61 +1764,15 @@ static void ink2_kv_commit(LState *st, const float *k, const float *vv,
     }
 }
 
-static void attention(const Model *m, const Layer *L, LState *st, int li,
-                      const float *xq, const float *xk, const float *xv,
-                      int S, int pos0, float *out) {
+static void attention_sdpa_and_commit(const Model *m, const Layer *L, LState *st, int li,
+                                      const float *q, const float *k, const float *vv,
+                                      const float *rr, const float *gt, const float *sk,
+                                      const uint16_t *k_bf16, const uint16_t *v_bf16,
+                                      int S, int pos0, float *ctx) {
     const Cfg *c = &m->c;
-    const int D = c->D, H = L_HEADS(c, li), KV = L_KV(c, li), hd = L_HD(c, li), ext = L_EXT(c, li);
+    const int H = L_HEADS(c, li), KV = L_KV(c, li), hd = L_HD(c, li), ext = L_EXT(c, li);
     const int local = c->local[li], dr = c->d_rel, qdim = H * hd, kvdim = KV * hd, group = H / KV;
-    float q_stk[4096], k_stk[2048], v_stk[2048], r_stk[1024], g_stk[4096], sk_stk[128], ctx_stk[4096];
-    float *q   = (S == 1 && qdim <= 4096)   ? q_stk   : falloc((int64_t)S * qdim);
-    float *k   = (S == 1 && kvdim <= 2048)  ? k_stk   : falloc((int64_t)S * kvdim);
-    float *vv  = (S == 1 && kvdim <= 2048)  ? v_stk   : falloc((int64_t)S * kvdim);
-    float *rr  = (S == 1 && H * dr <= 1024) ? r_stk   : falloc((int64_t)S * H * dr);
-    float *gt  = (S == 1 && qdim <= 4096)   ? g_stk   : falloc((int64_t)S * qdim);
-    float *sk  = (S == 1 && H <= 128)       ? sk_stk  : falloc((int64_t)S * H);
-    float *ctx = (S == 1 && qdim <= 4096)   ? ctx_stk : falloc((int64_t)S * qdim);
-
-    double t_p0 = g_prof ? now_s() : 0.0;
-    ink2_attn_proj6(L, D, qdim, kvdim, H, dr, xq, xk, xv, S, q, k, vv, rr, gt, sk);
-    if (g_prof) g_t_aproj += now_s() - t_p0;
-
-    double t_c0 = g_prof ? now_s() : 0.0;
-    if (local) {
-        sconv_static(k,  S, kvdim, L->k_cw, st->cs[0], c->conv_k);
-        sconv_static(vv, S, kvdim, L->v_cw, st->cs[1], c->conv_k);
-    } else {
-        sconv_dynamic(k,  xk, S, kvdim, hd, L->k_st, L->k_wp, st->cs[0], c->conv_k, D);
-        sconv_dynamic(vv, xv, S, kvdim, hd, L->v_st, L->v_wp, st->cs[1], c->conv_k, D);
-    }
-    if (g_prof) g_t_conv += now_s() - t_c0;
-
-    double t_s0 = g_prof ? now_s() : 0.0;
-    #pragma omp parallel for schedule(static) if (S >= 4)
-    for (int s = 0; s < S; s++) {
-        for (int h = 0; h < H; h++) {
-            l2clip_row(q  + (int64_t)s * qdim + h * hd, L->q_clip + (int64_t)h * hd, hd, c->qk_clip);
-            l2clip_row(rr + (int64_t)s * H * dr + h * dr, L->r_clip + (int64_t)h * dr, dr, c->rel_clip);
-        }
-        for (int h = 0; h < KV; h++) {
-            l2clip_row(k  + (int64_t)s * kvdim + h * hd, NULL, hd, c->qk_clip);
-            unorm_row(vv  + (int64_t)s * kvdim + h * hd, vv + (int64_t)s * kvdim + h * hd, hd, c->eps);
-        }
-    }
-
     const int kv_bf16 = st->kv_bf16;
-    uint16_t kb_stk[2048], vb_stk[2048];
-    uint16_t *k_bf16 = NULL, *v_bf16 = NULL;
-    if (kv_bf16) {
-        k_bf16 = (S == 1 && kvdim <= 2048) ? kb_stk : u16alloc((int64_t)S * kvdim);
-        v_bf16 = (S == 1 && kvdim <= 2048) ? vb_stk : u16alloc((int64_t)S * kvdim);
-        #pragma omp parallel for schedule(static) if (S >= 4)
-        for (int s = 0; s < S; s++) {
-            moe_f32_to_bf16_vec(k_bf16 + (int64_t)s * kvdim, k  + (int64_t)s * kvdim, kvdim);
-            moe_f32_to_bf16_vec(v_bf16 + (int64_t)s * kvdim, vv + (int64_t)s * kvdim, kvdim);
-        }
-    }
-
     const int stride = st->cap;
     const float scale = (float)(1.0 / sqrt((double)hd));
     const int max_n = local ? c->window : (pos0 + S);
@@ -2261,6 +2215,91 @@ static void attention(const Model *m, const Layer *L, LState *st, int li,
     }
 
     ink2_kv_commit(st, k, vv, k_bf16, v_bf16, S, pos0, local, KV, hd, kvdim);
+}
+
+static void attention(const Model *m, const Layer *L, LState *st, int li,
+                      const float *xq, const float *xk, const float *xv,
+                      int S, int pos0, float *out,
+                      State *const *states_arr, int v_sl, const int *pos_arr) {
+    const Cfg *c = &m->c;
+    const int D = c->D, H = L_HEADS(c, li), KV = L_KV(c, li), hd = L_HD(c, li);
+    const int local = c->local[li], dr = c->d_rel, qdim = H * hd, kvdim = KV * hd;
+    float q_stk[4096], k_stk[2048], v_stk[2048], r_stk[1024], g_stk[4096], sk_stk[128], ctx_stk[4096];
+    float *q   = (S == 1 && qdim <= 4096)   ? q_stk   : falloc((int64_t)S * qdim);
+    float *k   = (S == 1 && kvdim <= 2048)  ? k_stk   : falloc((int64_t)S * kvdim);
+    float *vv  = (S == 1 && kvdim <= 2048)  ? v_stk   : falloc((int64_t)S * kvdim);
+    float *rr  = (S == 1 && H * dr <= 1024) ? r_stk   : falloc((int64_t)S * H * dr);
+    float *gt  = (S == 1 && qdim <= 4096)   ? g_stk   : falloc((int64_t)S * qdim);
+    float *sk  = (S == 1 && H <= 128)       ? sk_stk  : falloc((int64_t)S * H);
+    float *ctx = (S == 1 && qdim <= 4096)   ? ctx_stk : falloc((int64_t)S * qdim);
+
+    double t_p0 = g_prof ? now_s() : 0.0;
+    ink2_attn_proj6(L, D, qdim, kvdim, H, dr, xq, xk, xv, S, q, k, vv, rr, gt, sk);
+    if (g_prof) g_t_aproj += now_s() - t_p0;
+
+    double t_c0 = g_prof ? now_s() : 0.0;
+    if (states_arr) {
+        if (local) {
+            for (int b = 0; b < S; b++) {
+                LState *stb = &states_arr[b]->l[v_sl];
+                sconv_static(k  + (int64_t)b * kvdim, 1, kvdim, L->k_cw, stb->cs[0], c->conv_k);
+                sconv_static(vv + (int64_t)b * kvdim, 1, kvdim, L->v_cw, stb->cs[1], c->conv_k);
+            }
+        } else {
+            for (int b = 0; b < S; b++) {
+                LState *stb = &states_arr[b]->l[v_sl];
+                sconv_dynamic(k  + (int64_t)b * kvdim, xk + (int64_t)b * D, 1, kvdim, hd, L->k_st, L->k_wp, stb->cs[0], c->conv_k, D);
+                sconv_dynamic(vv + (int64_t)b * kvdim, xv + (int64_t)b * D, 1, kvdim, hd, L->v_st, L->v_wp, stb->cs[1], c->conv_k, D);
+            }
+        }
+    } else if (local) {
+        sconv_static(k,  S, kvdim, L->k_cw, st->cs[0], c->conv_k);
+        sconv_static(vv, S, kvdim, L->v_cw, st->cs[1], c->conv_k);
+    } else {
+        sconv_dynamic(k,  xk, S, kvdim, hd, L->k_st, L->k_wp, st->cs[0], c->conv_k, D);
+        sconv_dynamic(vv, xv, S, kvdim, hd, L->v_st, L->v_wp, st->cs[1], c->conv_k, D);
+    }
+    if (g_prof) g_t_conv += now_s() - t_c0;
+
+    double t_s0 = g_prof ? now_s() : 0.0;
+    #pragma omp parallel for schedule(static) if (S >= 4)
+    for (int s = 0; s < S; s++) {
+        for (int h = 0; h < H; h++) {
+            l2clip_row(q  + (int64_t)s * qdim + h * hd, L->q_clip + (int64_t)h * hd, hd, c->qk_clip);
+            l2clip_row(rr + (int64_t)s * H * dr + h * dr, L->r_clip + (int64_t)h * dr, dr, c->rel_clip);
+        }
+        for (int h = 0; h < KV; h++) {
+            l2clip_row(k  + (int64_t)s * kvdim + h * hd, NULL, hd, c->qk_clip);
+            unorm_row(vv  + (int64_t)s * kvdim + h * hd, vv + (int64_t)s * kvdim + h * hd, hd, c->eps);
+        }
+    }
+
+    const int kv_bf16 = states_arr ? states_arr[0]->l[v_sl].kv_bf16 : st->kv_bf16;
+    uint16_t kb_stk[2048], vb_stk[2048];
+    uint16_t *k_bf16 = NULL, *v_bf16 = NULL;
+    if (kv_bf16) {
+        k_bf16 = (S == 1 && kvdim <= 2048) ? kb_stk : u16alloc((int64_t)S * kvdim);
+        v_bf16 = (S == 1 && kvdim <= 2048) ? vb_stk : u16alloc((int64_t)S * kvdim);
+        #pragma omp parallel for schedule(static) if (S >= 4)
+        for (int s = 0; s < S; s++) {
+            moe_f32_to_bf16_vec(k_bf16 + (int64_t)s * kvdim, k  + (int64_t)s * kvdim, kvdim);
+            moe_f32_to_bf16_vec(v_bf16 + (int64_t)s * kvdim, vv + (int64_t)s * kvdim, kvdim);
+        }
+    }
+
+    if (states_arr) {
+        for (int b = 0; b < S; b++) {
+            LState *stb = &states_arr[b]->l[v_sl];
+            attention_sdpa_and_commit(m, L, stb, li,
+                                      q + (int64_t)b * qdim, k + (int64_t)b * kvdim, vv + (int64_t)b * kvdim,
+                                      rr + (int64_t)b * H * dr, gt + (int64_t)b * qdim, sk + (int64_t)b * H,
+                                      k_bf16 ? k_bf16 + (int64_t)b * kvdim : NULL,
+                                      v_bf16 ? v_bf16 + (int64_t)b * kvdim : NULL,
+                                      1, pos_arr[b], ctx + (int64_t)b * qdim);
+        }
+    } else {
+        attention_sdpa_and_commit(m, L, st, li, q, k, vv, rr, gt, sk, k_bf16, v_bf16, S, pos0, ctx);
+    }
     if (g_prof) g_t_sdpa += now_s() - t_s0;
     double t_p1 = g_prof ? now_s() : 0.0;
     mmw(out, ctx, L->o, S, qdim, D);
@@ -2792,13 +2831,15 @@ static void moe_forward(const Model *m, const Layer *L, int layer, const float *
 }
 
 static void run_layer(const Model *m, State *s, int i, int v, float *x, int S, int pos0,
-                      float **blocks, int *Bp, int maxb, float *const *msg, Scratch *w) {
+                      float **blocks, int *Bp, int maxb, float *const *msg, Scratch *w,
+                      State *const *states_arr, const int *pos_arr) {
     const Cfg *c = &m->c;
     const int D = c->D, blk = c->res_block;
     const int64_t SD = (int64_t)S * D;
     const Layer *L = &m->L[i];
     const int local = c->local[i];
     int B = *Bp;
+    LState *st_single = s ? &s->l[v] : NULL;
 
     double t0 = g_prof ? now_s() : 0.0;
     const float *iq = x, *ik = x, *iv = x;
@@ -2824,7 +2865,7 @@ static void run_layer(const Model *m, State *s, int i, int v, float *x, int S, i
 
     if (local && !msg) {
         for (int t = 0; t < S; t++) rmsnorm_row(w->nq + (int64_t)t * D, iq + (int64_t)t * D, L->in_ln, D, c->eps);
-        attention(m, L, &s->l[v], i, w->nq, w->nq, w->nq, S, pos0, w->a);
+        attention(m, L, st_single, i, w->nq, w->nq, w->nq, S, pos0, w->a, states_arr, v, pos_arr);
     } else {
         const float *gq = local ? L->in_ln : L->qin_ln;
         const float *gk = local ? L->in_ln : L->kin_ln;
@@ -2834,11 +2875,16 @@ static void run_layer(const Model *m, State *s, int i, int v, float *x, int S, i
             rmsnorm_row(w->nk + (int64_t)t * D, ik + (int64_t)t * D, gk, D, c->eps);
             rmsnorm_row(w->nv + (int64_t)t * D, iv + (int64_t)t * D, gv, D, c->eps);
         }
-        attention(m, L, &s->l[v], i, w->nq, w->nk, w->nv, S, pos0, w->a);
+        attention(m, L, st_single, i, w->nq, w->nk, w->nv, S, pos0, w->a, states_arr, v, pos_arr);
     }
 
     double tc = g_prof ? now_s() : 0.0;
-    sconv_static(w->a, S, D, L->a_cw, s->l[v].cs[2], c->conv_k);
+    if (states_arr) {
+        for (int b = 0; b < S; b++)
+            sconv_static(w->a + (int64_t)b * D, 1, D, L->a_cw, states_arr[b]->l[v].cs[2], c->conv_k);
+    } else {
+        sconv_static(w->a, S, D, L->a_cw, s->l[v].cs[2], c->conv_k);
+    }
     if (g_prof) g_t_conv += now_s() - tc;
 
     if (i % blk == 0) {
@@ -2865,7 +2911,12 @@ static void run_layer(const Model *m, State *s, int i, int v, float *x, int S, i
     moe_forward(m, L, i, w->nq, S, mo, w);
 
     double tc2 = g_prof ? now_s() : 0.0;
-    sconv_static(mo, S, D, L->m_cw, s->l[v].cs[3], c->conv_k);
+    if (states_arr) {
+        for (int b = 0; b < S; b++)
+            sconv_static(mo + (int64_t)b * D, 1, D, L->m_cw, states_arr[b]->l[v].cs[3], c->conv_k);
+    } else {
+        sconv_static(mo, S, D, L->m_cw, s->l[v].cs[3], c->conv_k);
+    }
     if (g_prof) g_t_conv += now_s() - tc2;
 
     for (int64_t j = 0; j < SD; j++) x[j] = w->res[j] + mo[j];
@@ -2905,12 +2956,18 @@ static void ink2_cpu_moe_cb(void *ctx, int layer, const float *x_host, int S, fl
 }
 #endif
 
-/* S tokens at positions pos0..; logits [S, unpad_vocab] if logits_all, else last row only. */
-static void forward(const Model *m, State *s, const int *ids, int S, int pos0, float *logits, int logits_all) {
+/* Unified single-sequence (states_arr==NULL) and batched S=1 decode (states_arr!=NULL) forward pass. */
+static void forward_impl(const Model *m, State *s, State *const *states_arr,
+                         const int *ids, int S, int pos0, const int *pos_arr,
+                         float *logits, int logits_all) {
     const Cfg *c = &m->c;
     const int D = c->D, L = c->n_layers, blk = c->res_block, V = c->unpad_vocab;
     const int64_t SD = (int64_t)S * D;
-    state_reserve(m, s, pos0 + S);
+    if (states_arr) {
+        for (int b = 0; b < S; b++) state_reserve(m, states_arr[b], pos_arr[b] + 1);
+    } else {
+        state_reserve(m, s, pos0 + S);
+    }
 
     float *x = falloc(SD), *erow = falloc(D);
     for (int t = 0; t < S; t++) {
@@ -2923,17 +2980,33 @@ static void forward(const Model *m, State *s, const int *ids, int S, int pos0, f
     free(erow);
 
 #ifdef COLI_CUDA
-    if (m->gm.active && !g_exact && s->gs.l) {
+    if (m->gm.active && !g_exact && (states_arr ? states_arr[0]->gs.l : s->gs.l)) {
         Ink2CpuMoeCtx cb = { m };
         Ink2CudaProf cprof;
         memset(&cprof, 0, sizeof(cprof));
-        int rc = ink2_cuda_forward(&m->gm, &s->gs, x, S, pos0, logits, logits_all,
+        int rc;
+        if (states_arr) {
+            Ink2CudaState *gs_arr_stk[32];
+            Ink2CudaState **gs_arr = S <= 32 ? gs_arr_stk : malloc((size_t)S * sizeof(Ink2CudaState *));
+            for (int b = 0; b < S; b++) gs_arr[b] = &states_arr[b]->gs;
+            rc = ink2_cuda_forward_batch(&m->gm, gs_arr, x, pos_arr, S, logits,
+                                         g_f32_act,
+                                         m->gm.n_exp_gpu < L ? ink2_cpu_moe_cb : NULL,
+                                         &cb, g_prof ? &cprof : NULL);
+            if (gs_arr != gs_arr_stk) free(gs_arr);
+            if (rc == 0) {
+                for (int b = 0; b < S; b++)
+                    if (pos_arr[b] + 1 > states_arr[b]->len) states_arr[b]->len = pos_arr[b] + 1;
+            }
+        } else {
+            rc = ink2_cuda_forward(&m->gm, &s->gs, x, S, pos0, logits, logits_all,
                                    g_f32_act,
                                    m->gm.n_exp_gpu < L ? ink2_cpu_moe_cb : NULL,
                                    &cb, g_prof ? &cprof : NULL);
+            if (rc == 0 && pos0 + S > s->len) s->len = pos0 + S;
+        }
         free(x);
         if (rc != 0) { fprintf(stderr, "[inkling2] CUDA forward failed\n"); exit(1); }
-        if (pos0 + S > s->len) s->len = pos0 + S;
         if (g_prof) {
             g_t_res += cprof.res; g_t_lgate += cprof.lgate; g_t_aproj += cprof.aproj;
             g_t_sdpa += cprof.sdpa; g_t_conv += cprof.conv; g_t_moer += cprof.moer;
@@ -2952,7 +3025,7 @@ static void forward(const Model *m, State *s, const int *ids, int S, int pos0, f
                   (S > 1 && S <= 1024 && !g_exact) ? falloc((int64_t)S * c->K * D) : NULL, NULL, 0, NULL, NULL, NULL, NULL };
     int B = 0;
 
-    for (int i = 0; i < ls; i++) run_layer(m, s, i, i, x, S, pos0, blocks, &B, maxb, NULL, &w);
+    for (int i = 0; i < ls; i++) run_layer(m, s, i, i, x, S, pos0, blocks, &B, maxb, NULL, &w, states_arr, pos_arr);
     if (loop) {
         float *pre = falloc(SD), *xprev = falloc(SD);
         float *mbuf[4] = { falloc(SD), falloc(SD), falloc(SD), falloc(SD) };
@@ -2978,16 +3051,21 @@ static void forward(const Model *m, State *s, const int *ids, int S, int pos0, f
                     attn_res(c, m->loopq + (int64_t)(i - ls) * 4 * D, 4, prevb, nprev, xprev, S, mbuf);
                     if (g_prof) g_t_res += now_s() - tr;
                 }
-                run_layer(m, s, i, sl_of(c, p, i), x, S, pos0, blocks, &B, maxb, p > 0 ? mbuf : NULL, &w);
+                run_layer(m, s, i, sl_of(c, p, i), x, S, pos0, blocks, &B, maxb, p > 0 ? mbuf : NULL, &w, states_arr, pos_arr);
             }
         }
         for (int b = 0; b < nprev; b++) free(prevb[b]);
         free(pre); free(xprev);
         for (int j = 0; j < 4; j++) free(mbuf[j]);
     }
-    for (int i = le; i < L; i++) run_layer(m, s, i, i, x, S, pos0, blocks, &B, maxb, NULL, &w);
+    for (int i = le; i < L; i++) run_layer(m, s, i, i, x, S, pos0, blocks, &B, maxb, NULL, &w, states_arr, pos_arr);
 
-    if (pos0 + S > s->len) s->len = pos0 + S;
+    if (states_arr) {
+        for (int b = 0; b < S; b++)
+            if (pos_arr[b] + 1 > states_arr[b]->len) states_arr[b]->len = pos_arr[b] + 1;
+    } else if (pos0 + S > s->len) {
+        s->len = pos0 + S;
+    }
 
     if (logits) {
         float *outs[1] = { w.hq };
@@ -3010,6 +3088,20 @@ static void forward(const Model *m, State *s, const int *ids, int S, int pos0, f
     for (int b = 0; b < B; b++) free(blocks[b]);
     free(blocks); free(prevb); free(x);
     free(w.hq); free(w.hk); free(w.hv); free(w.nq); free(w.nk); free(w.nv); free(w.a); free(w.res); free(w.moe_y); free(w.moe_tbuf); free(w.moe_xh); free(w.moe_xi); free(w.moe_xsc); free(w.moe_xsum);
+}
+
+/* S tokens at positions pos0..; logits [S, unpad_vocab] if logits_all, else last row only. */
+static void forward(const Model *m, State *s, const int *ids, int S, int pos0, float *logits, int logits_all) {
+    forward_impl(m, s, NULL, ids, S, pos0, NULL, logits, logits_all);
+}
+
+/* B independent decode tokens (1 per slot); logits [B, unpad_vocab]. */
+static void forward_batch(const Model *m, State *const *states_arr, const int *ids, const int *pos_arr, int B, float *logits) {
+    if (B == 1) {
+        forward_impl(m, states_arr[0], NULL, ids, 1, pos_arr[0], NULL, logits, 0);
+        return;
+    }
+    forward_impl(m, NULL, states_arr, ids, B, 0, pos_arr, logits, 1);
 }
 
 /* ---------- oracle ---------- */
@@ -3221,6 +3313,346 @@ static void serve_one(const Model *m, Tok *T, PrefixCache *pc, SReq *q) {
     }
 }
 
+/* ---------- continuous batching (KV_SLOTS > 1) ----------
+ * Up to KV_SLOTS requests stay in flight simultaneously. Prefill is chunked
+ * (INK2_PREFILL_CHUNK) so a newly arrived long prompt interleaves with active
+ * decoders, and every decode step runs ALL active decoding slots together
+ * through forward_batch (reading dense + MoE weights once per batch, with
+ * per-slot KV/conv state and CUDA Graph capture on GPU).
+ *
+ * Prefix reuse is exact-prefix only (sconv + SWA ring buffers cannot rewind):
+ *   1. Own-slot persistent State if hist_len < np && hist[0..hist_len) == ids[0..hist_len).
+ *   2. Shared PrefixCache (PC_SYS / PC_PROMPT in host RAM) if it matches strictly longer.
+ * Invariant: s->hist_len == s->st.len (tokens append to hist ONLY when fed to forward). */
+typedef struct {
+    int used;
+    char id[64];
+    State st;
+    int st_ready;
+    int *hist;
+    int hist_len, hist_cap;
+    int *ids;
+    int np, np_done, reuse, sys_end;
+    int gen, max_tok, cur, limited;
+    float temp, top_p;
+    uint64_t rng;
+    double t0, t_pf;
+} Ink2Slot;
+
+static void ink2_slot_ensure_hist(Ink2Slot *s, int need) {
+    if (need <= s->hist_cap) return;
+    int nc = s->hist_cap ? s->hist_cap : 256;
+    while (nc < need) nc *= 2;
+    int *nh = realloc(s->hist, (size_t)nc * sizeof(int));
+    if (!nh) { fprintf(stderr, "OOM slot hist\n"); exit(1); }
+    s->hist = nh;
+    s->hist_cap = nc;
+}
+
+static void ink2_slot_done(const Model *m, Ink2Slot *s) {
+    (void)m;
+    double t_end = now_s(), dt = t_end - s->t0, t_dec = t_end - (s->t0 + s->t_pf);
+    moe_serve_emit_done(s->id, s->gen, dt, 100.0, rss_gb(), s->np, s->limited);
+    fprintf(stderr, "[inkling2] %s: reuse %d/%d tok, prefill %d in %.2fs, gen %d in %.2fs (%.2f tok/s), rss %.1f GB\n",
+            s->id, s->reuse, s->np, s->np - s->reuse, s->t_pf, s->gen, t_dec > 0 ? t_dec : 0.0,
+            s->gen > 0 && t_dec > 0 ? s->gen / t_dec : 0.0, rss_gb());
+    free(s->ids); s->ids = NULL;
+    s->used = 0;
+}
+
+static void ink2_slot_emit(const Model *m, Tok *T, Ink2Slot *s, int tk) {
+    char buf[512];
+    int bl = tok_decode(T, &tk, 1, buf, sizeof(buf) - 1);
+    moe_serve_emit_data(s->id, buf, bl);
+    s->gen++;
+    s->cur = tk;
+    if (s->gen >= s->max_tok) {
+        s->limited = 1;
+        ink2_slot_done(m, s);
+    }
+}
+
+static void ink2_slot_finish_prefill(const Model *m, Tok *T, PrefixCache *pc, Ink2Slot *s, const float *lg) {
+    const Cfg *c = &m->c;
+    const int V = c->unpad_vocab;
+    s->t_pf = now_s() - s->t0;
+    if (pc->enabled && s->reuse < s->np)
+        pc_slot_save(m, &pc->s[PC_PROMPT], &s->st, s->ids, s->np, lg);
+    free(s->ids); s->ids = NULL;
+    if (s->max_tok <= 0) { ink2_slot_done(m, s); return; }
+    g_rng = s->rng;
+    int tk = s->temp > 0 ? sample_logits(lg, V, s->temp, s->top_p) : moe_argmax(lg, V);
+    s->rng = g_rng;
+    if (moe_is_eos(c->eos, c->n_eos, tk)) { s->limited = 0; ink2_slot_done(m, s); return; }
+    ink2_slot_emit(m, T, s, tk);
+}
+
+static void ink2_slot_admit(const Model *m, Tok *T, PrefixCache *pc, Ink2Slot *s, SReq *q, uint64_t seq, float *lg_tmp) {
+    const Cfg *c = &m->c;
+    const int V = c->unpad_vocab;
+    int cap = q->plen + 16, *ids = malloc((size_t)cap * sizeof(int));
+    if (!ids) { fprintf(stderr, "OOM ids\n"); exit(1); }
+    int np = tok_encode(T, q->payload, q->plen, ids, cap);
+    const char *bad = np <= 0 ? "empty prompt" : serve_fit(np, &q->max_tok, c->ctx_max);
+    if (bad) { printf("ERROR %s %s\n", q->id, bad); fflush(stdout); free(ids); return; }
+
+    snprintf(s->id, sizeof(s->id), "%s", q->id);
+    s->used = 1; s->ids = ids; s->np = np; s->np_done = 0; s->reuse = 0;
+    s->gen = 0; s->max_tok = q->max_tok; s->limited = 1;
+    s->temp = q->temp; s->top_p = q->top_p;
+    s->t0 = now_s(); s->t_pf = 0.0;
+    s->rng = g_rng ^ (0x9E3779B97F4A7C15ull * (seq + 1));
+
+    s->sys_end = 0;
+    if (pc->enabled && pc->user_tok >= 0) {
+        for (int k = 0; k < np; k++) if (ids[k] == pc->user_tok) { s->sys_end = k; break; }
+    }
+
+    int own_ok = (pc->enabled && s->st_ready && s->hist_len > 0 && s->hist_len < np &&
+                  s->st.len == s->hist_len &&
+                  memcmp(s->hist, ids, (size_t)s->hist_len * sizeof(int)) == 0);
+    int own_len = own_ok ? s->hist_len : 0;
+    int best_pc = pc_match(pc, ids, np);
+    int pc_len = best_pc >= 0 ? pc->s[best_pc].len : 0;
+
+    if (pc_len > own_len) {
+        if (s->st_ready) state_free(m, &s->st);
+        state_clone(m, &s->st, &pc->s[best_pc].st);
+        s->st_ready = 1;
+        s->reuse = pc_len;
+        s->np_done = pc_len;
+        ink2_slot_ensure_hist(s, np + q->max_tok);
+        memcpy(s->hist, ids, (size_t)pc_len * sizeof(int));
+        s->hist_len = pc_len;
+        if (pc_len == np) {
+            memcpy(lg_tmp, pc->s[best_pc].lg, (size_t)V * sizeof(float));
+            ink2_slot_finish_prefill(m, T, pc, s, lg_tmp);
+        }
+    } else if (own_len > 0) {
+        s->reuse = own_len;
+        s->np_done = own_len;
+        ink2_slot_ensure_hist(s, np + q->max_tok);
+    } else {
+        if (s->st_ready) state_free(m, &s->st);
+        state_init(m, &s->st);
+        s->st_ready = 1;
+        s->reuse = 0;
+        s->np_done = 0;
+        ink2_slot_ensure_hist(s, np + q->max_tok);
+        s->hist_len = 0;
+    }
+}
+
+static void ink2_slot_prefill_step(const Model *m, Tok *T, PrefixCache *pc, Ink2Slot *s, int budget, float *lg_tmp) {
+    int target = s->np;
+    int save_sys = (pc->enabled && s->sys_end >= 32 && s->sys_end < s->np && s->np_done < s->sys_end);
+    if (save_sys && s->np_done + budget >= s->sys_end) target = s->sys_end;
+    int n = target - s->np_done;
+    if (n > budget) n = budget;
+    int need_lg = (s->np_done + n == s->np) || (save_sys && s->np_done + n == s->sys_end);
+    forward(m, &s->st, s->ids + s->np_done, n, s->np_done, need_lg ? lg_tmp : NULL, 0);
+    memcpy(s->hist + s->np_done, s->ids + s->np_done, (size_t)n * sizeof(int));
+    s->np_done += n;
+    s->hist_len = s->np_done;
+    if (save_sys && s->np_done == s->sys_end) {
+        pc_slot_save(m, &pc->s[PC_SYS], &s->st, s->ids, s->sys_end, lg_tmp);
+    }
+    if (s->np_done < s->np) return;
+    ink2_slot_finish_prefill(m, T, pc, s, lg_tmp);
+}
+
+static void serve_loop_batched(const Model *m, Tok *T, PrefixCache *pc, int nslots) {
+    const Cfg *c = &m->c;
+    const int V = c->unpad_vocab;
+    Ink2Slot *S = calloc((size_t)nslots, sizeof(Ink2Slot));
+    float *lg = falloc((int64_t)nslots * V);
+    State **st_arr = malloc((size_t)nslots * sizeof(State *));
+    int *ids = malloc((size_t)nslots * sizeof(int));
+    int *pos = malloc((size_t)nslots * sizeof(int));
+    int *of  = malloc((size_t)nslots * sizeof(int));
+    if (!S || !st_arr || !ids || !pos || !of) { fprintf(stderr, "OOM batched serve\n"); exit(1); }
+    uint64_t seq = 0;
+    int default_chunk = 128;
+#ifdef COLI_CUDA
+    if (m->gm.active && !g_exact) default_chunk = 512;
+#endif
+    int pchunk = getenv("INK2_PREFILL_CHUNK") ? atoi(getenv("INK2_PREFILL_CHUNK")) : default_chunk;
+    if (pchunk < 1) pchunk = 1;
+
+    fprintf(stderr, "[inkling2] serve: continuous batching (KV_SLOTS=%d, prefill_chunk=%d, prefix_cache=%s)\n",
+            nslots, pchunk, pc->enabled ? "on" : "off");
+    setvbuf(stdin, NULL, _IONBF, 0);
+    fputs("\x01\x01READY\x01\x01\n", stdout);
+    printf("STAT 0 0.0 0.0 %.2f 0 0\n", rss_gb());
+    fflush(stdout);
+
+    for (;;) {
+        int nact = 0;
+        for (int i = 0; i < nslots; i++) nact += S[i].used;
+        if (!nact && !g_qn) {
+            if (serve_read_cmd(NULL) < 0) break;
+        }
+        while (stdin_readable()) {
+            if (serve_read_cmd(NULL) < 0) goto drain;
+        }
+        for (int qi = 0; qi < g_qn; ) {
+            SReq *qp = &g_q[qi];
+            int f = -1;
+            if (qp->slot >= 0 && qp->slot < nslots) f = S[qp->slot].used ? -1 : qp->slot;
+            else for (int i = 0; i < nslots; i++) if (!S[i].used) { f = i; break; }
+            if (f < 0) { qi++; continue; }
+            SReq q = *qp;
+            memmove(g_q + qi, g_q + qi + 1, (size_t)(--g_qn - qi) * sizeof(SReq));
+            if (serve_take_cancel(q.id)) {
+                moe_serve_emit_done(q.id, 0, 0.0, 100.0, rss_gb(), 0, 0);
+            } else {
+                ink2_slot_admit(m, T, pc, &S[f], &q, seq++, lg);
+            }
+            free(q.payload);
+        }
+        /* Advance ONE prefilling slot by a chunk so active decoders stay responsive. */
+        for (int i = 0; i < nslots; i++) {
+            if (!S[i].used || !S[i].ids) continue;
+            if (serve_take_cancel(S[i].id)) { S[i].limited = 0; ink2_slot_done(m, &S[i]); }
+            else ink2_slot_prefill_step(m, T, pc, &S[i], pchunk, lg);
+            break;
+        }
+        /* Collect all decoding slots for one batched step. */
+        int B = 0;
+        for (int i = 0; i < nslots; i++) {
+            if (!S[i].used || S[i].ids) continue;
+            if (serve_take_cancel(S[i].id)) { S[i].limited = 0; ink2_slot_done(m, &S[i]); continue; }
+            st_arr[B] = &S[i].st;
+            ids[B] = S[i].cur;
+            pos[B] = S[i].st.len;
+            of[B] = i;
+            B++;
+        }
+        if (!B) continue;
+        forward_batch(m, st_arr, ids, pos, B, lg);
+        for (int b = 0; b < B; b++) {
+            Ink2Slot *s = &S[of[b]];
+            ink2_slot_ensure_hist(s, s->hist_len + 1);
+            s->hist[s->hist_len++] = ids[b];
+        }
+        for (int b = 0; b < B; b++) {
+            Ink2Slot *s = &S[of[b]];
+            if (serve_take_cancel(s->id)) { s->limited = 0; ink2_slot_done(m, s); continue; }
+            g_rng = s->rng;
+            int tk = s->temp > 0 ? sample_logits(lg + (int64_t)b * V, V, s->temp, s->top_p)
+                                 : moe_argmax(lg + (int64_t)b * V, V);
+            s->rng = g_rng;
+            if (moe_is_eos(c->eos, c->n_eos, tk)) { s->limited = 0; ink2_slot_done(m, s); continue; }
+            ink2_slot_emit(m, T, s, tk);
+        }
+    }
+drain:
+    for (int i = 0; i < nslots; i++) {
+        if (S[i].st_ready) state_free(m, &S[i].st);
+        free(S[i].hist); free(S[i].ids);
+    }
+    free(S); free(lg); free(st_arr); free(ids); free(pos); free(of);
+}
+
+static int run_batch_test(const Model *m) {
+    const Cfg *c = &m->c;
+    const int V = c->unpad_vocab;
+    const int B = 3, steps = 8;
+    const int plen[3] = { 5, 9, 13 };
+    int ptoks[3][13];
+    for (int b = 0; b < B; b++)
+        for (int j = 0; j < plen[b]; j++)
+            ptoks[b][j] = (1 + b * 37 + j * 13) % (V > 16 ? V : 16);
+
+    State ss[3], sb[3];
+    float *lgs[3], *lgb = falloc((int64_t)B * V);
+    int cur_s[3], cur_b[3];
+    for (int b = 0; b < B; b++) {
+        state_init(m, &ss[b]);
+        state_init(m, &sb[b]);
+        lgs[b] = falloc(V);
+        forward(m, &ss[b], ptoks[b], plen[b], 0, lgs[b], 0);
+        forward(m, &sb[b], ptoks[b], plen[b], 0, lgb + (int64_t)b * V, 0);
+        cur_s[b] = moe_argmax(lgs[b], V);
+        cur_b[b] = moe_argmax(lgb + (int64_t)b * V, V);
+    }
+
+    float max_diff = 0.f;
+    int mismatch = 0;
+    for (int t = 0; t < steps; t++) {
+        State *st_arr[3] = { &sb[0], &sb[1], &sb[2] };
+        int pos_arr[3] = { plen[0] + t, plen[1] + t, plen[2] + t };
+        forward_batch(m, st_arr, cur_b, pos_arr, B, lgb);
+        for (int b = 0; b < B; b++) {
+            forward(m, &ss[b], &cur_s[b], 1, plen[b] + t, lgs[b], 0);
+            for (int v = 0; v < V; v++) {
+                float d = fabsf(lgb[(int64_t)b * V + v] - lgs[b][v]);
+                if (d > max_diff) max_diff = d;
+            }
+            cur_s[b] = moe_argmax(lgs[b], V);
+            cur_b[b] = moe_argmax(lgb + (int64_t)b * V, V);
+            if (cur_s[b] != cur_b[b]) mismatch++;
+        }
+    }
+    for (int b = 0; b < B; b++) {
+        state_free(m, &ss[b]); state_free(m, &sb[b]); free(lgs[b]);
+    }
+    free(lgb);
+    float tol = use_bf16_kv() ? 2e-2f : 5e-3f;
+    printf("batch_test(B=%d, steps=%d): max|diff|=%.3e, token_mismatch=%d/%d -> %s\n",
+           B, steps, max_diff, mismatch, B * steps,
+           (mismatch == 0 && max_diff < tol) ? "PASS" : "FAIL");
+    return (mismatch == 0 && max_diff < tol) ? 0 : 1;
+}
+
+static void run_batch_bench(const Model *m, Tok *T, const char *txt, int B, int n_gen) {
+    const Cfg *c = &m->c;
+    const int V = c->unpad_vocab;
+    if (B < 1) B = 1;
+    if (B > 16) B = 16;
+    int cap = (int)strlen(txt) + 16;
+    int *pids = malloc((size_t)cap * sizeof(int));
+    int np = tok_encode(T, txt, (int)strlen(txt), pids, cap);
+    if (np <= 0) { fprintf(stderr, "empty prompt\n"); exit(1); }
+
+    State *st = calloc((size_t)B, sizeof(State));
+    State **st_arr = malloc((size_t)B * sizeof(State *));
+    int *cur = malloc((size_t)B * sizeof(int));
+    int *pos = malloc((size_t)B * sizeof(int));
+    float *lg = falloc((int64_t)B * V);
+
+    double tp0 = now_s();
+    for (int b = 0; b < B; b++) {
+        state_init(m, &st[b]);
+        st_arr[b] = &st[b];
+        int len_b = np > 4 ? np - (b % 4) : np;
+        forward(m, &st[b], pids, len_b, 0, lg + (int64_t)b * V, 0);
+        cur[b] = moe_argmax(lg + (int64_t)b * V, V);
+        pos[b] = len_b;
+    }
+    double tp1 = now_s();
+    /* 1 warmup step to capture CUDA Graph before timing */
+    forward_batch(m, st_arr, cur, pos, B, lg);
+    for (int b = 0; b < B; b++) {
+        cur[b] = moe_argmax(lg + (int64_t)b * V, V);
+        pos[b]++;
+    }
+    double td0 = now_s();
+    for (int t = 0; t < n_gen; t++) {
+        forward_batch(m, st_arr, cur, pos, B, lg);
+        for (int b = 0; b < B; b++) {
+            cur[b] = moe_argmax(lg + (int64_t)b * V, V);
+            pos[b]++;
+        }
+    }
+    double td1 = now_s();
+    double dt = td1 - td0;
+    fprintf(stderr, "[inkling2] batch_bench B=%d (prompt~%d tok): prefill %.2fs | decode %d steps (%d tok) in %.2fs -> %.2f agg tok/s (%.2f tok/s/stream), rss %.1f GB\n",
+            B, np, tp1 - tp0, n_gen, B * n_gen, dt, (B * n_gen) / dt, n_gen / dt, rss_gb());
+    for (int b = 0; b < B; b++) state_free(m, &st[b]);
+    free(st); free(st_arr); free(cur); free(pos); free(lg); free(pids);
+}
+
 typedef struct { const Model *m; Tok *T; PrefixCache *pc; } Ink2ServeCtx;
 static void ink2_serve_req(void *ctx, SReq *q) {
     Ink2ServeCtx *sc = (Ink2ServeCtx *)ctx;
@@ -3239,8 +3671,15 @@ static int serve(const Model *m, Tok *T) {
         int ut[4];
         if (tok_encode(T, "<|message_user|>", 16, ut, 4) == 1) pc.user_tok = ut[0];
     }
-    Ink2ServeCtx sctx = { m, T, &pc };
-    moe_serve_loop(&sctx, rss_gb(), ink2_serve_req);
+    int nslots = getenv("KV_SLOTS") ? atoi(getenv("KV_SLOTS")) : 1;
+    if (nslots < 1) nslots = 1;
+    if (nslots > 16) nslots = 16;
+    if (nslots > 1) {
+        serve_loop_batched(m, T, &pc, nslots);
+    } else {
+        Ink2ServeCtx sctx = { m, T, &pc };
+        moe_serve_loop(&sctx, rss_gb(), ink2_serve_req);
+    }
     for (int k = 0; k < PC_SLOTS; k++) pc_slot_free(m, &pc.s[k]);
     return 0;
 }
@@ -3291,6 +3730,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "[inkling2] %d layers (%d local, %d global), loop %d..%d x%d (%d state), %d experts (top-%d)%s, loaded in %.1fs (rss %.1f GB)\n",
             m.c.n_layers, nloc, m.c.n_layers - nloc, m.c.loop_s, m.c.loop_e, m.c.loop_p, m.c.n_state,
             m.c.E, m.c.K, xtag, now_s() - t0, rss_gb());
+    if (getenv("INK2_BATCH_TEST")) return run_batch_test(&m);
     if (ref) return run_oracle(&m, ref);
 
     char tkp[1024]; snprintf(tkp, sizeof(tkp), "%s/tokenizer.json", snap);
@@ -3303,7 +3743,11 @@ int main(int argc, char **argv) {
         fprintf(stderr, "usage: %s -p \"prompt\" | -f prompt.txt [-n N] [-t temp] | <ref.json> | SERVE=1\n", argv[0]);
         return 1;
     }
-    generate(&m, &T, txt, n_gen, temp, top_p);
+    if (getenv("INK2_BATCH_BENCH")) {
+        run_batch_bench(&m, &T, txt, atoi(getenv("INK2_BATCH_BENCH")), n_gen);
+    } else {
+        generate(&m, &T, txt, n_gen, temp, top_p);
+    }
     free(txt);
     return 0;
 }
