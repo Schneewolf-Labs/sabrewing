@@ -123,7 +123,8 @@ Audited directly from `c/inkling2.c`, `c/backend_cuda_ink2.cu`, and `c/moe_util.
 | `EXACT` | unset | Force double-precision reference paths and FP32 KV cache (oracle mode). |
 | `SEED` | clock-mixed | Explicit `uint64_t` RNG seed for reproducible sampling. |
 | `INK2_F32_KV` | unset (BF16 KV) | Store KV cache in FP32 instead of BF16 (CPU and GPU). |
-| `INK2_F32_ACT` | unset (BF16/VNNI/TC) | Disable BF16/VNNI/WMMA prefill activation rounding; run FP32 GEMM instead. |
+| `INK2_F32_ACT` | unset (BF16/VNNI/TC) | Disable BF16/VNNI/WMMA prefill activation rounding and dense Q8_0 quantization; run FP32 GEMM instead. |
+| `INK2_DENSE_BF16` | unset (dense Q8_0 on) | Keep dense BF16 weights (`q/k/v/r/ag/sink/o`, loop gates, router, `lm_head`) in BF16 instead of group-32 Q8_0 (CPU and GPU). |
 | `INK2_NO_VNNI` | unset (VNNI on) | Disable the AVX-512 VNNI (`vpdpbusd`) MoE prefill path on per-row `int4` (falls back to BF16/FP32). |
 | `INK2_IDOT` | unset | Opt-in int8-activation dot-product path for `S=1` decode on `int4`/`int4-g64` containers. |
 | `INK2_PREFIX_CACHE` | `1` (on) | Enable the 3-slot LRU serve prefix cache (`0` disables). |
@@ -132,7 +133,7 @@ Audited directly from `c/inkling2.c`, `c/backend_cuda_ink2.cu`, and `c/moe_util.
 | `INK2_CUDA_GB` | `0` (auto) | Cap VRAM budget (GB) for `CUDA=1` loop-aware auto-placement. |
 | `INK2_GPU_LAYERS` | unset (auto) | Pin an exact count `0..N` of expert layers on GPU (ranked by `passes / bytes`; `0` = dense+SDPA+head on GPU, all MoE on CPU). |
 | `INK2_NOGRAPH` | unset (graph on) | Disable `S=1` full-GPU CUDA Graph capture/replay. |
-| `INK2_CUDA_TEST` | unset | Run the standalone GPU kernel self-test (BF16 GEMV/TC + all 5 `moe_group_tc` formats) and exit. |
+| `INK2_CUDA_TEST` | unset | Run the standalone GPU kernel self-test (BF16/Q8_0 GEMV/TC, all 5 `moe_group_tc` formats, and WMMA/GQA SDPA) and exit. |
 | `INK2_ORACLE_GPU` | unset | Run `run_oracle()` on the CUDA backend instead of CPU (pair with `INK2_F32_ACT=1 INK2_F32_KV=1` for strict fp32 parity). |
 | `OMP_NUM_THREADS` | physical cores | Override `moe_omp_autotune()` thread count. |
 | `MOE_NO_OMP_AUTOTUNE` | unset | Disable `moe_omp_autotune()` (let OpenMP default thread count stand). |
