@@ -1,8 +1,13 @@
 """Inkling-2 / Inkling-2-Mini gateway tests: chat template, stream splitter, tool calls, arch detection."""
 import json
 import os
+import re
 import sys
+import threading
 import unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import openai_server as srv  # noqa: E402
@@ -199,6 +204,115 @@ class Inkling2AutoDetect(unittest.TestCase):
         self.assertEqual(srv.detect_arch_from_config({"model_type": "inkling"}), "inkling")
         self.assertEqual(srv.detect_arch_from_config({"model_type": "glm5_next"}), "glm53")
         self.assertEqual(srv.detect_arch_from_config({"model_type": "laguna"}), "laguna")
+
+
+class _FakeInk2Engine:
+    def __init__(self, fail_with=None):
+        self.calls = []
+        self.fail_with = fail_with
+
+    def generate(self, prompt, max_tokens, temperature, top_p, on_text, cache_slot=0,
+                 is_cancelled=None, grammar=None):
+        self.calls.append((prompt, max_tokens, temperature, top_p, cache_slot))
+        if self.fail_with is not None:
+            raise self.fail_with
+        on_text("<|message_model|><|content_thinking|>plan<|end_message|>"
+                "<|message_model|><|content_text|>done<|end_message|>"
+                "<|content_model_end_sampling|>")
+        return {"prompt_tokens": 12, "completion_tokens": 4, "length_limited": False}
+
+
+class Inkling2ClientCompatHTTP(unittest.TestCase):
+    """Wire-level checks for OpenAI/llama.cpp clients (including egirl)."""
+
+    def setUp(self):
+        self.engine = _FakeInk2Engine()
+        self.arch_patch = patch.object(srv, "ARCH", "inkling2")
+        self.arch_patch.start()
+        self.server = srv.APIServer(("127.0.0.1", 0), self.engine, "inkling-2-sabrewing",
+                                    kv_slots=4, n_ctx=65536)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = f"http://127.0.0.1:{self.server.server_port}"
+
+    def tearDown(self):
+        self.server.scheduler.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.arch_patch.stop()
+
+    def _post(self, path, body):
+        req = Request(self.base + path, data=json.dumps(body).encode(),
+                      headers={"Content-Type": "application/json"}, method="POST")
+        return urlopen(req, timeout=2)
+
+    def test_props_and_model_capabilities(self):
+        with urlopen(self.base + "/props", timeout=2) as resp:
+            props = json.load(resp)
+        self.assertEqual(props["default_generation_settings"]["n_ctx"], 65536)
+        self.assertEqual(props["modalities"], {"vision": False})
+        self.assertEqual(props["total_slots"], 4)
+
+        with urlopen(self.base + "/v1/models", timeout=2) as resp:
+            model = json.load(resp)["data"][0]
+        self.assertTrue(model["tool_use"])
+        self.assertFalse(model["multimodal"])
+
+    def test_chat_template_kwargs_toggles_thinking_and_overrides_coli_think(self):
+        with self._post("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": True},
+        }) as resp:
+            self.assertEqual(resp.status, 200)
+        self.assertIn("Thinking effort level: 0.9<|end_message|>", self.engine.calls[-1][0])
+
+        with patch.dict(os.environ, {"COLI_THINK": "1"}):
+            with self._post("/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": {"enable_thinking": False},
+            }) as resp:
+                self.assertEqual(resp.status, 200)
+        self.assertIn("Thinking effort level: 0<|end_message|>", self.engine.calls[-1][0])
+
+        with self.assertRaises(HTTPError) as caught:
+            self._post("/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template_kwargs": {"enable_thinking": "yes"},
+            })
+        self.assertEqual(caught.exception.code, 400)
+
+    def test_id_slot_fallback_and_auto_sentinel(self):
+        with self._post("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "hi"}],
+            "id_slot": 2,
+        }) as resp:
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(self.engine.calls[-1][4], 2)
+
+        with self._post("/v1/chat/completions", {
+            "messages": [{"role": "user", "content": "hi"}],
+            "id_slot": -1,
+        }) as resp:
+            self.assertEqual(resp.status, 200)
+        self.assertIn(self.engine.calls[-1][4], range(4))
+
+    def test_streaming_context_exceeded_returns_http_400_json(self):
+        self.engine.fail_with = srv._engine_error(
+            ["CONTEXT_EXCEEDED", "9000", "8192"], "CONTEXT_EXCEEDED 9000 8192"
+        )
+        with self.assertRaises(HTTPError) as caught:
+            self._post("/v1/chat/completions", {
+                "messages": [{"role": "user", "content": "too long"}],
+                "stream": True,
+                "stream_options": {"include_usage": True},
+            })
+        self.assertEqual(caught.exception.code, 400)
+        err = json.load(caught.exception)["error"]
+        self.assertEqual(err["code"], "context_length_exceeded")
+        m = re.search(r"Prompt \((\d+) tokens\) exceeds context size \((\d+) tokens\)", err["message"])
+        self.assertIsNotNone(m)
+        self.assertEqual((m.group(1), m.group(2)), ("9000", "8192"))
 
 
 if __name__ == "__main__":

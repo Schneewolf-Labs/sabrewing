@@ -82,9 +82,8 @@ def _engine_error(fields, message):
         limit = fields[2] if len(fields) > 2 else "the context"
         used = fields[1] if len(fields) > 1 else "?"
         return APIError(400,
-                        f"This model's maximum context length is {limit} tokens, however your "
-                        f"messages resulted in at least {used} tokens. Please shorten the "
-                        f"conversation, or restart the server with a larger CTX.",
+                        f"Prompt ({used} tokens) exceeds context size ({limit} tokens). "
+                        f"Please shorten the conversation, or restart the server with a larger CTX.",
                         "messages", "context_length_exceeded")
     return RuntimeError(message)
 
@@ -1813,7 +1812,23 @@ class Engine:
 
 
 def model_object(model_id, created):
-    return {"id": model_id, "object": "model", "created": created, "owned_by": "colibri"}
+    return {"id": model_id, "object": "model", "created": created, "owned_by": "colibri",
+            "tool_use": True, "multimodal": False}
+
+
+def _parse_cache_slot(body, kv_slots):
+    """Read `cache_slot` (sabrewing) or fall back to `id_slot` (llama.cpp; -1 means auto)."""
+    field = "cache_slot"
+    slot = body.get("cache_slot")
+    if slot is None and "id_slot" in body and body.get("id_slot") is not None:
+        field = "id_slot"
+        slot = body.get("id_slot")
+        if not isinstance(slot, bool) and isinstance(slot, int) and slot == -1:
+            return None
+    if (slot is not None and
+            (isinstance(slot, bool) or not isinstance(slot, int) or not 0 <= slot < kv_slots)):
+        raise APIError(400, f"`{field}` must be an integer between 0 and {kv_slots - 1}.", field)
+    return slot
 
 
 class APIServer(ThreadingHTTPServer):
@@ -1821,7 +1836,7 @@ class APIServer(ThreadingHTTPServer):
 
     def __init__(self, address, engine, model_id, api_key=None, max_tokens=1024,
                  cors_origins=DEFAULT_CORS_ORIGINS, max_queue=8, queue_timeout=300,
-                 kv_slots=1):
+                 kv_slots=1, n_ctx=None):
         super().__init__(address, APIHandler)
         self.engine = engine
         self.model_id = model_id
@@ -1829,6 +1844,7 @@ class APIServer(ThreadingHTTPServer):
         self.max_tokens = max_tokens
         self.scheduler = GenerationScheduler(max_queue, queue_timeout, kv_slots)
         self.kv_slots = kv_slots
+        self.n_ctx = n_ctx
         self.cors_origins = tuple(cors_origins)
         self.created = int(time.time())
         self._tok = False          # False = not tried yet, None = unavailable
@@ -2179,6 +2195,17 @@ class APIHandler(BaseHTTPRequestHandler):
                     payload["turns"] = list(getattr(eng, "profile", ()) or ())
                 self.send_json(200, payload, request_id)
                 return
+            if path == "/props":
+                self.require_auth()
+                gen_settings = {}
+                if self.server.n_ctx is not None:
+                    gen_settings["n_ctx"] = self.server.n_ctx
+                self.send_json(200, {
+                    "default_generation_settings": gen_settings,
+                    "modalities": {"vision": False},
+                    "total_slots": self.server.kv_slots,
+                }, request_id)
+                return
             if self.serve_static(path):
                 return
             self.require_auth()
@@ -2191,6 +2218,8 @@ class APIHandler(BaseHTTPRequestHandler):
                 raise APIError(404, "Not found.", None, "not_found")
         except APIError as error:
             self.send_json(error.status, error_object(error), request_id, error.headers)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
     def do_OPTIONS(self):
         try:                                   # (#SEC-7) apply the Host guard uniformly, incl. CORS preflight
@@ -2271,12 +2300,7 @@ class APIHandler(BaseHTTPRequestHandler):
         # tools and tool_choice come from chat_completion() already processed/filtered
         if chat and tool_choice == "none":
             tools = None          # client forbade tools: never surface tool_calls
-        cache_slot = body.get("cache_slot")
-        if (cache_slot is not None and
-                (isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or
-                 not 0 <= cache_slot < self.server.kv_slots)):
-            raise APIError(400, f"`cache_slot` must be an integer between 0 and {self.server.kv_slots - 1}.",
-                           "cache_slot")
+        cache_slot = _parse_cache_slot(body, self.server.kv_slots)
         stream = body.get("stream", False)
         if not isinstance(stream, bool):
             raise APIError(400, "`stream` must be a boolean.", "stream")
@@ -2335,48 +2359,76 @@ class APIHandler(BaseHTTPRequestHandler):
                 return
 
             stream_object = "chat.completion.chunk" if chat else object_name
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("X-Accel-Buffering", "no")
-            # SSE has no Content-Length: the close IS the end of the message, so say so now --
-            # if generation raises after this 200, the socket must still not be reused.
-            self.send_header("Connection", "close")
-            self.close_connection = True
-            self.send_header("x-request-id", request_id)
-            for name, value in queue_headers.items(): self.send_header(name, value)
-            self.send_cors_headers()
-            self.end_headers()
             connected = True
+            started = [False]
             # KEEPALIVE: engine.generate() blocks SILENTLY during the (minutes-long) cold
             # prefill, and the client drops the socket after its idle timeout. A background pump
             # emits a reasoning_content "." delta (the channel that reliably resets the client's
             # timer and lands in the thinking panel, so answer content stays clean) whenever no
             # event has been written for KA_GAP seconds. All wfile writes share ka_lock so the
             # pump and event() never interleave; last_write gates the pump so it stays quiet
-            # while real tokens are flowing (e.g. during decode).
+            # while real tokens are flowing (e.g. during decode). Headers are committed lazily on
+            # the first event (first token, keepalive, or final chunk) so immediate engine errors
+            # like CONTEXT_EXCEEDED still return a real HTTP 400 JSON body even when stream=True.
             ka_lock = threading.Lock()
             last_write = [time.time()]
             ka_stop = threading.Event()
             KA_GAP = 10.0
             dbg_echo = dbg >= 1   # tee decoded tokens to stderr (COLI_DEBUG level parsed in generation())
 
-            def event(choices, usage_marker=False):
+            def _write_sse(event_body):
                 nonlocal connected
+                data = json.dumps(event_body, ensure_ascii=False, separators=(",", ":"))
+                try:
+                    self.wfile.write(f"data: {data}\n\n".encode())
+                    self.wfile.flush()
+                    last_write[0] = time.time()
+                except OSError:
+                    connected = False
+
+            def _ensure_started_locked():
+                nonlocal connected
+                if started[0] or not connected:
+                    return
+                started[0] = True
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.send_header("X-Accel-Buffering", "no")
+                    # SSE has no Content-Length: the close IS the end of the message, so say so now --
+                    # if generation raises after this 200, the socket must still not be reused.
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                    self.send_header("x-request-id", request_id)
+                    for name, value in queue_headers.items(): self.send_header(name, value)
+                    self.send_cors_headers()
+                    self.end_headers()
+                except OSError:
+                    connected = False
+                    return
+                if chat:
+                    role_body = {"id": completion_id, "object": stream_object, "created": created,
+                                 "model": self.server.model_id,
+                                 "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""},
+                                              "logprobs": None, "finish_reason": None}]}
+                    if include_usage:
+                        role_body["usage"] = None
+                    _write_sse(role_body)
+
+            def event(choices, usage_marker=False):
                 if not connected:
                     return
                 event_body = {"id": completion_id, "object": stream_object, "created": created,
                               "model": self.server.model_id, "choices": choices}
                 if include_usage:
                     event_body["usage"] = None if not usage_marker else usage_marker
-                data = json.dumps(event_body, ensure_ascii=False, separators=(",", ":"))
                 with ka_lock:
-                    try:
-                        self.wfile.write(f"data: {data}\n\n".encode())
-                        self.wfile.flush()
-                        last_write[0] = time.time()
-                    except OSError:
-                        connected = False
+                    if not connected:
+                        return
+                    _ensure_started_locked()
+                    if connected:
+                        _write_sse(event_body)
 
             def _keepalive():
                 ping = [{"index": 0, "delta": ({"reasoning_content": "."} if chat else {"content": ""}),
@@ -2386,10 +2438,6 @@ class APIHandler(BaseHTTPRequestHandler):
                         return
                     if time.time() - last_write[0] >= KA_GAP:
                         event(ping)
-
-            if chat:
-                event([{"index": 0, "delta": {"role": "assistant", "content": ""},
-                        "logprobs": None, "finish_reason": None}])
 
             def emit(text):
                 choice = ({"index": 0, "delta": {"content": text}, "logprobs": None,
@@ -2512,13 +2560,25 @@ class APIHandler(BaseHTTPRequestHandler):
         if reasoning_effort not in efforts:
             raise APIError(400, "`reasoning_effort` must be none, minimal, low, medium, high, or xhigh.",
                            "reasoning_effort")
+        chat_template_kwargs = body.get("chat_template_kwargs")
+        if chat_template_kwargs is not None and not isinstance(chat_template_kwargs, dict):
+            raise APIError(400, "`chat_template_kwargs` must be an object.", "chat_template_kwargs")
+        ctk_has_think = isinstance(chat_template_kwargs, dict) and "enable_thinking" in chat_template_kwargs
+        if ctk_has_think and not isinstance(chat_template_kwargs["enable_thinking"], bool):
+            raise APIError(400, "`chat_template_kwargs.enable_thinking` must be a boolean.",
+                           "chat_template_kwargs.enable_thinking")
         # COLI_THINK=1 makes thinking the default when the client sends NEITHER reasoning_effort
-        # nor enable_thinking (a global switch, like the old server's --think). An explicit
-        # client value always wins. Default off => exact OpenAI-standard behavior.
-        if (reasoning_effort is None and "enable_thinking" not in body
+        # nor enable_thinking (top-level or chat_template_kwargs, like llama.cpp / vLLM / egirl).
+        # An explicit client value always wins. Default off => exact OpenAI-standard behavior.
+        if (reasoning_effort is None and "enable_thinking" not in body and not ctk_has_think
                 and os.environ.get("COLI_THINK", "0") == "1"):
             reasoning_effort = "high"
-        enable_thinking = body.get("enable_thinking", reasoning_effort not in (None, "none"))
+        if "enable_thinking" in body:
+            enable_thinking = body["enable_thinking"]
+        elif ctk_has_think:
+            enable_thinking = chat_template_kwargs["enable_thinking"]
+        else:
+            enable_thinking = reasoning_effort not in (None, "none")
         if not isinstance(enable_thinking, bool):
             raise APIError(400, "`enable_thinking` must be a boolean.", "enable_thinking")
         tools = body.get("tools") or body.get("functions") or None
@@ -2563,12 +2623,7 @@ class APIHandler(BaseHTTPRequestHandler):
 
     def anthropic_generation(self, body, prompt, request_id, tools, enable_thinking):
         maximum, temperature, top_p, grammar = generation_options(body, self.server.max_tokens)
-        cache_slot = body.get("cache_slot")
-        if (cache_slot is not None and
-                (isinstance(cache_slot, bool) or not isinstance(cache_slot, int) or
-                 not 0 <= cache_slot < self.server.kv_slots)):
-            raise APIError(400, f"`cache_slot` must be an integer between 0 and {self.server.kv_slots - 1}.",
-                           "cache_slot")
+        cache_slot = _parse_cache_slot(body, self.server.kv_slots)
         stream = body.get("stream", False)
         if not isinstance(stream, bool):
             raise APIError(400, "`stream` must be a boolean.", "stream")
@@ -2781,6 +2836,34 @@ class APIHandler(BaseHTTPRequestHandler):
         self.generation(body, prompt, request_id, False)
 
 
+def detect_ctx_from_model(model, env=None, arch=None):
+    merged = os.environ if env is None else {**os.environ, **env}
+    family = ARCH if arch is None else arch
+
+    def _pos_int(raw):
+        try:
+            v = int(raw)
+            return v if v > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    if family == "inkling2":
+        cfg_ctx = None
+        try:
+            with open(Path(model) / "config.json") as fh:
+                cfg = json.load(fh)
+            tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+            cfg_ctx = _pos_int(cfg.get("max_position_embeddings") or tc.get("max_position_embeddings"))
+        except (OSError, ValueError, TypeError):
+            pass
+        limit = cfg_ctx or 65536
+        override = _pos_int(merged.get("CTX_MAX") or merged.get("CTX"))
+        return min(limit, override) if override else limit
+    if family in ("inkling", "laguna", "qwen35", "glm53"):
+        return _pos_int(merged.get("CTX_MAX")) or 8192
+    return _pos_int(merged.get("CTX")) or 4096
+
+
 def serve(model, host="127.0.0.1", port=8000, model_id="glm-5.2-colibri", api_key=None,
           cap=8, max_tokens=1024, engine=None, env=None, cors_origins=None,
           max_queue=8, queue_timeout=300, kv_slots=1):
@@ -2809,8 +2892,9 @@ def serve(model, host="127.0.0.1", port=8000, model_id="glm-5.2-colibri", api_ke
     origins = DEFAULT_CORS_ORIGINS if cors_origins is None else tuple(cors_origins)
     # Bind before starting the 744B engine. A stale/occupied port must fail in
     # milliseconds rather than loading hundreds of GB and leaking a child.
+    n_ctx = detect_ctx_from_model(model, env)
     server = APIServer((host, port), None, model_id, api_key, max_tokens, origins,
-                       max_queue, queue_timeout, kv_slots)
+                       max_queue, queue_timeout, kv_slots, n_ctx=n_ctx)
     runtime = None
     previous_sigterm = signal.getsignal(signal.SIGTERM)
     try:
