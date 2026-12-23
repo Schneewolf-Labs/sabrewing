@@ -33,6 +33,7 @@ tiny-model `transformers` oracle.
 |---|---|---|---|
 | **`inkling2`** | **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** ★ | 25.8B / ~4B eff. (3 loop passes) | **Star model.** Looped MoE (`inkling2_loop`, also runs plain `inkling2`), AttnRes + hybrid local/global attention. Runs native **NVFP4+MXFP8** directly (18.2 GB RSS / 17.0 GB VRAM) or `int4-g64` / `int4` (15.1 GB RSS / 13.7 GB VRAM): **CPU-only** up to **201 tok/s prefill / 10.0 tok/s decode** (**49.2 agg tok/s** at `KV_SLOTS=8`), or **`CUDA=1`** (full-GPU & loop-aware partial offload) up to **1,973 tok/s prefill / 112 tok/s decode** (**214 agg tok/s** at `KV_SLOTS=8`) on RTX A6000 ([docs](docs/inkling2.md)) |
 | `laguna` | [Poolside Laguna-S-2.1](https://huggingface.co/poolside/Laguna-S-2.1) | 118B / 8B | Agentic coding model; **fits one 48 GB GPU** with batched serving + group-by-expert CUDA kernels. YaRN + sliding attention, softplus gate, 256 experts top-10 + shared ([docs](docs/laguna.md)) |
+| `qwen4` | [Kintsugi-Qwen4-35B-A3B](https://huggingface.co/schneewolflabs/Kintsugi-Qwen4-35B-A3B) | 35B / 3B | Hybrid Gated DeltaNet linear attention (30/40 layers) + QSA sparse full attention (10/40), Hyper-Connections (hc=4), PLE n-gram conv, 256 experts top-8 + shared. Pure-CUDA `sm_80+` BF16 WMMA backend (18.9 GB VRAM): **2,484 tok/s** (157 tok) / **3,695 tok/s** (589 tok) prefill, **128–130 tok/s** decode on RTX A6000 (beating `llama.cpp` on prefill & decode) |
 | `qwen35` | [Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) | 35B / 3B | Hybrid gated-delta-net linear attention (30 of 40 layers) + full attention, 256 experts top-8 + shared ([docs](docs/linear-attention.md), [bench](docs/engine-comparison.md)) |
 | `inkling` | [Thinking Machines Inkling](https://huggingface.co/thinkingmachines/Inkling) | 975B / 41B | Streamed from NVMe on a workstation. Learned rel-bias, short-convs, MTP, LoRA ([docs](docs/inkling.md)) |
 | `inkling` | [Inkling-Small](https://huggingface.co/thinkingmachines/Inkling-Small) | ~266B / ~10B | Same engine, no code changes — a pure scale-down. 131 GiB int4 fits in RAM ([docs](docs/inkling.md)) |
@@ -44,6 +45,7 @@ tiny-model `transformers` oracle.
 Native **Inkling-2-Mini** ([`thinkingmachines/Inkling-2-Mini`](https://huggingface.co/thinkingmachines/Inkling-2-Mini))
 runs directly with zero conversion. Pre-converted int4 weights on the Hub:
 [`sabrewing-engine/Inkling-2-Mini-sabrewing-int4`](https://huggingface.co/sabrewing-engine/Inkling-2-Mini-sabrewing-int4),
+[`schneewolflabs/Kintsugi-Qwen4-35B-A3B-sabrewing-int4`](https://huggingface.co/schneewolflabs/Kintsugi-Qwen4-35B-A3B-sabrewing-int4),
 [`nbeerbower/Laguna-S-2.1-colibri-int4`](https://huggingface.co/nbeerbower/Laguna-S-2.1-colibri-int4),
 [`nbeerbower/Inkling-colibri-int4`](https://huggingface.co/nbeerbower/Inkling-colibri-int4),
 [`sabrewing-engine/Inkling-Small-colibri-int4`](https://huggingface.co/sabrewing-engine/Inkling-Small-colibri-int4).
@@ -78,6 +80,17 @@ python3 openai_server.py --engine ./inkling2 --model ~/models/Inkling-2-Mini --k
 See [`docs/inkling2.md`](docs/inkling2.md) for all `INK2_*` tuning knobs, planar
 `int4-g64` conversion (2-way compatible with upstream `colibri`), prefix caching,
 and per-tier CPU build details.
+
+### Qwen4-MoE (`Kintsugi-Qwen4-35B-A3B`, single 24–48 GB GPU)
+
+```sh
+hf download schneewolflabs/Kintsugi-Qwen4-35B-A3B-sabrewing-int4 --local-dir ~/models/kintsugi_qwen4_i4
+make qwen4 CUDA=1 ARCH=native            # pure CUDA + sm_80+ BF16 WMMA, zero cuBLAS (18.9 GB VRAM)
+
+SNAP=~/models/kintsugi_qwen4_i4 ./qwen4 -p "Write a C function for binary search." -n 128
+# Or OpenAI + Anthropic API + web chat UI on http://127.0.0.1:8000
+python3 openai_server.py --engine ./qwen4 --model ~/models/kintsugi_qwen4_i4
+```
 
 ### Laguna 118B (single 48 GB GPU)
 
@@ -150,6 +163,18 @@ and loop-aware `passes / bytes` partial offloading; full sweep in [`docs/inkling
 See [`docs/inkling2.md`](docs/inkling2.md) for the per-ISA CPU tier sweep
 (`ARCH=x86-64-v3`, `x86-64-v4`, `native`), prefix cache TTFT measurements, and all `INK2_*` knobs.
 
+### Qwen4-MoE (`Kintsugi-Qwen4-35B-A3B` int4, RTX A6000 48 GB)
+
+Pure-CUDA zero-dependency backend (`backend_cuda_qwen4.cu`, 18.9 GB VRAM, Q8_0
+residents + int4 MoE experts, CUDA Graph decode, chunked WMMA Gated DeltaNet,
+FlashAttention-2 WMMA SDPA, Marlin-style BF16 Q4 MoE) vs `llama.cpp` (`Qwen4-35B-A3B-UD-Q4_K_XL`):
+
+| Benchmark | `llama.cpp` | `sabrewing` (`qwen4`) | Delta |
+|---|---:|---:|---:|
+| Prefill (157 tok / `pp128`) | 1,854 tok/s | **2,484.3 tok/s** | **+34.0%** |
+| Prefill (589 tok / `pp512`) | 3,279 tok/s | **3,694.6 tok/s** | **+12.7%** |
+| Decode (`tg128`, single-stream) | 112.25 tok/s | **128.6–129.5 tok/s** | **+15.0%** |
+
 ### Laguna 118B (single A6000 48 GB)
 
 Single-stream decode is bandwidth/latency-bound at ~12–16 tok/s; batched decode
@@ -172,7 +197,7 @@ once hot experts are pinned (see [`docs/inkling.md`](docs/inkling.md)).
 
 ## The MoE-native runtime
 
-The eight engines (`inkling2`, `laguna`, `qwen35`, `inkling`, `glm53`, `deepseek`,
+The nine engines (`inkling2`, `qwen4`, `laguna`, `qwen35`, `inkling`, `glm53`, `deepseek`,
 `colibri`, `olmoe`) share one C substrate and diverge only where the architectures
 genuinely differ:
 
