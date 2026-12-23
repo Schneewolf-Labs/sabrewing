@@ -1360,6 +1360,66 @@ static void moe_forward_rows(Model *m, Layer *L, const float *x, int S, float *o
     int D = c->D, I = c->moe_I, E = c->E, K = c->K, SI = c->shared_I;
     int64_t T = (int64_t)S * K;
 
+#if defined(MOE_USE_AVX512) || (defined(__AVX2__) && defined(__FMA__))
+    /* Fast S == 1 CPU decode: single OpenMP parallel region, zero heap allocs for routed experts! */
+    if (S == 1 && m->xq && !g_exact && E <= 512 && K <= 16 && I <= 2048 && D <= 4096) {
+        float logit[512], w[16];
+        int sel[16];
+        float h_all[16 * 2048 * 2];
+        const int blk = 32, nb_i = (I + blk - 1) / blk;
+        const int64_t gu_eb = (int64_t)2 * I * (D / 2), dn_eb = (int64_t)D * (I / 2);
+        #pragma omp parallel
+        {
+            #pragma omp for schedule(static)
+            for (int e = 0; e < E; e++) {
+                const float *rw = L->router + (int64_t)e * D;
+                float acc = 0.f;
+                for (int d = 0; d < D; d++) acc += rw[d] * x[d];
+                logit[e] = acc;
+            }
+            #pragma omp single
+            moe_route(logit, E, K, c->norm_topk_prob, sel, w);
+
+            #pragma omp for schedule(static)
+            for (int job = 0; job < K * nb_i; job++) {
+                int k = job / nb_i, bi = job % nb_i, e = sel[k];
+                int o0 = bi * blk, o1 = o0 + blk < I ? o0 + blk : I;
+                float *hk = h_all + (int64_t)k * 2 * I;
+                const uint8_t *qp = L->gu_q + (int64_t)e * gu_eb;
+                const float *sp = L->gu_s + (int64_t)e * 2 * I;
+                moe_q4_gemv_range(hk, x, qp, sp, D, o0, o1);
+                moe_q4_gemv_range(hk, x, qp, sp, D, I + o0, I + o1);
+                for (int i = o0; i < o1; i++) hk[i] = siluf(hk[i]) * hk[I + i];
+            }
+            const int nth = moe_omp_nth(), tid = moe_omp_tid();
+            const int o0 = (int)((int64_t)tid * D / nth);
+            const int o1 = (int)((int64_t)(tid + 1) * D / nth);
+            if (o0 < o1) {
+                float yt[4096];
+                for (int d = o0; d < o1; d++) out[d] = 0.f;
+                for (int k = 0; k < K; k++) {
+                    int e = sel[k];
+                    const float *hk = h_all + (int64_t)k * 2 * I;
+                    moe_q4_gemv_range(yt, hk, L->dn_q + (int64_t)e * dn_eb,
+                                      L->dn_s + (int64_t)e * D, I, o0, o1);
+                    float wk = w[k];
+                    for (int d = o0; d < o1; d++) out[d] += wk * yt[d];
+                }
+            }
+        }
+        /* Shared expert (stack-allocated for S == 1) */
+        float sg[2048], su[2048], so[4096], gv = 0.f;
+        for (int d = 0; d < D; d++) gv += L->sgate[d] * x[d];
+        resmm(m, sg, x, L->sg, L->d_sg, 1, D, SI);
+        resmm(m, su, x, L->su, L->d_su, 1, D, SI);
+        for (int i = 0; i < SI; i++) sg[i] = siluf(sg[i]) * su[i];
+        resmm(m, so, sg, L->sd, L->d_sd, 1, SI, D);
+        float gs = sigmoidf_q4(gv);
+        for (int d = 0; d < D; d++) out[d] += gs * so[d];
+        return;
+    }
+#endif
+
     float *logit = falloc((int64_t)S * E);
     matmul_f32(logit, x, L->router, S, D, E, g_exact);
     int *sel = malloc(sizeof(int) * T);
@@ -1372,10 +1432,12 @@ static void moe_forward_rows(Model *m, Layer *L, const float *x, int S, float *o
     for (int64_t i = 0; i < T; i++) cnt[sel[i]]++;
     int *gexp = malloc((size_t)E * sizeof(int)), *gbeg = malloc((size_t)E * sizeof(int));
     int *gcnt = malloc((size_t)E * sizeof(int)), *pos = malloc((size_t)E * sizeof(int));
-    int G = 0, off = 0;
+    int G = 0, off = 0, max_ng = 0;
     for (int e = 0; e < E; e++) {
         if (!cnt[e]) continue;
-        gexp[G] = e; gbeg[G] = off; gcnt[G] = cnt[e]; pos[e] = off; off += cnt[e]; G++;
+        gexp[G] = e; gbeg[G] = off; gcnt[G] = cnt[e]; pos[e] = off; off += cnt[e];
+        if (cnt[e] > max_ng) max_ng = cnt[e];
+        G++;
     }
     int *grow = malloc((size_t)T * sizeof(int));
     int *rowof = malloc((size_t)T * sizeof(int));
@@ -1386,6 +1448,73 @@ static void moe_forward_rows(Model *m, Layer *L, const float *x, int S, float *o
         }
 
     int done = 0;
+#if defined(MOE_HAS_VNNI)
+    /* Expert-parallel AVX-512 VNNI prefill (1 expert/thread, sorted by descending ng, zero inner barriers!) */
+    if (!done && m->xq && !g_exact && S > 1 && G >= 8 && (D % MOE_VNNI_KALIGN) == 0 && (I % MOE_VNNI_KALIGN) == 0) {
+        int *ord = malloc((size_t)G * sizeof(int));
+        for (int g = 0; g < G; g++) ord[g] = g;
+        for (int a = 1; a < G; a++) {
+            int key = ord[a], b = a - 1;
+            while (b >= 0 && gcnt[ord[b]] < gcnt[key]) { ord[b + 1] = ord[b]; b--; }
+            ord[b + 1] = key;
+        }
+        int8_t *xi_all = malloc((size_t)S * D);
+        float *xsc_all = falloc(S);
+        int32_t *xsum_all = malloc((size_t)S * sizeof(int32_t));
+        float *slots = falloc(T * D);
+        if (!xi_all || !xsum_all || !ord) { fprintf(stderr, "OOM moe vnni\n"); exit(1); }
+        #pragma omp parallel for schedule(static) if (S >= 8)
+        for (int s = 0; s < S; s++)
+            moe_quant_x_i8_rows(xi_all + (int64_t)s * D, xsc_all + s, xsum_all + s, x + (int64_t)s * D, 1, D);
+
+        const int max_di = D > I ? D : I;
+        #pragma omp parallel
+        {
+            uint8_t wu_stk[MOE_TO * 4096];
+            uint8_t *wu = max_di <= 4096 ? wu_stk : malloc((size_t)MOE_TO * max_di);
+            int8_t *xg_i = malloc((size_t)max_ng * D);
+            int8_t *hi_i = malloc((size_t)max_ng * I);
+            float *xg_sc = falloc(max_ng), *hi_sc = falloc(max_ng);
+            int32_t *xg_sum = malloc((size_t)max_ng * sizeof(int32_t));
+            int32_t *hi_sum = malloc((size_t)max_ng * sizeof(int32_t));
+            float *gu_buf = falloc((int64_t)max_ng * 2 * I);
+            #pragma omp for schedule(dynamic, 1)
+            for (int oi = 0; oi < G; oi++) {
+                int g = ord[oi], e = gexp[g], ng = gcnt[g], beg = gbeg[g];
+                for (int j = 0; j < ng; j++) {
+                    int tok = grow[beg + j];
+                    memcpy(xg_i + (int64_t)j * D, xi_all + (int64_t)tok * D, (size_t)D);
+                    xg_sc[j] = xsc_all[tok]; xg_sum[j] = xsum_all[tok];
+                }
+                moe_gemm_vnni_q4_tiled_st(gu_buf, xg_i, xg_sc, xg_sum, ng, D, 2 * I,
+                                          L->gu_q + (int64_t)(e * 2 * I) * (D / 2),
+                                          L->gu_s + (int64_t)e * 2 * I, wu);
+                for (int j = 0; j < ng; j++) {
+                    float *gr = gu_buf + (int64_t)j * 2 * I;
+                    for (int i = 0; i < I; i++) gr[i] = siluf(gr[i]) * gr[I + i];
+                    moe_quant_x_i8_rows(hi_i + (int64_t)j * I, hi_sc + j, hi_sum + j, gr, 1, I);
+                }
+                moe_gemm_vnni_q4_tiled_st(slots + (int64_t)beg * D, hi_i, hi_sc, hi_sum, ng, I, D,
+                                          L->dn_q + (int64_t)(e * D) * (I / 2),
+                                          L->dn_s + (int64_t)e * D, wu);
+            }
+            if (max_di > 4096) free(wu);
+            free(xg_i); free(hi_i); free(xg_sc); free(hi_sc); free(xg_sum); free(hi_sum); free(gu_buf);
+        }
+        #pragma omp parallel for schedule(static) if (S >= 8)
+        for (int s = 0; s < S; s++) {
+            float *o = out + (int64_t)s * D;
+            for (int i = 0; i < D; i++) o[i] = 0.f;
+            for (int a = 0; a < K; a++) {
+                const float *v = slots + (int64_t)rowof[(int64_t)s * K + a] * D;
+                float wa = w[(int64_t)s * K + a];
+                for (int i = 0; i < D; i++) o[i] += wa * v[i];
+            }
+        }
+        free(ord); free(xi_all); free(xsc_all); free(xsum_all); free(slots);
+        done = 1;
+    }
+#endif
     if (!done) {
         float *slots = falloc(T * D);
         float *xg = falloc((int64_t)S * D), *gu = falloc((int64_t)S * 2 * I);
@@ -1678,6 +1807,7 @@ static void linattn_forward(Model *m, Layer *L, State *s, int li, const float *x
     float *core = falloc((int64_t)n * vdim);
     linattn_scan(&s->ls[li], q, k, v, g, bb, core, n, c->lin_kh, nv, c->lin_kd, c->lin_vd);
 
+    #pragma omp parallel for schedule(static) if (n >= 8)
     for (int t = 0; t < n; t++)
         for (int h = 0; h < nv; h++)
             q4_linattn_gated_norm(core + (int64_t)t * vdim + h * c->lin_vd,
