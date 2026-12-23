@@ -33,7 +33,7 @@ tiny-model `transformers` oracle.
 |---|---|---|---|
 | **`inkling2`** | **[Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini)** ★ | 25.8B / ~4B eff. (3 loop passes) | **Star model.** Looped MoE (`inkling2_loop`, also runs plain `inkling2`), AttnRes + hybrid local/global attention. Runs native **NVFP4+MXFP8** directly (18.2 GB RSS / 17.0 GB VRAM) or `int4-g64` / `int4` (15.1 GB RSS / 13.7 GB VRAM): **CPU-only** up to **201 tok/s prefill / 10.0 tok/s decode** (**49.2 agg tok/s** at `KV_SLOTS=8`), or **`CUDA=1`** (full-GPU & loop-aware partial offload) up to **1,973 tok/s prefill / 112 tok/s decode** (**214 agg tok/s** at `KV_SLOTS=8`) on RTX A6000 ([docs](docs/inkling2.md)) |
 | `laguna` | [Poolside Laguna-S-2.1](https://huggingface.co/poolside/Laguna-S-2.1) | 118B / 8B | Agentic coding model; **fits one 48 GB GPU** with batched serving + group-by-expert CUDA kernels. YaRN + sliding attention, softplus gate, 256 experts top-10 + shared ([docs](docs/laguna.md)) |
-| `qwen4` | [Kintsugi-Qwen4-35B-A3B](https://huggingface.co/schneewolflabs/Kintsugi-Qwen4-35B-A3B) | 35B / 3B | Hybrid Gated DeltaNet linear attention (30/40 layers) + QSA sparse full attention (10/40), Hyper-Connections (hc=4), PLE n-gram conv, 256 experts top-8 + shared. Pure-CUDA `sm_80+` BF16 WMMA backend (18.9 GB VRAM): **2,484 tok/s** (157 tok) / **3,695 tok/s** (589 tok) prefill, **128–130 tok/s** decode on RTX A6000 (beating `llama.cpp` on prefill & decode) |
+| `qwen4` | [Kintsugi-Qwen4-35B-A3B](https://huggingface.co/schneewolflabs/Kintsugi-Qwen4-35B-A3B) | 35B / 3B | Hybrid Gated DeltaNet linear attention (30/40 layers) + QSA sparse full attention (10/40), Hyper-Connections (hc=4), PLE n-gram conv, 256 experts top-8 + shared. Pure-CUDA `sm_80+` BF16 WMMA backend (18.9 GB VRAM): **2,484 tok/s** (157 tok) / **3,822 tok/s** (589 tok) prefill, **126–130 tok/s** decode on RTX A6000 (beating `llama.cpp` on prefill & decode); **CPU-only** up to **111 tok/s prefill / 11.0 tok/s (Q8) / 16.3 tok/s (`Q4_DENSE_Q4=1`) decode** on 12 cores |
 | `qwen35` | [Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) | 35B / 3B | Hybrid gated-delta-net linear attention (30 of 40 layers) + full attention, 256 experts top-8 + shared ([docs](docs/linear-attention.md), [bench](docs/engine-comparison.md)) |
 | `inkling` | [Thinking Machines Inkling](https://huggingface.co/thinkingmachines/Inkling) | 975B / 41B | Streamed from NVMe on a workstation. Learned rel-bias, short-convs, MTP, LoRA ([docs](docs/inkling.md)) |
 | `inkling` | [Inkling-Small](https://huggingface.co/thinkingmachines/Inkling-Small) | ~266B / ~10B | Same engine, no code changes — a pure scale-down. 131 GiB int4 fits in RAM ([docs](docs/inkling.md)) |
@@ -171,9 +171,10 @@ FlashAttention-2 WMMA SDPA, Marlin-style BF16 Q4 MoE) vs `llama.cpp` (`Qwen4-35B
 
 | Benchmark | `llama.cpp` | `sabrewing` (`qwen4`) | Delta |
 |---|---:|---:|---:|
-| Prefill (157 tok / `pp128`) | 1,854 tok/s | **2,484.3 tok/s** | **+34.0%** |
-| Prefill (589 tok / `pp512`) | 3,279 tok/s | **3,694.6 tok/s** | **+12.7%** |
-| Decode (`tg128`, single-stream) | 112.25 tok/s | **128.6–129.5 tok/s** | **+15.0%** |
+| GPU Prefill (157 tok / `pp128`) | 1,854 tok/s | **2,484.3 tok/s** | **+34.0%** |
+| GPU Prefill (589 tok / `pp512`) | 3,279 tok/s | **3,822.3 tok/s** | **+16.6%** |
+| GPU Decode (`tg128`, single-stream) | 112.25 tok/s | **126–130 tok/s** | **+15%** |
+| CPU-only (`NOCUDA=1`, 12C, Q8_0 / `Q4_DENSE_Q4=1`) | — | **107–111 tok/s prefill · 11.0 / 16.3 tok/s decode** | — |
 
 ### Laguna 118B (single A6000 48 GB)
 
