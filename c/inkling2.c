@@ -64,6 +64,7 @@ static int g_prof = 0;
 static int g_gpu_layers = -1;  /* INK2_GPU_LAYERS=N: cap expert layers on GPU (-1 = auto-fit VRAM) */
 static int g_oracle_gpu = 0;   /* INK2_ORACLE_GPU=1: run oracle against GPU backend */
 static int g_dense_q8 = 1;     /* Q8_0 (group-32) dense weights by default; INK2_DENSE_BF16=1 disables */
+static int g_dense_q4 = 0;     /* INK2_DENSE_Q4=1: Q4_0 (group-32, BF16 scales) for CPU dense proj + lm_head */
 static inline int use_bf16_kv(void) { return !g_exact && !g_f32_kv; }
 static inline int use_dense_q8(void) { return g_dense_q8 && !g_exact && !g_f32_act; }
 static double g_t_res, g_t_lgate, g_t_aproj, g_t_sdpa, g_t_conv, g_t_moer, g_t_moee, g_t_head;
@@ -107,7 +108,7 @@ static inline int sl_of(const Cfg *c, int p, int i) {
 #define L_HD(c,i)    ((c)->local[i] ? (c)->swa_hd    : (c)->head_dim)
 #define L_EXT(c,i)   ((c)->local[i] ? (c)->window    : (c)->rel_extent)
 
-typedef struct { const float *f; const uint16_t *b; void *d; const int8_t *q8; const float *q8s; } Wt;
+typedef struct { const float *f; const uint16_t *b; void *d; const int8_t *q8; const float *q8s; const uint8_t *q4; const uint16_t *q4s; } Wt;
 
 typedef struct {
     float *in_ln;                         /* local: attn_norm */
@@ -393,7 +394,7 @@ static Wt load_w(Model *m, const char *name, int64_t O, int64_t I) {
                 name, (long long)t->numel, (long long)O, (long long)I);
         exit(1);
     }
-    Wt w = {NULL, NULL, NULL, NULL, NULL};
+    Wt w = {NULL, NULL, NULL, NULL, NULL, NULL, NULL};
     if (t->dtype == 0) {
         uint16_t *p = malloc((size_t)t->numel * sizeof(uint16_t));
         if (!p) { fprintf(stderr, "OOM for %s\n", name); exit(1); }
@@ -612,11 +613,271 @@ static inline void ink2_deq_q8_f32(float *dst, const int8_t *q, const float *s,
 }
 #endif
 
+#if defined(__AVX512VNNI__) && defined(__AVX512F__)
+/* Quantize x[I] to per-32-group symmetric int8 for AVX-512 VNNI Q8_0 GEMV.
+ * Using w_u8 = w_s8 ^ 0x80 (= w_s8 + 128), dpbusd(w_u8, x_s8) = dot(w_s8, x_s8) + 128*sum(x_s8). */
+static void ink2_quant_x_q8_g32(int8_t *xs8, float *xsc, float *xcorr, const float *x, int I) {
+    const int ng = I >> 5;
+    const __m512 absm = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    const __m512 vmin = _mm512_set1_ps(-127.f), vmax = _mm512_set1_ps(127.f);
+    for (int g = 0; g < ng; g++) {
+        __m512 v0 = _mm512_loadu_ps(x + g * 32);
+        __m512 v1 = _mm512_loadu_ps(x + g * 32 + 16);
+        float am = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_and_ps(v0, absm), _mm512_and_ps(v1, absm)));
+        float sc = am / 127.f;
+        float inv = sc > 1e-12f ? (1.f / sc) : 0.f;
+        __m512 vinv = _mm512_set1_ps(inv);
+        __m512i q0 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(v0, vinv), vmin), vmax));
+        __m512i q1 = _mm512_cvtps_epi32(_mm512_min_ps(_mm512_max_ps(_mm512_mul_ps(v1, vinv), vmin), vmax));
+        int32_t xsum = _mm512_reduce_add_epi32(_mm512_add_epi32(q0, q1));
+        _mm_storeu_si128((__m128i *)(xs8 + g * 32),      _mm512_cvtsepi32_epi8(q0));
+        _mm_storeu_si128((__m128i *)(xs8 + g * 32 + 16), _mm512_cvtsepi32_epi8(q1));
+        xsc[g] = sc;
+        xcorr[g] = -128.f * (float)xsum * sc;
+    }
+}
+
+/* AVX-512 VNNI 1-row sequential Q8_0 GEMV: 1 DRAM stream/core, 64B cache-line loads + vpdpbusd (I % 64 == 0). */
+static void ink2_q8_gemv_vnni_range(float *y, const int8_t *xs8, const float *xsc, const float *xcorr,
+                                    const int8_t *q, const float *s, int I, int o0, int o1) {
+    const int ng = I >> 5;
+    const __m512i sign = _mm512_set1_epi8((char)0x80);
+    const __m512i zero = _mm512_setzero_si512();
+    for (int o = o0; o < o1; o++) {
+        const int8_t *q0 = q + (int64_t)o * I;
+        const float *s0 = s + (int64_t)o * ng;
+        __m512 a0 = _mm512_setzero_ps();
+        float c0 = 0.f;
+        for (int g = 0; g < ng; g += 2) {
+            const int k = g * 32;
+            __m512i xv = _mm512_loadu_si512((const __m512i *)(xs8 + k));
+            __m512i d0 = _mm512_dpbusd_epi32(zero, _mm512_xor_si512(_mm512_loadu_si512((const __m512i *)(q0 + k)), sign), xv);
+            __m512 sc0 = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(s0[g] * xsc[g])), _mm256_set1_ps(s0[g + 1] * xsc[g + 1]), 1);
+            a0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), sc0, a0);
+            c0 += s0[g] * xcorr[g] + s0[g + 1] * xcorr[g + 1];
+        }
+        y[o] = _mm512_reduce_add_ps(a0) + c0;
+    }
+}
+
+/* AVX-512 VNNI 1-row sequential Q4_0 (group-32, BF16 scale) GEMV: 32B -> 64 weights/step (0.5625 B/w)! */
+static inline float ink2_bf16_f32(uint16_t h) {
+    uint32_t u = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static void ink2_q4_gemv_vnni_range(float *y, const int8_t *xs8, const float *xsc, const float *xcorr,
+                                    const uint8_t *q, const uint16_t *s, int I, int o0, int o1) {
+    const int ng = I >> 5, rb = I >> 1;
+    const __m256i m0f = _mm256_set1_epi8(0x0F);
+    const __m512i zero = _mm512_setzero_si512();
+    for (int o = o0; o < o1; o++) {
+        const uint8_t *p = q + (int64_t)o * rb;
+        const uint16_t *s0 = s + (int64_t)o * ng;
+        __m512 a0 = _mm512_setzero_ps();
+        float c0 = 0.f;
+        for (int g = 0; g < ng; g += 2) {
+            const int k = g * 32;
+            __m256i pk = _mm256_loadu_si256((const __m256i *)(p + (k >> 1)));
+            __m256i lo = _mm256_and_si256(pk, m0f);
+            __m256i hi = _mm256_and_si256(_mm256_srli_epi16(pk, 4), m0f);
+            __m256i g0_u8 = _mm256_permute2x128_si256(_mm256_unpacklo_epi8(lo, hi), _mm256_unpackhi_epi8(lo, hi), 0x20);
+            __m256i g1_u8 = _mm256_permute2x128_si256(_mm256_unpacklo_epi8(lo, hi), _mm256_unpackhi_epi8(lo, hi), 0x31);
+            __m512i wu = _mm512_inserti64x4(_mm512_castsi256_si512(g0_u8), g1_u8, 1);
+            __m512i xv = _mm512_loadu_si512((const __m512i *)(xs8 + k));
+            __m512i d0 = _mm512_dpbusd_epi32(zero, wu, xv);
+            float sc_g0 = ink2_bf16_f32(s0[g]), sc_g1 = ink2_bf16_f32(s0[g + 1]);
+            __m512 sc = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(sc_g0 * xsc[g])),
+                                           _mm256_set1_ps(sc_g1 * xsc[g + 1]), 1);
+            a0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(d0), sc, a0);
+            c0 += (sc_g0 * xcorr[g] + sc_g1 * xcorr[g + 1]) * 0.0625f;
+        }
+        y[o] = _mm512_reduce_add_ps(a0) + c0;
+    }
+}
+#endif
+
+static void ink2_quant_bf16_q4_g32(const uint16_t *w, int64_t O, int64_t I,
+                                   uint8_t **out_q, uint16_t **out_s) {
+    const int64_t ng = I / 32, rb = I / 2;
+    uint8_t *q = malloc((size_t)(O * rb));
+    uint16_t *s = u16alloc(O * ng);
+    if (!q) { fprintf(stderr, "OOM\n"); exit(1); }
+    #pragma omp parallel for schedule(static) if (O >= 32)
+    for (int64_t o = 0; o < O; o++) {
+        const uint16_t *wr = w + o * I;
+        uint8_t *qr = q + o * rb;
+        uint16_t *sr = s + o * ng;
+        for (int64_t g = 0; g < ng; g++) {
+            float buf[32], am = 0.f;
+            for (int c = 0; c < 32; c++) {
+                uint32_t u = (uint32_t)wr[g * 32 + c] << 16;
+                float v; memcpy(&v, &u, 4);
+                buf[c] = v;
+                float a = fabsf(v);
+                if (a > am) am = a;
+            }
+            float sc = am / 7.f;
+            uint32_t su; memcpy(&su, &sc, 4);
+            uint16_t sh = (uint16_t)((su + 0x7FFFu + ((su >> 16) & 1u)) >> 16);
+            sr[g] = sh;
+            uint32_t su2 = (uint32_t)sh << 16;
+            float sc2; memcpy(&sc2, &su2, 4);
+            float inv = sc2 > 0.f ? (1.f / sc2) : 0.f;
+            for (int c = 0; c < 16; c++) {
+                int v0 = (int)lrintf(buf[2 * c] * inv) + 8;
+                int v1 = (int)lrintf(buf[2 * c + 1] * inv) + 8;
+                if (v0 < 0) v0 = 0; else if (v0 > 15) v0 = 15;
+                if (v1 < 0) v1 = 0; else if (v1 > 15) v1 = 15;
+                qr[g * 16 + c] = (uint8_t)(v0 | (v1 << 4));
+            }
+        }
+    }
+    *out_q = q; *out_s = s;
+}
+
+static void ink2_q4_gemv_range(float *y, const float *x, const uint8_t *q, const uint16_t *s,
+                               int I, int o0, int o1) {
+    const int ng = I >> 5, rb = I >> 1;
+#if defined(__AVX512F__)
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m512 v8 = _mm512_set1_ps(8.f);
+    for (int o = o0; o < o1; o++) {
+        const uint8_t *p = q + (int64_t)o * rb;
+        const uint16_t *s0 = s + (int64_t)o * ng;
+        __m512 acc = _mm512_setzero_ps();
+        for (int g = 0; g < ng; g++) {
+            uint32_t su = (uint32_t)s0[g] << 16;
+            float sc; memcpy(&sc, &su, 4);
+            __m128i b = _mm_loadu_si128((const __m128i *)(p + g * 16));
+            __m128i lo = _mm_and_si128(b, m0f), hi = _mm_and_si128(_mm_srli_epi16(b, 4), m0f);
+            __m512 t = _mm512_mul_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi))), v8), _mm512_loadu_ps(x + g * 32));
+            t = _mm512_fmadd_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo, hi))), v8), _mm512_loadu_ps(x + g * 32 + 16), t);
+            acc = _mm512_fmadd_ps(t, _mm512_set1_ps(sc), acc);
+        }
+        y[o] = _mm512_reduce_add_ps(acc);
+    }
+#else
+    for (int o = o0; o < o1; o++) {
+        const uint8_t *p = q + (int64_t)o * rb;
+        const uint16_t *s0 = s + (int64_t)o * ng;
+        float acc = 0.f;
+        for (int g = 0; g < ng; g++) {
+            uint32_t su = (uint32_t)s0[g] << 16;
+            float sc; memcpy(&sc, &su, 4);
+            float t = 0.f;
+            for (int c = 0; c < 16; c++) {
+                uint8_t b = p[g * 16 + c];
+                t += ((int)(b & 0xF) - 8) * x[g * 32 + 2 * c] + ((int)(b >> 4) - 8) * x[g * 32 + 2 * c + 1];
+            }
+            acc += t * sc;
+        }
+        y[o] = acc;
+    }
+#endif
+}
+
+#if defined(MOE_HAS_BF16)
+static inline void ink2_deq_q4_bf16(uint16_t *dst, const uint8_t *q, const uint16_t *s,
+                                    int o0, int mo, int I) {
+    const int ng = I >> 5, rb = I >> 1;
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m512 v8 = _mm512_set1_ps(8.f);
+    for (int r = 0; r < mo; r++) {
+        const uint8_t *qr = q + (int64_t)(o0 + r) * rb;
+        const uint16_t *sr = s + (int64_t)(o0 + r) * ng;
+        uint16_t *dr = dst + (int64_t)r * I;
+        for (int g = 0; g < ng; g++) {
+            uint32_t su = (uint32_t)sr[g] << 16;
+            float scf; memcpy(&scf, &su, 4);
+            __m512 sc = _mm512_set1_ps(scf);
+            __m128i b = _mm_loadu_si128((const __m128i *)(qr + g * 16));
+            __m128i lo = _mm_and_si128(b, m0f), hi = _mm_and_si128(_mm_srli_epi16(b, 4), m0f);
+            __m512 v0 = _mm512_mul_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpacklo_epi8(lo, hi))), v8), sc);
+            __m512 v1 = _mm512_mul_ps(_mm512_sub_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(_mm_unpackhi_epi8(lo, hi))), v8), sc);
+            _mm512_storeu_si512(dr + g * 32, (__m512i)_mm512_cvtne2ps_pbh(v1, v0));
+        }
+    }
+}
+#endif
+
+static void matmul_q4_g32(float *y, const float *x, const uint8_t *q, const uint16_t *s,
+                          int S, int I, int O) {
+    if (S == 1) {
+        const int blk = 64, nt = (O + blk - 1) / blk;
+#if defined(__AVX512VNNI__) && defined(__AVX512F__)
+        if (!g_exact && !g_no_vnni && (I % 64) == 0 && I <= 8192) {
+            int8_t xs8[8192];
+            float xsc[256], xcorr[256];
+            ink2_quant_x_q8_g32(xs8, xsc, xcorr, x, I);
+            #pragma omp parallel for schedule(static) if (nt >= 4)
+            for (int t = 0; t < nt; t++) {
+                int o0 = t * blk, o1 = o0 + blk < O ? o0 + blk : O;
+                ink2_q4_gemv_vnni_range(y, xs8, xsc, xcorr, q, s, I, o0, o1);
+            }
+            return;
+        }
+#endif
+        #pragma omp parallel for schedule(static) if (nt >= 4)
+        for (int t = 0; t < nt; t++) {
+            int o0 = t * blk, o1 = o0 + blk < O ? o0 + blk : O;
+            ink2_q4_gemv_range(y, x, q, s, I, o0, o1);
+        }
+        return;
+    }
+#if defined(MOE_HAS_BF16)
+    if (!g_f32_act && (I % 32 == 0)) {
+        uint16_t *xh = u16alloc((int64_t)S * I);
+        #pragma omp parallel for schedule(static) if (S >= 8)
+        for (int s0 = 0; s0 < S; s0++)
+            moe_f32_to_bf16_rows(xh + (int64_t)s0 * I, x + (int64_t)s0 * I, 1, I);
+        const int nt = (O + MOE_TO - 1) / MOE_TO;
+        const int ch = S <= 128 ? S : 128;
+        #pragma omp parallel if (MOE_MM_PAR(S, O))
+        {
+            uint16_t wb_stk[MOE_TO * 4096];
+            uint16_t *wb = I <= 4096 ? wb_stk : u16alloc((int64_t)MOE_TO * I);
+            for (int s0 = 0; s0 < S; s0 += ch) {
+                const int sn = S - s0 < ch ? S - s0 : ch;
+                #pragma omp for schedule(static) nowait
+                for (int t = 0; t < nt; t++) {
+                    int o = t * MOE_TO, mo = O - o < MOE_TO ? O - o : MOE_TO;
+                    ink2_deq_q4_bf16(wb, q, s, o, mo, I);
+                    moe_tile_bf16(y + (int64_t)s0 * O + o, O,
+                                  xh + (int64_t)s0 * I, I, sn, I, wb, I, mo, NULL);
+                }
+            }
+            if (I > 4096) free(wb);
+        }
+        free(xh);
+        return;
+    }
+#endif
+    #pragma omp parallel for schedule(static) if (S * O >= 256)
+    for (int s0 = 0; s0 < S; s0++)
+        ink2_q4_gemv_range(y + (int64_t)s0 * O, x + (int64_t)s0 * I, q, s, I, 0, O);
+}
+
 static void matmul_q8_g32(float *y, const float *x, const int8_t *q, const float *s,
                           int S, int I, int O) {
     if (S == 1) {
         const int blk = 64;
         const int nt = (O + blk - 1) / blk;
+#if defined(__AVX512VNNI__) && defined(__AVX512F__)
+        if (!g_exact && !g_no_vnni && (I % 64) == 0 && I <= 8192) {
+            int8_t xs8[8192];
+            float xsc[256], xcorr[256];
+            ink2_quant_x_q8_g32(xs8, xsc, xcorr, x, I);
+            #pragma omp parallel for schedule(static) if (nt >= 4)
+            for (int t = 0; t < nt; t++) {
+                int o0 = t * blk, o1 = o0 + blk < O ? o0 + blk : O;
+                ink2_q8_gemv_vnni_range(y, xs8, xsc, xcorr, q, s, I, o0, o1);
+            }
+            return;
+        }
+#endif
         #pragma omp parallel for schedule(static) if (nt >= 4)
         for (int t = 0; t < nt; t++) {
             int o0 = t * blk, o1 = o0 + blk < O ? o0 + blk : O;
@@ -716,6 +977,7 @@ static void matmul_q8_g32(float *y, const float *x, const int8_t *q, const float
 }
 
 static void mmw(float *y, const float *x, Wt w, int S, int I, int O) {
+    if (w.q4) { matmul_q4_g32(y, x, w.q4, w.q4s, S, I, O); return; }
     if (w.q8) { matmul_q8_g32(y, x, w.q8, w.q8s, S, I, O); return; }
     int rx = (!g_exact && !g_f32_act && S > 1);
     if (w.b) matmul_bf16_k(y, x, w.b, S, I, O, rx, g_exact);
@@ -1154,21 +1416,41 @@ static void wt_quantize_cpu(Wt *w, int64_t O, int64_t I) {
     w->q8s = s;
 }
 
+static void wt_quantize_cpu_q4(Wt *w, int64_t O, int64_t I) {
+    if (!w->b || (I % 32 != 0)) return;
+    uint8_t *q = NULL;
+    uint16_t *s = NULL;
+    ink2_quant_bf16_q4_g32(w->b, O, I, &q, &s);
+    free((void *)w->b);
+    w->b = NULL;
+    w->q4 = q;
+    w->q4s = s;
+}
+
 static void quantize_model_cpu_q8(Model *m) {
     const Cfg *c = &m->c;
     const int D = c->D, dr = c->d_rel;
     if (!m->lm_head.b && !m->L[0].q.b) return;
-    wt_quantize_cpu(&m->lm_head, c->unpad_vocab, D);
+    if (g_dense_q4) wt_quantize_cpu_q4(&m->lm_head, c->unpad_vocab, D);
+    else            wt_quantize_cpu(&m->lm_head, c->unpad_vocab, D);
     for (int i = 0; i < c->n_layers; i++) {
         Layer *L = &m->L[i];
         const int H = L_HEADS(c, i), KV = L_KV(c, i), hd = L_HD(c, i);
         const int qdim = H * hd, kvdim = KV * hd;
-        wt_quantize_cpu(&L->q, qdim, D);
-        wt_quantize_cpu(&L->k, kvdim, D);
-        wt_quantize_cpu(&L->v, kvdim, D);
+        if (g_dense_q4) {
+            wt_quantize_cpu_q4(&L->q, qdim, D);
+            wt_quantize_cpu_q4(&L->k, kvdim, D);
+            wt_quantize_cpu_q4(&L->v, kvdim, D);
+            wt_quantize_cpu_q4(&L->o, D, qdim);
+            wt_quantize_cpu_q4(&L->ag, qdim, D);
+        } else {
+            wt_quantize_cpu(&L->q, qdim, D);
+            wt_quantize_cpu(&L->k, kvdim, D);
+            wt_quantize_cpu(&L->v, kvdim, D);
+            wt_quantize_cpu(&L->o, D, qdim);
+            wt_quantize_cpu(&L->ag, qdim, D);
+        }
         wt_quantize_cpu(&L->r, (int64_t)H * dr, D);
-        wt_quantize_cpu(&L->o, D, qdim);
-        wt_quantize_cpu(&L->ag, qdim, D);
         wt_quantize_cpu(&L->sink, H, D);
         wt_quantize_cpu(&L->router, c->E, D);
         if (c->loop_p > 1 && i >= c->loop_s && i < c->loop_e) {
@@ -1568,13 +1850,46 @@ static void ink2_attn_proj6(const Layer *L, int D, int qdim, int kvdim, int H, i
         int off[7]; off[0] = 0;
         for (int p = 0; p < 6; p++) off[p + 1] = off[p] + (ps[p].O + blk - 1) / blk;
         const int tot = off[6];
+#if defined(__AVX512VNNI__) && defined(__AVX512F__)
+        int use_vnni = (!g_no_vnni && (D % 64) == 0 && D <= 8192 &&
+                        (L->q.q8 || L->k.q8 || L->v.q8 || L->r.q8 || L->ag.q8 || L->sink.q8 ||
+                         L->q.q4 || L->k.q4 || L->v.q4 || L->ag.q4));
+        int8_t xs8_q[8192], xs8_k[8192], xs8_v[8192];
+        float xsc_q[256], xsc_k[256], xsc_v[256];
+        float xcr_q[256], xcr_k[256], xcr_v[256];
+        const int8_t *xs8_p[6] = { xs8_q, xs8_q, xs8_q, xs8_q, xs8_q, xs8_q };
+        const float  *xsc_p[6] = { xsc_q, xsc_q, xsc_q, xsc_q, xsc_q, xsc_q };
+        const float  *xcr_p[6] = { xcr_q, xcr_q, xcr_q, xcr_q, xcr_q, xcr_q };
+        if (use_vnni) {
+            ink2_quant_x_q8_g32(xs8_q, xsc_q, xcr_q, xq, D);
+            if (xk != xq) {
+                ink2_quant_x_q8_g32(xs8_k, xsc_k, xcr_k, xk, D);
+                xs8_p[1] = xs8_k; xsc_p[1] = xsc_k; xcr_p[1] = xcr_k;
+            }
+            if (xv != xq) {
+                if (xv == xk) { xs8_p[2] = xs8_k; xsc_p[2] = xsc_k; xcr_p[2] = xcr_k; }
+                else {
+                    ink2_quant_x_q8_g32(xs8_v, xsc_v, xcr_v, xv, D);
+                    xs8_p[2] = xs8_v; xsc_p[2] = xsc_v; xcr_p[2] = xcr_v;
+                }
+            }
+        }
+#endif
         #pragma omp parallel for schedule(static) if (tot >= 4)
         for (int job = 0; job < tot; job++) {
             int p = 0;
             while (job >= off[p + 1]) p++;
             int bi = job - off[p];
             int o0 = bi * blk, o1 = o0 + blk < ps[p].O ? o0 + blk : ps[p].O;
-            if (ps[p].w.q8)     ink2_q8_gemv_range(ps[p].y, ps[p].x, ps[p].w.q8, ps[p].w.q8s, D, o0, o1);
+#if defined(__AVX512VNNI__) && defined(__AVX512F__)
+            if (ps[p].w.q4 && use_vnni)
+                ink2_q4_gemv_vnni_range(ps[p].y, xs8_p[p], xsc_p[p], xcr_p[p], ps[p].w.q4, ps[p].w.q4s, D, o0, o1);
+            else if (ps[p].w.q8 && use_vnni)
+                ink2_q8_gemv_vnni_range(ps[p].y, xs8_p[p], xsc_p[p], xcr_p[p], ps[p].w.q8, ps[p].w.q8s, D, o0, o1);
+            else
+#endif
+            if (ps[p].w.q4)     ink2_q4_gemv_range(ps[p].y, ps[p].x, ps[p].w.q4, ps[p].w.q4s, D, o0, o1);
+            else if (ps[p].w.q8) ink2_q8_gemv_range(ps[p].y, ps[p].x, ps[p].w.q8, ps[p].w.q8s, D, o0, o1);
             else if (ps[p].w.b) moe_bf16_gemv_range(ps[p].y, ps[p].x, ps[p].w.b, D, o0, o1);
             else                moe_f32_gemv_range(ps[p].y, ps[p].x, ps[p].w.f, D, o0, o1);
         }
@@ -1583,7 +1898,8 @@ static void ink2_attn_proj6(const Layer *L, int D, int qdim, int kvdim, int H, i
 #endif
 #if defined(MOE_HAS_BF16)
     if (S > 1 && !g_exact && !g_f32_act && D % 32 == 0 &&
-        (L->q.b || L->q.q8) && (L->k.b || L->k.q8) && (L->v.b || L->v.q8) && (L->ag.b || L->ag.q8) &&
+        (L->q.b || L->q.q8 || L->q.q4) && (L->k.b || L->k.q8 || L->k.q4) &&
+        (L->v.b || L->v.q8 || L->v.q4) && (L->ag.b || L->ag.q8 || L->ag.q4) &&
         !L->q.d && !L->k.d && !L->v.d && !L->r.d && !L->ag.d && !L->sink.d) {
         uint16_t *xh_q = u16alloc((int64_t)S * D);
         uint16_t *xh_k = (xk == xq) ? xh_q : u16alloc((int64_t)S * D);
@@ -1600,9 +1916,9 @@ static void ink2_attn_proj6(const Layer *L, int D, int qdim, int kvdim, int H, i
         ps[nps++] = (BF16Proj){ q,  xh_q, L->q,  qdim  };
         ps[nps++] = (BF16Proj){ k,  xh_k, L->k,  kvdim };
         ps[nps++] = (BF16Proj){ vv, xh_v, L->v,  kvdim };
-        if (L->r.b || L->r.q8)       ps[nps++] = (BF16Proj){ rr, xh_q, L->r,    H * dr };
+        if (L->r.b || L->r.q8 || L->r.q4)       ps[nps++] = (BF16Proj){ rr, xh_q, L->r,    H * dr };
         ps[nps++] = (BF16Proj){ gt, xh_q, L->ag, qdim  };
-        if (L->sink.b || L->sink.q8) ps[nps++] = (BF16Proj){ sk, xh_q, L->sink, H      };
+        if (L->sink.b || L->sink.q8 || L->sink.q4) ps[nps++] = (BF16Proj){ sk, xh_q, L->sink, H      };
         int off[7]; off[0] = 0;
         for (int p = 0; p < nps; p++) off[p + 1] = off[p] + (ps[p].O + MOE_TO - 1) / MOE_TO;
         const int tot = off[nps];
@@ -1620,8 +1936,9 @@ static void ink2_attn_proj6(const Layer *L, int D, int qdim, int kvdim, int H, i
                     int t = job - off[p];
                     int o = t * MOE_TO, mo = ps[p].O - o < MOE_TO ? ps[p].O - o : MOE_TO;
                     const uint16_t *wptr;
-                    if (ps[p].w.q8) { ink2_deq_q8_bf16(wb, ps[p].w.q8, ps[p].w.q8s, o, mo, D); wptr = wb; }
-                    else            { wptr = ps[p].w.b + (int64_t)o * D; }
+                    if (ps[p].w.q4)      { ink2_deq_q4_bf16(wb, ps[p].w.q4, ps[p].w.q4s, o, mo, D); wptr = wb; }
+                    else if (ps[p].w.q8) { ink2_deq_q8_bf16(wb, ps[p].w.q8, ps[p].w.q8s, o, mo, D); wptr = wb; }
+                    else                 { wptr = ps[p].w.b + (int64_t)o * D; }
                     moe_tile_bf16(ps[p].y + (int64_t)s0 * ps[p].O + o, ps[p].O,
                                   ps[p].xh + (int64_t)s0 * D, D, sn, D,
                                   wptr, D, mo, NULL);
@@ -3827,6 +4144,7 @@ int main(int argc, char **argv) {
     if (getenv("INK2_GPU_LAYERS")) g_gpu_layers = atoi(getenv("INK2_GPU_LAYERS"));
     if (getenv("INK2_ORACLE_GPU")) g_oracle_gpu = 1;
     if (getenv("INK2_DENSE_BF16") && atoi(getenv("INK2_DENSE_BF16")) != 0) g_dense_q8 = 0;
+    if (getenv("INK2_DENSE_Q4") && atoi(getenv("INK2_DENSE_Q4")) != 0) g_dense_q4 = 1;
     const char *ref = NULL, *pfile = NULL, *prompt = NULL;
     int n_gen = 64;
     float temp = 0.f, top_p = 0.95f;
