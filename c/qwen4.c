@@ -500,7 +500,10 @@ static void upload_cuda_model(Model *m) {
             gL->idx_qn = up_f32(L->idx_qn, (size_t)c->idx_hd, &bytes);
             gL->idx_kn = up_f32(L->idx_kn, (size_t)c->idx_hd, &bytes);
         }
-        bytes += q4_cuda_upload_wt_f32(&gL->router, L->router, c->E, c->D);
+        if (m->res_dt == 1)
+            bytes += q4_cuda_upload_wt_f32_as_bf16(&gL->router, L->router, c->E, c->D);
+        else
+            bytes += q4_cuda_upload_wt_f32(&gL->router, L->router, c->E, c->D);
         gL->sgate = up_f32(L->sgate, (size_t)c->D, &bytes);
         bytes += up_wt(m, &gL->sg, L->sg, c->shared_I, c->D);
         bytes += up_wt(m, &gL->su, L->su, c->shared_I, c->D);

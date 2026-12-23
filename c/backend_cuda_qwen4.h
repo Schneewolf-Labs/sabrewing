@@ -102,6 +102,7 @@ void   q4_cuda_free(void *d);
  * halving VRAM & memory bandwidth) or raw BF16. Returns bytes uploaded to VRAM. */
 size_t q4_cuda_upload_wt_bf16(Q4CudaWt *dst, const uint16_t *h_bf16, int O, int I, int use_q8);
 size_t q4_cuda_upload_wt_f32(Q4CudaWt *dst, const float *h_f32, int O, int I);
+size_t q4_cuda_upload_wt_f32_as_bf16(Q4CudaWt *dst, const float *h_f32, int O, int I);
 
 int  q4_cuda_state_init(const Q4CudaModel *gm, Q4CudaState *gs, int max_ctx);
 void q4_cuda_state_free(Q4CudaState *gs);

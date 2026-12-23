@@ -99,6 +99,23 @@ extern "C" size_t q4_cuda_upload_wt_f32(Q4CudaWt *dst, const float *h_f32, int O
     return dst->d ? nb : 0;
 }
 
+extern "C" size_t q4_cuda_upload_wt_f32_as_bf16(Q4CudaWt *dst, const float *h_f32, int O, int I) {
+    memset(dst, 0, sizeof(*dst));
+    if (!g_ok || !h_f32) return 0;
+    size_t n = (size_t)O * I;
+    uint16_t *hb = (uint16_t *)malloc(n * 2);
+    if (!hb) return q4_cuda_upload_wt_f32(dst, h_f32, O, I);
+    for (size_t i = 0; i < n; i++) {
+        uint32_t u; memcpy(&u, &h_f32[i], 4);
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        hb[i] = (uint16_t)(u >> 16);
+    }
+    dst->d = cuda_common_upload(hb, n * 2);
+    free(hb);
+    dst->is_bf16 = 1;
+    return dst->d ? n * 2 : 0;
+}
+
 /* ---------------- device math helpers ---------------- */
 __device__ __forceinline__ float q4_sig(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float q4_silu(float x) { return x / (1.f + expf(-x)); }
@@ -379,7 +396,15 @@ __global__ void q4_gemm_warp_kernel(const void * __restrict__ W_raw,
         }
     } else if constexpr (MODE == 1) {
         const __nv_bfloat16 *w = (const __nv_bfloat16 *)W_raw + (size_t)o * I;
-        for (int i = lane; i < I; i += 32) acc += __bfloat162float(w[i]) * xs[i];
+        if ((I & 7) == 0) {
+            int n8 = I >> 3;
+            const uint4 *wv = reinterpret_cast<const uint4 *>(w);
+            const float4 *xv = reinterpret_cast<const float4 *>(xs);
+            for (int i = lane; i < n8; i += 32)
+                acc += dot8_bf16_f32(__ldcs(wv + i), __ldg(xv + i * 2), __ldg(xv + i * 2 + 1));
+        } else {
+            for (int i = lane; i < I; i += 32) acc += __bfloat162float(w[i]) * xs[i];
+        }
     } else {
         const float *w = (const float *)W_raw + (size_t)o * I;
         for (int i = lane; i < I; i += 32) acc += w[i] * xs[i];
@@ -564,6 +589,208 @@ __global__ void q4_gemm_bf16_tc_kernel(const __nv_bfloat16 * __restrict__ W,
 #endif
 }
 
+/* Fused S=1 HC w_down (Q8_0, lr rows) + w_inj (BF16, hc rows) in ONE launch!
+ * Blocks 0..lr-1 compute dn[o] = silu((W_down[o] . hn) * inv_hc).
+ * Blocks lr..lr+hc-1 compute inj[g] = 2 * sigmoid((W_inj[g] . hn) * inv_hc). */
+__global__ void q4_hc_down_inj_s1_q8_kernel(const int8_t * __restrict__ Wd,
+                                            const float * __restrict__ Sd,
+                                            const __nv_bfloat16 * __restrict__ Wi,
+                                            const float * __restrict__ hn,
+                                            float * __restrict__ dn,
+                                            float * __restrict__ inj,
+                                            int hcD, int lr, int hc, float inv_hc) {
+    int b = blockIdx.x;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    __shared__ float sm[8];
+    const float4 *xv = reinterpret_cast<const float4 *>(hn);
+    float acc = 0.f;
+    if (b < lr) {
+        int ng = hcD >> 5, n16 = hcD >> 4;
+        const uint4 *wr = reinterpret_cast<const uint4 *>(Wd + (size_t)b * hcD);
+        const float *sr = Sd + (size_t)b * ng;
+        for (int g = tid; g < n16; g += blockDim.x) {
+            float4 x0 = __ldg(xv + g * 4), x1 = __ldg(xv + g * 4 + 1);
+            float4 x2 = __ldg(xv + g * 4 + 2), x3 = __ldg(xv + g * 4 + 3);
+            acc += dot16_s8_f32(__ldcs(wr + g), x0, x1, x2, x3) * __ldcs(sr + (g >> 1));
+        }
+        acc = warp_sum(acc);
+        if (!lane) sm[wid] = acc;
+        __syncthreads();
+        if (wid == 0) {
+            float tot = warp_sum((lane < (blockDim.x >> 5)) ? sm[lane] : 0.f);
+            if (!lane) dn[b] = q4_silu(tot * inv_hc);
+        }
+    } else if (Wi && inj) {
+        int g = b - lr;
+        if (g >= hc) return;
+        int n8 = hcD >> 3;
+        const uint4 *wv = reinterpret_cast<const uint4 *>(Wi + (size_t)g * hcD);
+        for (int i = tid; i < n8; i += blockDim.x)
+            acc += dot8_bf16_f32(__ldcs(wv + i), __ldg(xv + i * 2), __ldg(xv + i * 2 + 1));
+        acc = warp_sum(acc);
+        if (!lane) sm[wid] = acc;
+        __syncthreads();
+        if (wid == 0) {
+            float tot = warp_sum((lane < (blockDim.x >> 5)) ? sm[lane] : 0.f);
+            if (!lane) inj[g] = 2.f * q4_sig(tot * inv_hc);
+        }
+    }
+}
+
+/* Fused S=1 Linear-Attention 4-projection kernel: w_qkv (Q8) + w_z (Q8) + w_b (BF16) + w_a (BF16)
+ * in ONE launch so all 4 projections run concurrently with zero under-occupancy! */
+__global__ void q4_linattn_proj4_s1_kernel(const int8_t * __restrict__ W_qkv, const float * __restrict__ S_qkv,
+                                           const int8_t * __restrict__ W_z,   const float * __restrict__ S_z,
+                                           const __nv_bfloat16 * __restrict__ W_b,
+                                           const __nv_bfloat16 * __restrict__ W_a,
+                                           const float * __restrict__ x,
+                                           float * __restrict__ out_qkv, float * __restrict__ out_z,
+                                           float * __restrict__ out_b,   float * __restrict__ out_a,
+                                           int D, int cd, int vdim, int nv,
+                                           int b_z, int b_b, int b_a) {
+    int blk = blockIdx.x;
+    int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    int ng = D >> 5, n16 = D >> 4;
+    const float4 *xv = reinterpret_cast<const float4 *>(x);
+    if (blk < b_z) {
+        int o0 = (blk * 4 + wid) * 4;
+        if (o0 >= cd) return;
+        const uint4 *w0 = reinterpret_cast<const uint4 *>(W_qkv + (size_t)o0 * D);
+        const uint4 *w1 = w0 + n16, *w2 = w1 + n16, *w3 = w2 + n16;
+        const float *s0 = S_qkv + (size_t)o0 * ng;
+        const float *s1 = s0 + ng, *s2 = s1 + ng, *s3 = s2 + ng;
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        for (int g = lane; g < n16; g += 32) {
+            float4 x0 = __ldg(xv + g * 4), x1 = __ldg(xv + g * 4 + 1);
+            float4 x2 = __ldg(xv + g * 4 + 2), x3 = __ldg(xv + g * 4 + 3);
+            int sg = g >> 1;
+            a0 += dot16_s8_f32(__ldcs(w0 + g), x0, x1, x2, x3) * __ldcs(s0 + sg);
+            a1 += dot16_s8_f32(__ldcs(w1 + g), x0, x1, x2, x3) * __ldcs(s1 + sg);
+            a2 += dot16_s8_f32(__ldcs(w2 + g), x0, x1, x2, x3) * __ldcs(s2 + sg);
+            a3 += dot16_s8_f32(__ldcs(w3 + g), x0, x1, x2, x3) * __ldcs(s3 + sg);
+        }
+        a0 = warp_sum(a0); a1 = warp_sum(a1); a2 = warp_sum(a2); a3 = warp_sum(a3);
+        if (!lane) { out_qkv[o0] = a0; out_qkv[o0 + 1] = a1; out_qkv[o0 + 2] = a2; out_qkv[o0 + 3] = a3; }
+    } else if (blk < b_b) {
+        int o0 = ((blk - b_z) * 4 + wid) * 4;
+        if (o0 >= vdim) return;
+        const uint4 *w0 = reinterpret_cast<const uint4 *>(W_z + (size_t)o0 * D);
+        const uint4 *w1 = w0 + n16, *w2 = w1 + n16, *w3 = w2 + n16;
+        const float *s0 = S_z + (size_t)o0 * ng;
+        const float *s1 = s0 + ng, *s2 = s1 + ng, *s3 = s2 + ng;
+        float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+        for (int g = lane; g < n16; g += 32) {
+            float4 x0 = __ldg(xv + g * 4), x1 = __ldg(xv + g * 4 + 1);
+            float4 x2 = __ldg(xv + g * 4 + 2), x3 = __ldg(xv + g * 4 + 3);
+            int sg = g >> 1;
+            a0 += dot16_s8_f32(__ldcs(w0 + g), x0, x1, x2, x3) * __ldcs(s0 + sg);
+            a1 += dot16_s8_f32(__ldcs(w1 + g), x0, x1, x2, x3) * __ldcs(s1 + sg);
+            a2 += dot16_s8_f32(__ldcs(w2 + g), x0, x1, x2, x3) * __ldcs(s2 + sg);
+            a3 += dot16_s8_f32(__ldcs(w3 + g), x0, x1, x2, x3) * __ldcs(s3 + sg);
+        }
+        a0 = warp_sum(a0); a1 = warp_sum(a1); a2 = warp_sum(a2); a3 = warp_sum(a3);
+        if (!lane) { out_z[o0] = a0; out_z[o0 + 1] = a1; out_z[o0 + 2] = a2; out_z[o0 + 3] = a3; }
+    } else {
+        int is_a = (blk >= b_a);
+        int o = is_a ? ((blk - b_a) * 4 + wid) : ((blk - b_b) * 4 + wid);
+        if (o >= nv) return;
+        const __nv_bfloat16 *W = is_a ? W_a : W_b;
+        float *out = is_a ? out_a : out_b;
+        int n8 = D >> 3;
+        const uint4 *wv = reinterpret_cast<const uint4 *>(W + (size_t)o * D);
+        float a = 0.f;
+        for (int i = lane; i < n8; i += 32)
+            a += dot8_bf16_f32(__ldcs(wv + i), __ldg(xv + i * 2), __ldg(xv + i * 2 + 1));
+        a = warp_sum(a);
+        if (!lane) out[o] = a;
+    }
+}
+
+/* Fused S=1 Shared Expert Launch 1: sg (Q8) + su (Q8) + silu(g)*u + sgate dot in ONE launch! */
+__global__ void q4_shared_gu_silu_s1_q8_kernel(const int8_t * __restrict__ Wg, const float * __restrict__ Sg,
+                                               const int8_t * __restrict__ Wu, const float * __restrict__ Su,
+                                               const float * __restrict__ sgate,
+                                               const float * __restrict__ x,
+                                               float * __restrict__ glu, float * __restrict__ gv_out,
+                                               int D, int SI) {
+    int blk = blockIdx.x;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    const float4 *xv = reinterpret_cast<const float4 *>(x);
+    if (blk == SI) {
+        /* Last block computes sigmoid(sgate . x) */
+        int n4 = D >> 2;
+        const float4 *wv = reinterpret_cast<const float4 *>(sgate);
+        float a = 0.f;
+        for (int i = tid; i < n4; i += blockDim.x) {
+            float4 u = wv[i], v = __ldg(xv + i);
+            a += u.x * v.x + u.y * v.y + u.z * v.z + u.w * v.w;
+        }
+        a = warp_sum(a);
+        __shared__ float sm[4];
+        if (!lane) sm[wid] = a;
+        __syncthreads();
+        if (wid == 0) {
+            float tot = warp_sum((lane < (blockDim.x >> 5)) ? sm[lane] : 0.f);
+            if (!lane) gv_out[0] = q4_sig(tot);
+        }
+        return;
+    }
+    int o = blk;
+    int ng = D >> 5, n16 = D >> 4;
+    const uint4 *wg = reinterpret_cast<const uint4 *>(Wg + (size_t)o * D);
+    const uint4 *wu = reinterpret_cast<const uint4 *>(Wu + (size_t)o * D);
+    const float *sg = Sg + (size_t)o * ng;
+    const float *su = Su + (size_t)o * ng;
+    float ag = 0.f, au = 0.f;
+    for (int g = tid; g < n16; g += blockDim.x) {
+        float4 x0 = __ldg(xv + g * 4), x1 = __ldg(xv + g * 4 + 1);
+        float4 x2 = __ldg(xv + g * 4 + 2), x3 = __ldg(xv + g * 4 + 3);
+        int sidx = g >> 1;
+        ag += dot16_s8_f32(__ldcs(wg + g), x0, x1, x2, x3) * __ldcs(sg + sidx);
+        au += dot16_s8_f32(__ldcs(wu + g), x0, x1, x2, x3) * __ldcs(su + sidx);
+    }
+    ag = warp_sum(ag); au = warp_sum(au);
+    __shared__ float smg[4], smu[4];
+    if (!lane) { smg[wid] = ag; smu[wid] = au; }
+    __syncthreads();
+    if (wid == 0) {
+        float tg = warp_sum((lane < (blockDim.x >> 5)) ? smg[lane] : 0.f);
+        float tu = warp_sum((lane < (blockDim.x >> 5)) ? smu[lane] : 0.f);
+        if (!lane) glu[o] = q4_silu(tg) * tu;
+    }
+}
+
+/* Fused S=1 Shared Expert Launch 2: mo[o] += gv[0] * (W_sd[o] . glu) */
+__global__ void q4_shared_dn_add_s1_q8_kernel(const int8_t * __restrict__ Wd, const float * __restrict__ Sd,
+                                              const float * __restrict__ glu, const float * __restrict__ gv,
+                                              float * __restrict__ mo, int SI, int D) {
+    int warp_id = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    int o0 = warp_id * 4;
+    if (o0 >= D) return;
+    int ng = SI >> 5, n16 = SI >> 4;
+    const float4 *xv = reinterpret_cast<const float4 *>(glu);
+    const uint4 *w0 = reinterpret_cast<const uint4 *>(Wd + (size_t)o0 * SI);
+    const uint4 *w1 = w0 + n16, *w2 = w1 + n16, *w3 = w2 + n16;
+    const float *s0 = Sd + (size_t)o0 * ng;
+    const float *s1 = s0 + ng, *s2 = s1 + ng, *s3 = s2 + ng;
+    float a0 = 0.f, a1 = 0.f, a2 = 0.f, a3 = 0.f;
+    for (int g = lane; g < n16; g += 32) {
+        float4 x0 = __ldg(xv + g * 4), x1 = __ldg(xv + g * 4 + 1);
+        float4 x2 = __ldg(xv + g * 4 + 2), x3 = __ldg(xv + g * 4 + 3);
+        int sg = g >> 1;
+        a0 += dot16_s8_f32(__ldcs(w0 + g), x0, x1, x2, x3) * __ldcs(s0 + sg);
+        a1 += dot16_s8_f32(__ldcs(w1 + g), x0, x1, x2, x3) * __ldcs(s1 + sg);
+        a2 += dot16_s8_f32(__ldcs(w2 + g), x0, x1, x2, x3) * __ldcs(s2 + sg);
+        a3 += dot16_s8_f32(__ldcs(w3 + g), x0, x1, x2, x3) * __ldcs(s3 + sg);
+    }
+    a0 = warp_sum(a0); a1 = warp_sum(a1); a2 = warp_sum(a2); a3 = warp_sum(a3);
+    if (!lane) {
+        float gval = gv[0];
+        mo[o0] += gval * a0; mo[o0 + 1] += gval * a1; mo[o0 + 2] += gval * a2; mo[o0 + 3] += gval * a3;
+    }
+}
+
 /* ---------------- Hyper-Connections & PLE kernels ---------------- */
 __global__ void q4_replicate_hc_kernel(float * __restrict__ hyper, const float * __restrict__ emb,
                                        int S, int hc, int D) {
@@ -732,8 +959,8 @@ __global__ void q4_gdn_ab_kernel(float * __restrict__ g, float * __restrict__ be
 
 /* Register-resident Gated DeltaNet scan for kd=128, vd=128:
  * Grid = (lin_vh, 4) = 128 blocks, Block = 32 threads (1 warp = 32 V columns).
- * Loads S_h[:, v_col] ONCE into 128 registers, runs ALL S tokens in registers with ZERO
- * global memory traffic for S_h, then writes S_h back ONCE. */
+ * Loads S_h[:, v_col] ONCE into registers/L1, runs ALL S tokens with ZERO global HBM
+ * traffic for S_h, then writes S_h back ONCE. */
 __global__ void q4_gdn_scan_reg128_kernel(float * __restrict__ state_all,
                                           const float * __restrict__ mix,
                                           const float * __restrict__ g_arr,
@@ -762,7 +989,6 @@ __global__ void q4_gdn_scan_reg128_kernel(float * __restrict__ state_all,
         const float *vs = row + 2 * kdim + (size_t)h * 128;
         float *os = core + (size_t)t * vdim + (size_t)h * 128;
 
-        /* 1-warp cooperative L2-norm of q[128] and k[128] -> zero __syncthreads() */
         float q0 = qs[lane], q1 = qs[lane + 32], q2 = qs[lane + 64], q3 = qs[lane + 96];
         float k0 = ks[lane], k1 = ks[lane + 32], k2 = ks[lane + 64], k3 = ks[lane + 96];
         float q2s = warp_sum(q0 * q0 + q1 * q1 + q2 * q2 + q3 * q3);
@@ -776,7 +1002,7 @@ __global__ void q4_gdn_scan_reg128_kernel(float * __restrict__ state_all,
         float decay = expf(g_arr[(size_t)t * n_vh + h]);
         float bt = beta_arr[(size_t)t * n_vh + h];
         float mem = 0.f;
-        #pragma unroll 4
+        #pragma unroll 8
         for (int a = 0; a < 128; a++) {
             float sv = s_col[a] * decay;
             s_col[a] = sv;
@@ -784,7 +1010,7 @@ __global__ void q4_gdn_scan_reg128_kernel(float * __restrict__ state_all,
         }
         float delta = (vs[v_col] - mem) * bt;
         float ov = 0.f;
-        #pragma unroll 4
+        #pragma unroll 8
         for (int a = 0; a < 128; a++) {
             float sv = s_col[a] + sk[a] * delta;
             s_col[a] = sv;
@@ -1864,21 +2090,28 @@ static void launch_hc(const Q4CudaCfg *c, const Q4CudaHC *h, const float *hyper,
     float inv_hc = 1.f / (float)hc;
     int nt = D >= 256 ? 256 : 64;
     q4_group_rmsnorm_kernel<<<dim3(S, hc), nt, 0, g_st>>>(g_ws.hn, hyper, h->norm, S, hc, D, c->eps);
-    if (S == 1 && lr <= 512 && hcD >= 1024) {
+    int fused_down_inj = (S == 1 && h->w_down.is_q8 && (hcD % 32) == 0 && (!h->w_inj.d || h->w_inj.is_bf16));
+    if (fused_down_inj) {
+        int nblks = lr + ((h->w_inj.d && inj) ? hc : 0);
+        q4_hc_down_inj_s1_q8_kernel<<<nblks, 256, 0, g_st>>>(
+            (const int8_t *)h->w_down.d, h->w_down.s,
+            (h->w_inj.d && inj) ? (const __nv_bfloat16 *)h->w_inj.d : nullptr,
+            g_ws.hn, g_ws.dn, inj, hcD, lr, hc, inv_hc);
+    } else if (S == 1 && lr <= 512 && hcD >= 1024) {
         launch_mm_act(g_ws.dn, g_ws.hn, h->w_down, 1, hcD, lr, 1, inv_hc);
     } else {
         launch_mm(g_ws.dn, g_ws.hn, h->w_down, S, hcD, lr);
         q4_scale_silu_kernel<<<((size_t)S * lr + 255) / 256, 256, 0, g_st>>>(g_ws.dn, inv_hc, (size_t)S * lr);
     }
     if (S == 1 && h->w_up.is_q8 && (lr % 32) == 0) {
-        int blks = (D + 7) / 8; /* 128 threads = 8 half-warps = 8 dims/block */
+        int blks = (D + 7) / 8;
         q4_hc_up_mix_s1_q8_kernel<<<blks, 128, 0, g_st>>>(
             (const int8_t *)h->w_up.d, h->w_up.s, g_ws.dn, g_ws.hn, mixed, hc, D, lr);
     } else {
         launch_mm(g_ws.up, g_ws.dn, h->w_up, S, lr, hcD);
         q4_hc_mix_kernel<<<((size_t)S * D + 255) / 256, 256, 0, g_st>>>(mixed, g_ws.up, g_ws.hn, S, hc, D);
     }
-    if (h->w_inj.d && inj) {
+    if (!fused_down_inj && h->w_inj.d && inj) {
         if (S == 1 && hc <= 512 && hcD >= 1024) {
             launch_mm_act(inj, g_ws.hn, h->w_inj, 1, hcD, hc, 2, inv_hc);
         } else {
@@ -1933,10 +2166,21 @@ static void enqueue_forward_body(const Q4CudaModel *gm, Q4CudaState *gs,
             float *mix = g_ws.hn, *z = g_ws.up, *core = g_ws.a6;
             float *bb = g_ws.a7, *aa = bb + (size_t)S * nv, *gg = aa + (size_t)S * nv, *bt = gg + (size_t)S * nv;
             double t0 = pt0();
-            launch_mm(mix, g_ws.xn, L->w_qkv, S, D, cd);
-            launch_mm(z,   g_ws.xn, L->w_z,   S, D, vdim);
-            launch_mm(bb,  g_ws.xn, L->w_b,   S, D, nv);
-            launch_mm(aa,  g_ws.xn, L->w_a,   S, D, nv);
+            if (S == 1 && L->w_qkv.is_q8 && L->w_z.is_q8 && L->w_b.is_bf16 && L->w_a.is_bf16
+                && (cd % 16) == 0 && (vdim % 16) == 0 && (D % 32) == 0) {
+                int b_qkv = cd / 16, b_z = b_qkv + vdim / 16;
+                int b_b = b_z + (nv + 3) / 4, b_tot = b_b + (nv + 3) / 4;
+                q4_linattn_proj4_s1_kernel<<<b_tot, 128, 0, g_st>>>(
+                    (const int8_t *)L->w_qkv.d, L->w_qkv.s,
+                    (const int8_t *)L->w_z.d,   L->w_z.s,
+                    (const __nv_bfloat16 *)L->w_b.d, (const __nv_bfloat16 *)L->w_a.d,
+                    g_ws.xn, mix, z, bb, aa, D, cd, vdim, nv, b_qkv, b_z, b_b);
+            } else {
+                launch_mm(mix, g_ws.xn, L->w_qkv, S, D, cd);
+                launch_mm(z,   g_ws.xn, L->w_z,   S, D, vdim);
+                launch_mm(bb,  g_ws.xn, L->w_b,   S, D, nv);
+                launch_mm(aa,  g_ws.xn, L->w_a,   S, D, nv);
+            }
             padd(p_linp, t0);
             t0 = pt0();
             q4_gdn_conv_silu_kernel<<<(cd + 255) / 256, 256, 0, g_st>>>(mix, gs->d_lin_conv[li], L->conv_w, S, cd, c->conv_k);
@@ -2078,14 +2322,24 @@ static void enqueue_forward_body(const Q4CudaModel *gm, Q4CudaState *gs,
         /* Shared expert */
         {
             double t0 = pt0();
-            Q4CudaWt sgate_wt = { (void *)L->sgate, nullptr, 0, 0 };
-            float *sg = g_ws.hn, *su = g_ws.up, *so = g_ws.a6, *gv = g_ws.a7;
-            launch_mm(gv, g_ws.xn, sgate_wt, S, D, 1);
-            launch_mm(sg, g_ws.xn, L->sg, S, D, c->shared_I);
-            launch_mm(su, g_ws.xn, L->su, S, D, c->shared_I);
-            q4_silu_mul_vec_kernel<<<((size_t)S * c->shared_I + 255) / 256, 256, 0, g_st>>>(sg, su, (size_t)S * c->shared_I);
-            launch_mm(so, sg, L->sd, S, c->shared_I, D);
-            q4_sgate_add_kernel<<<((size_t)S * D + 255) / 256, 256, 0, g_st>>>(g_ws.mo, so, gv, S, D);
+            if (S == 1 && L->sg.is_q8 && L->su.is_q8 && L->sd.is_q8 && (D % 32) == 0 && (c->shared_I % 32) == 0) {
+                float *glu = g_ws.hn, *gv = g_ws.a7;
+                q4_shared_gu_silu_s1_q8_kernel<<<c->shared_I + 1, 128, 0, g_st>>>(
+                    (const int8_t *)L->sg.d, L->sg.s, (const int8_t *)L->su.d, L->su.s,
+                    L->sgate, g_ws.xn, glu, gv, D, c->shared_I);
+                int warps = (D + 3) / 4, blks = (warps + 3) / 4;
+                q4_shared_dn_add_s1_q8_kernel<<<blks, 128, 0, g_st>>>(
+                    (const int8_t *)L->sd.d, L->sd.s, glu, gv, g_ws.mo, c->shared_I, D);
+            } else {
+                Q4CudaWt sgate_wt = { (void *)L->sgate, nullptr, 0, 0 };
+                float *sg = g_ws.hn, *su = g_ws.up, *so = g_ws.a6, *gv = g_ws.a7;
+                launch_mm(gv, g_ws.xn, sgate_wt, S, D, 1);
+                launch_mm(sg, g_ws.xn, L->sg, S, D, c->shared_I);
+                launch_mm(su, g_ws.xn, L->su, S, D, c->shared_I);
+                q4_silu_mul_vec_kernel<<<((size_t)S * c->shared_I + 255) / 256, 256, 0, g_st>>>(sg, su, (size_t)S * c->shared_I);
+                launch_mm(so, sg, L->sd, S, c->shared_I, D);
+                q4_sgate_add_kernel<<<((size_t)S * D + 255) / 256, 256, 0, g_st>>>(g_ws.mo, so, gv, S, D);
+            }
             padd(p_sh, t0);
         }
 
