@@ -71,6 +71,9 @@ c/linattn-check
 c/gdn_ref.npz
 c/qwen35
 c/tiny_qwen35/
+c/qwen4
+c/qwen4.exe
+c/tiny_qwen4/
 c/deepseek
 c/deepseek.exe
 c/tiny_deepseek/

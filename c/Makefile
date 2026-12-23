@@ -199,6 +199,7 @@ CUDA_OBJ  = backend_cuda.o
 INK_CUDA_OBJ = backend_cuda_ink.o   # inkling's own direct-linked CUDA object (fork)
 LAG_CUDA_OBJ = backend_cuda_laguna.o  # laguna's own direct-linked CUDA object (fork)
 INK2_CUDA_OBJ = backend_cuda_ink2.o  # inkling2's full-GPU + partial-offload CUDA backend
+Q4_CUDA_OBJ   = backend_cuda_qwen4.o # qwen4's full-GPU CUDA backend
 endif
 
 # METAL=1 adds an opt-in Apple-GPU backend (macOS only). The shader is compiled at
@@ -273,6 +274,10 @@ backend_cuda_ink2.o: backend_cuda_ink2.cu backend_cuda_ink2.h cuda_common.cuh .b
 	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
 	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_ink2.cu -o $@
 
+backend_cuda_qwen4.o: backend_cuda_qwen4.cu backend_cuda_qwen4.h cuda_common.cuh .build-config
+	@command -v "$(NVCC)" >/dev/null 2>&1 || { echo "nvcc not found: set CUDA_HOME or NVCC" >&2; exit 1; }
+	"$(NVCC)" $(NVCCFLAGS) -c backend_cuda_qwen4.cu -o $@
+
 backend_metal.o: backend_metal.mm backend_metal.h
 	$(METALXX) -c backend_metal.mm -o $@
 
@@ -304,6 +309,10 @@ laguna$(EXE): laguna.c st.h tok.h json.h compat.h moe_util.h moe_serve.h $(LAG_C
 # Qwen3.5-MoE: gated-delta-net linear attention on 3/4 of layers. CPU only for now.
 qwen35$(EXE): qwen35.c st.h tok.h json.h compat.h moe_linattn.h moe_attn.h moe_quant.h moe_util.h moe_serve.h moe_oracle.h $(LAG_CUDA_OBJ)
 	$(CC) $(CFLAGS) qwen35.c $(LAG_CUDA_OBJ) -o qwen35$(EXE) $(LDFLAGS)
+
+# Qwen4-MoE: hyper-connections + PLE n-gram embeddings + gated delta net + QSA sparse attention.
+qwen4$(EXE): qwen4.c st.h tok.h json.h compat.h moe_linattn.h moe_attn.h moe_quant.h moe_util.h moe_serve.h moe_oracle.h $(Q4_CUDA_OBJ)
+	$(CC) $(CFLAGS) qwen4.c $(Q4_CUDA_OBJ) -o qwen4$(EXE) $(LDFLAGS)
 
 # DeepSeek-V4-Flash: mHC hyper-connections + CSA/HCA compressed attention. Stage-A f32 CPU.
 deepseek$(EXE): deepseek.c st.h tok.h json.h compat.h moe_math.h moe_matmul.h moe_quant.h moe_sample.h moe_util.h moe_hc.h moe_oracle.h $(LAG_CUDA_OBJ)
@@ -397,6 +406,11 @@ deepseek-fp4: deepseek$(EXE)
 qwen35-test: qwen35$(EXE)
 	@if [ ! -f tiny_qwen35/ref_qwen35.json ]; then $(PYTHON) tools/make_tiny_qwen35.py tiny_qwen35; fi
 	SNAP=tiny_qwen35 ./qwen35$(EXE) tiny_qwen35/ref_qwen35.json
+
+# Token-exact oracle vs transformers (needs torch + transformers>=5.26 to build the tiny model)
+qwen4-test: qwen4$(EXE)
+	@if [ ! -f tiny_qwen4/ref_qwen4.json ]; then $(PYTHON) tools/make_tiny_qwen4.py tiny_qwen4; fi
+	SNAP=tiny_qwen4 ./qwen4$(EXE) tiny_qwen4/ref_qwen4.json
 
 # MoE-runtime shared-kernel harness: validates moe_quant.h against a double
 # dequant reference (the quant kernels the f32 oracle can't cover). See
@@ -581,4 +595,4 @@ clean:
 
 bench: iobench$(EXE)
 	@if [ -n "$(ARGS)" ]; then ./iobench$(EXE) $(ARGS); else echo "built iobench$(EXE) — run: ./iobench$(EXE) <file> <MB> <iters> <threads> <direct 0|1>"; fi
-.PHONY: all colibri qwen35 qwen35-test deepseek deepseek-test glm53 glm53-test glm53-container inkling2 inkling2-test inkling2-container deepseek-ref deepseek-fp4 glm cuda-test cuda-bench cuda-dll portable test-c test-python test check clean install uninstall bench linattn-test
+.PHONY: all colibri qwen35 qwen35-test qwen4 qwen4-test deepseek deepseek-test glm53 glm53-test glm53-container inkling2 inkling2-test inkling2-container deepseek-ref deepseek-fp4 glm cuda-test cuda-bench cuda-dll portable test-c test-python test check clean install uninstall bench linattn-test

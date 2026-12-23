@@ -22,7 +22,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-ENGINES = ("inkling2", "laguna", "inkling", "qwen35", "glm53", "deepseek", "colibri", "olmoe")
+ENGINES = ("inkling2", "laguna", "inkling", "qwen4", "qwen35", "glm53", "deepseek", "colibri", "olmoe")
 
 
 def model_dir():
@@ -48,6 +48,8 @@ def detect_engine(mdir=None):
                     return "inkling2"
                 if "laguna" in mts:
                     return "laguna"
+                if "qwen4" in mts:
+                    return "qwen4"
                 if "qwen3_5" in mts or "qwen35" in mts:
                     return "qwen35"
                 if "glm5_next" in mts:

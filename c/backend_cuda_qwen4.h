@@ -1,0 +1,121 @@
+/* backend_cuda_qwen4.h — dedicated zero-dependency GPU-resident CUDA backend for qwen4.c.
+ *
+ * Keeps all 40 layers (Hyper-Connections, PLE projections/conv, Gated DeltaNet,
+ * Full Attention + QSA sparse indexer, MoE routed+shared experts, final HC, lm_head)
+ * and all per-sequence states (KV cache, QSA compressed keys, Gated DeltaNet recurrent
+ * state + conv, PLE conv) resident in VRAM. Only the 41 GB PLE n-gram lookup table stays
+ * on disk (4 KB/tok pread on host before the forward pass).
+ */
+#ifndef BACKEND_CUDA_QWEN4_H
+#define BACKEND_CUDA_QWEN4_H
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define Q4_CUDA_MAXL 80
+
+typedef struct {
+    void *d;       /* __nv_bfloat16* (is_bf16=1), int8_t* (is_q8=1), or float* */
+    float *s;      /* group-32 f32 scales [O * (I / 32)] when is_q8=1, else NULL */
+    int is_bf16;
+    int is_q8;
+} Q4CudaWt;
+
+typedef struct {
+    float *norm;   /* [hc_D], +1 folded */
+    Q4CudaWt w_down, w_up, w_inj;
+} Q4CudaHC;
+
+typedef struct {
+    Q4CudaWt wk, wv;
+    float *nk, *nq, *nc;       /* [hc_D], +1 folded */
+    float *conv_w;             /* [hc_D, ple_conv_k] */
+} Q4CudaPLE;
+
+typedef struct {
+    int n_layers, D, V;
+    int hc_count, hc_lowrank, hc_D;
+    int n_heads, n_kv, head_dim, rdim;
+    int idx_nh, idx_nkv, idx_hd, idx_budget, idx_ratio;
+    int E, K, moe_I, shared_I, norm_topk_prob;
+    int lin_kh, lin_vh, lin_kd, lin_vd, conv_k;
+    int key_dim, value_dim, conv_dim, lin_gate_sigmoid;
+    int ple_embed_dim, ple_conv_k, ngram_size;
+    float eps;
+    int is_linear[Q4_CUDA_MAXL];
+    int has_ple[Q4_CUDA_MAXL];
+} Q4CudaCfg;
+
+typedef struct {
+    Q4CudaHC attn_hc, mlp_hc;
+    int has_ple;
+    Q4CudaPLE ple;
+    /* full attention */
+    Q4CudaWt wq, wk, wv, wo, w_idx_qk;
+    float *qn, *kn, *idx_qn, *idx_kn;
+    /* linear attention */
+    Q4CudaWt w_qkv, w_z, w_b, w_a, w_out;
+    float *conv_w, *dt_bias, *A_log, *gnorm;
+    /* MoE */
+    Q4CudaWt router;
+    float *sgate;              /* [D] f32 */
+    Q4CudaWt sg, su, sd;
+    int xq;                    /* 1 = int4 fused, 0 = f32 fused */
+    void *d_gu_q, *d_dn_q;     /* u8* (xq=1) or float* (xq=0) */
+    float *d_gu_s, *d_dn_s;    /* f32 row scales (xq=1), NULL (xq=0) */
+} Q4CudaLayer;
+
+typedef struct {
+    Q4CudaCfg c;
+    float *d_inv;              /* [rdim / 2] rotary inv_freq */
+    Q4CudaHC final_hc;
+    Q4CudaWt lm_head;
+    Q4CudaLayer L[Q4_CUDA_MAXL];
+    int active;
+} Q4CudaModel;
+
+typedef struct {
+    float **d_K, **d_V;            /* [layer], [cap, n_kv * head_dim] */
+    float **d_idx_k_comp;          /* [layer], [max_groups, idx_hd] */
+    float **d_idx_k_tail;          /* [layer], [idx_ratio, idx_hd] */
+    int *idx_n_comp, *idx_tail_len;
+    float **d_lin_state;           /* [layer], [lin_vh, lin_kd, lin_vd] */
+    float **d_lin_conv;            /* [layer], [conv_dim, conv_k] */
+    float **d_ple_conv;            /* [layer], [(ple_conv_k-1)*ngram_size, hc_D] */
+    int *d_pos;                    /* [1] device pos for S=1 CUDA Graph */
+    int *d_idx_st;                 /* [n_layers * 2] device (n_comp, tail_len) */
+    int n_layers;
+    int cap;
+    int len;
+} Q4CudaState;
+
+int    q4_cuda_init(int dev);
+size_t q4_cuda_free_bytes(void);
+size_t q4_cuda_total_bytes(void);
+void  *q4_cuda_upload(const void *h, size_t n);
+void   q4_cuda_free(void *d);
+
+/* Upload a BF16 [O, I] weight either as Q8_0 (group-32 symmetric int8 + f32 scales,
+ * halving VRAM & memory bandwidth) or raw BF16. Returns bytes uploaded to VRAM. */
+size_t q4_cuda_upload_wt_bf16(Q4CudaWt *dst, const uint16_t *h_bf16, int O, int I, int use_q8);
+size_t q4_cuda_upload_wt_f32(Q4CudaWt *dst, const float *h_f32, int O, int I);
+
+int  q4_cuda_state_init(const Q4CudaModel *gm, Q4CudaState *gs, int max_ctx);
+void q4_cuda_state_free(Q4CudaState *gs);
+
+/* Full GPU-resident forward pass for S tokens starting at pos0.
+ *   x_emb_host:   [S, D] f32 token embeddings
+ *   ple_emb_host: [S, ple_embed_dim] f32 PLE n-gram embeddings (NULL if no PLE layers)
+ *   logits_host:  [S, V] if logits_all else [1, V]
+ * Returns 0 on success, -1 on CUDA error. */
+int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
+                    const float *x_emb_host, const float *ple_emb_host,
+                    int S, int pos0, float *logits_host, int logits_all);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

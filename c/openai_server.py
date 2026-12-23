@@ -1182,7 +1182,7 @@ def render_chat_inkling2(messages, enable_thinking=False, reasoning_effort=None,
 
 def chat_renderer():
     return {"inkling": render_chat_inkling, "inkling2": render_chat_inkling2,
-            "laguna": render_chat_laguna, "qwen35": render_chat_qwen35,
+            "laguna": render_chat_laguna, "qwen35": render_chat_qwen35, "qwen4": render_chat_qwen35,
             "glm53": render_chat_glm53}.get(ARCH, render_chat)
 
 
@@ -2330,14 +2330,14 @@ class APIHandler(BaseHTTPRequestHandler):
                     text, reasoning = split_inkling2(text, keep_calls=bool(chat and tools))
                 elif ARCH == "laguna":
                     text, reasoning = split_laguna(text)
-                elif ARCH == "qwen35":
+                elif ARCH in ("qwen35", "qwen4"):
                     text, reasoning = split_qwen35(text)
                 elif ARCH == "glm53":                   # the prompt opened <think>
                     reasoning, text = split_thinking_reply(text)
                 length_finish = "length" if stats["length_limited"] else "stop"
                 if chat and tools:
                     content, calls = (parse_inkling2_tool_calls if ARCH == "inkling2"
-                                      else parse_tool_calls_qwen35 if ARCH == "qwen35"
+                                      else parse_tool_calls_qwen35 if ARCH in ("qwen35", "qwen4")
                                       else parse_tool_calls)(text, tools)
                     message = {"role": "assistant", "content": content or None, "refusal": None}
                     if reasoning:
@@ -2502,7 +2502,7 @@ class APIHandler(BaseHTTPRequestHandler):
                 if not sp["tool"] and sp["buf"]:
                     emit(sp["buf"])                     # no tool call happened: flush held tail
                 _content, calls = (parse_inkling2_tool_calls if ARCH == "inkling2"
-                                   else parse_tool_calls_qwen35 if ARCH == "qwen35"
+                                   else parse_tool_calls_qwen35 if ARCH in ("qwen35", "qwen4")
                                    else parse_tool_calls)("".join(raw), tools)
                 for i, tc in enumerate(calls):
                     event([{"index": 0, "delta": {"tool_calls": [{"index": i, "id": tc["id"],
@@ -2645,7 +2645,7 @@ class APIHandler(BaseHTTPRequestHandler):
             calls = []
             if tools:
                 text, calls = (parse_inkling2_tool_calls if ARCH == "inkling2"
-                               else parse_tool_calls_qwen35 if ARCH == "qwen35"
+                               else parse_tool_calls_qwen35 if ARCH in ("qwen35", "qwen4")
                                else parse_tool_calls)(text, tools)
             if text:
                 content.append({"type": "text", "text": text})
@@ -2859,7 +2859,7 @@ def detect_ctx_from_model(model, env=None, arch=None):
         limit = cfg_ctx or 65536
         override = _pos_int(merged.get("CTX_MAX") or merged.get("CTX"))
         return min(limit, override) if override else limit
-    if family in ("inkling", "laguna", "qwen35", "glm53"):
+    if family in ("inkling", "laguna", "qwen35", "qwen4", "glm53"):
         return _pos_int(merged.get("CTX_MAX")) or 8192
     return _pos_int(merged.get("CTX")) or 4096
 
@@ -2917,6 +2917,7 @@ def detect_arch_from_config(cfg):
     mts = f"{mt} {tc_mt}"
     return ("inkling2" if "inkling2" in mts else "inkling" if "inkling" in mts
             else "laguna" if "laguna" in mts
+            else "qwen4" if "qwen4" in mts
             else "qwen35" if "qwen3_5" in mts or "qwen35" in mts
             else "glm53" if "glm5_next" in mts else "glm")
 
@@ -2925,7 +2926,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default=os.environ.get("COLI_MODEL"), required=not os.environ.get("COLI_MODEL"))
     parser.add_argument("--engine", default=str(default_engine()))
-    parser.add_argument("--arch", choices=("auto", "glm", "glm53", "inkling", "inkling2", "laguna", "qwen35"), default="auto",
+    parser.add_argument("--arch", choices=("auto", "glm", "glm53", "inkling", "inkling2", "laguna", "qwen35", "qwen4"), default="auto",
                         help="chat-template family; auto reads model_type from the model's config.json")
     parser.add_argument("--lora", default=os.environ.get("LORA"),
                         help="LoRA adapter directory (Tinker raw format; inkling engine only)")
@@ -2954,6 +2955,7 @@ def main():
         args.model_id = {"inkling": "inkling-colibri", "inkling2": "inkling-2-sabrewing",
                          "laguna": "laguna-s-2.1-colibri",
                          "qwen35": "qwen3.5-35b-a3b-sabrewing",
+                         "qwen4": "qwen4-35b-a3b-sabrewing",
                          "glm53": "glm-5.3-flash-sabrewing"}.get(ARCH, "glm-5.2-colibri")
     if args.lora:
         # the engine reads LORA from its environment (serve-mode twin of -l)

@@ -1,0 +1,1591 @@
+/* qwen4.c — Qwen4-MoE engine (Hyper-Connections + PLE n-gram embeddings +
+ * Gated DeltaNet linear attention + QSA sparse full attention + 256-expert MoE).
+ *
+ * Architecture (validated token-exact against transformers' modeling_qwen4_moe.py):
+ *   - Multi-stream residual (hc_count=4, hc_lowrank=256):
+ *       embed_tokens(id) replicated across hc_count streams -> [hc_count * D].
+ *       Each attn / mlp block is wrapped in Qwen4MoeTextGatedResidual:
+ *         hn = group_rmsnorm(hyper_in, group=D)         (1 + weight)
+ *         w  = sigmoid(W_up @ silu((W_down @ hn) / hc_count))
+ *         x  = mean_s(w[s] * hn[s])                     [D]
+ *         inj = 2 * sigmoid((W_inj @ hn) / hc_count)    [hc_count]
+ *         hyper_out[s] = hyper_in[s] + inj[s] * sublayer(x)
+ *       Final hyper_connection_mixer (no W_inj) collapses [hc_count * D] -> [D]
+ *       directly into lm_head (no separate input_layernorm / final norm).
+ *   - Per-Layer N-gram Embedding (PLE) at ple_layer_ids (1-indexed, e.g. [2] -> layer 1):
+ *       Hashed 2-gram & 3-gram lookup with EOS segment reset, pread on demand from
+ *       safetensors (zero VRAM, OS page-cached), key/value proj, grouped RMSNorm,
+ *       signed-sqrt gating, dilated depthwise conv1d (kernel=4, dilation=ngram_size),
+ *       residual add into all hc_count streams.
+ *   - Linear attention (30/40 layers): Gated DeltaNet (shared moe_linattn.h) with
+ *     configurable output_gate_type ("sigmoid" in Qwen4 vs "silu" in Qwen3.5).
+ *   - Full attention (10/40 layers): GQA + interleaved per-head output gate +
+ *     QK-RMSNorm + partial RoPE + QSA compressed-block sparse indexer.
+ *   - MoE: softmax(all E) -> top-K -> renormalize + sigmoid-gated shared expert.
+ *
+ * Validation: SNAP=tiny_qwen4 ./qwen4 tiny_qwen4/ref_qwen4.json must be token-exact
+ * against transformers (tools/make_tiny_qwen4.py builds both).
+ */
+#define _GNU_SOURCE
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
+#include "compat.h"
+#include "json.h"
+#include "moe_math.h"
+#include "moe_matmul.h"
+#include "moe_quant.h"
+#include "moe_attn.h"
+#include "moe_linattn.h"
+#include "moe_sample.h"
+#include "moe_util.h"
+#include "moe_serve.h"
+#include "moe_oracle.h"
+#include "st.h"
+#include "tok.h"
+
+#ifdef COLI_CUDA
+#include "backend_cuda_qwen4.h"
+#endif
+
+#define MAXL 80
+#define MAX_HC 16
+#define MAX_PLE_SHARDS 512
+
+static int g_exact = 0;          /* double accumulation, for the oracle */
+#ifdef COLI_CUDA
+static int g_cuda = 0;           /* 1 = GPU tier active */
+static int g_q8 = 1;             /* 1 = quantize bf16 dense weights to Q8_0 on GPU upload */
+#endif
+static double g_vram_gb = 0;     /* what we actually uploaded */
+
+/* ---------- config ---------- */
+typedef struct {
+    int n_layers, D, V;
+    int hc_count, hc_lowrank, hc_D;            /* hyper-connections */
+    int n_heads, n_kv, head_dim;               /* full attention */
+    int idx_nh, idx_nkv, idx_hd;               /* QSA sparse indexer */
+    int idx_budget, idx_ratio;
+    int E, K, moe_I, shared_I, norm_topk_prob; /* MoE */
+    int lin_kh, lin_vh, lin_kd, lin_vd, conv_k;/* gated delta net */
+    int key_dim, value_dim, conv_dim;
+    int lin_gate_sigmoid;                      /* 1 = sigmoid (Qwen4), 0 = silu */
+    int is_linear[MAXL];
+    int ple_layer[MAXL];                       /* 1 if layer has PLE */
+    int ple_embed_dim, ple_conv_k;
+    int ngram_size, heads_per_ngram, ngram_heads, ple_head_dim;
+    int ple_eos_id;                            /* EOS id used by PLE segment reset */
+    float eps;
+    float inv[256];                            /* rotary inverse frequencies */
+    int rdim;                                  /* rotated dims per head (<= head_dim) */
+    int ctx_max;
+    int eos[8], n_eos;                         /* stop tokens (generation_config.json) */
+} Cfg;
+
+typedef struct {
+    float *norm;                               /* [hc_D], +1 folded */
+    void *w_down, *w_up, *w_inj;               /* w_inj NULL for final mixer */
+    void *d_w_down, *d_w_up, *d_w_inj;
+} HC;
+
+typedef struct {
+    int64_t *mult;                             /* [ngram_size] */
+    int64_t *vsizes;                           /* [ngram_heads] */
+    int64_t *offsets;                          /* [ngram_heads] */
+    st_tensor *shards[MAX_PLE_SHARDS];
+    int64_t shard_off[MAX_PLE_SHARDS + 1];     /* cumulative row offsets */
+    int n_shards;
+    void *wk, *wv;                             /* [hc_D, ple_embed_dim], [D, ple_embed_dim] */
+    void *d_wk, *d_wv;
+    float *nk, *nq, *nc;                       /* [hc_D], +1 folded */
+    float *conv_w;                             /* [hc_D, ple_conv_k] */
+} PLE;
+
+typedef struct {
+    HC attn_hc, mlp_hc;
+    int has_ple;
+    PLE ple;
+    /* full attention */
+    void *wq, *wk, *wv, *wo;
+    float *qn, *kn;
+    void *w_idx_qk;                            /* [(idx_nh+idx_nkv)*idx_hd, D] */
+    float *idx_qn, *idx_kn;                    /* [idx_hd], +1 folded */
+    /* linear attention */
+    void *w_qkv, *w_z, *w_b, *w_a, *w_out;
+    float *conv_w, *dt_bias, *A_log, *gnorm;
+    /* MoE */
+    float *router, *sgate;
+    uint8_t *gu_q, *dn_q;                      /* int4 fused experts */
+    float *gu_s, *dn_s;
+    float **eg, **eu, **ed;                    /* f32 per-expert (tiny oracle) */
+    void *sg, *su, *sd;                        /* shared expert */
+    /* VRAM copies; NULL = CPU path */
+    void *d_wq, *d_wk, *d_wv, *d_wo, *d_w_idx_qk;
+    void *d_w_qkv, *d_w_z, *d_w_b, *d_w_a, *d_w_out;
+    void *d_sg, *d_su, *d_sd;
+    void *d_gu_q, *d_dn_q;
+    float *d_gu_s, *d_dn_s;
+} Layer;
+
+typedef struct {
+    shards S;
+    Cfg c;
+    Layer L[MAXL];
+    HC final_hc;
+    void *embed, *lm_head;
+    void *d_lm_head;
+    int xq;                                    /* 1 = int4 fused experts */
+    int res_dt;                                /* 0 f32, 1 bf16 */
+#ifdef COLI_CUDA
+    Q4CudaModel gm;
+#endif
+} Model;
+
+typedef struct {
+    float **k, **v;                            /* [layer], [ctx][n_kv*head_dim] */
+    float **idx_k_comp;                        /* [layer], [max_groups][idx_hd] */
+    float **idx_k_tail;                        /* [layer], [idx_ratio][idx_hd] */
+    int *idx_n_comp;                           /* [layer] */
+    int *idx_tail_len;                         /* [layer] */
+    LinAttnState *ls;                          /* [layer] */
+    int64_t **ple_tok_ctx;                     /* [layer], [ngram_size - 1] */
+    float **ple_conv_buf;                      /* [layer], [(ple_conv_k-1)*ngram_size][hc_D] */
+    int len;
+#ifdef COLI_CUDA
+    Q4CudaState gs;
+    int use_gpu;
+#endif
+} State;
+
+/* ---------- loading ---------- */
+static void cfg_load(Cfg *c, const char *dir) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/config.json", dir);
+    char *buf = moe_read_file(path, NULL);
+    char *arena = NULL;
+    jval *root = json_parse(buf, &arena);
+    jval *o = json_get(root, "text_config");
+    if (!o) o = root;
+
+    c->n_layers = (int)jnum(o, "num_hidden_layers", 0);
+    if (c->n_layers <= 0 || c->n_layers > MAXL) {
+        fprintf(stderr, "unsupported num_hidden_layers %d\n", c->n_layers); exit(1); }
+    c->D = (int)jnum(o, "hidden_size", 0);
+    c->V = (int)jnum(o, "vocab_size", 0);
+    c->hc_count = (int)jnum(o, "hc_count", 4);
+    c->hc_lowrank = (int)jnum(o, "hc_lowrank", 256);
+    if (c->hc_count <= 0 || c->hc_count > MAX_HC) {
+        fprintf(stderr, "unsupported hc_count %d\n", c->hc_count); exit(1); }
+    c->hc_D = c->hc_count * c->D;
+
+    c->n_heads = (int)jnum(o, "num_attention_heads", 0);
+    c->n_kv = (int)jnum(o, "num_key_value_heads", 0);
+    c->head_dim = (int)jnum(o, "head_dim", c->D / (c->n_heads ? c->n_heads : 1));
+    c->idx_nh = (int)jnum(o, "indexer_n_heads", 4);
+    c->idx_nkv = (int)jnum(o, "indexer_kv_heads", 1);
+    c->idx_hd = (int)jnum(o, "indexer_head_dim", 128);
+    c->idx_budget = (int)jnum(o, "indexer_budget", 2048);
+    c->idx_ratio = (int)jnum(o, "indexer_compress_ratio", 4);
+    if (c->idx_nkv != 1) {
+        fprintf(stderr, "unsupported indexer_kv_heads %d (expected 1)\n", c->idx_nkv); exit(1); }
+
+    c->E = (int)jnum(o, "num_experts", 0);
+    c->K = (int)jnum(o, "num_experts_per_tok", 0);
+    c->moe_I = (int)jnum(o, "moe_intermediate_size", 0);
+    c->shared_I = (int)jnum(o, "shared_expert_intermediate_size", 0);
+    jval *ntp = json_get(o, "norm_topk_prob");
+    c->norm_topk_prob = (ntp && ntp->t == J_BOOL) ? ntp->boolean : 1;
+
+    c->lin_kh = (int)jnum(o, "linear_num_key_heads", 0);
+    c->lin_vh = (int)jnum(o, "linear_num_value_heads", 0);
+    c->lin_kd = (int)jnum(o, "linear_key_head_dim", 0);
+    c->lin_vd = (int)jnum(o, "linear_value_head_dim", 0);
+    c->conv_k = (int)jnum(o, "linear_conv_kernel_dim", 4);
+    c->eps = (float)jnum(o, "rms_norm_eps", 1e-6);
+    c->key_dim = c->lin_kh * c->lin_kd;
+    c->value_dim = c->lin_vh * c->lin_vd;
+    c->conv_dim = c->key_dim * 2 + c->value_dim;
+    jval *ogt = json_get(o, "output_gate_type");
+    c->lin_gate_sigmoid = (ogt && ogt->t == J_STR && !strcmp(ogt->str, "sigmoid")) ? 1 : 0;
+
+    if (c->lin_kh && c->lin_vh % c->lin_kh) {
+        fprintf(stderr, "value heads %d not a multiple of key heads %d\n", c->lin_vh, c->lin_kh);
+        exit(1); }
+    if (c->lin_kd > LINATTN_MAX_KDIM || c->lin_vd > LINATTN_MAX_VDIM) {
+        fprintf(stderr, "linear head dim %d/%d exceeds LINATTN_MAX\n", c->lin_kd, c->lin_vd);
+        exit(1); }
+
+    /* layer_types */
+    jval *lt = json_get(o, "layer_types");
+    if (lt && lt->t == J_ARR) {
+        if (lt->len != c->n_layers) {
+            fprintf(stderr, "layer_types has %d entries, expected %d\n", lt->len, c->n_layers);
+            exit(1); }
+        for (int i = 0; i < c->n_layers; i++)
+            c->is_linear[i] = lt->kids[i]->t == J_STR && !strcmp(lt->kids[i]->str, "linear_attention");
+    } else {
+        int iv = (int)jnum(o, "full_attention_interval", 4);
+        for (int i = 0; i < c->n_layers; i++) c->is_linear[i] = ((i + 1) % iv) != 0;
+    }
+
+    /* PLE config: ple_layer_ids are 1-indexed (layer_idx + 1 in ple_layer_ids) */
+    memset(c->ple_layer, 0, sizeof(c->ple_layer));
+    jval *pl = json_get(o, "ple_layer_ids");
+    if (pl && pl->t == J_ARR) {
+        for (int i = 0; i < pl->len; i++) {
+            int idx = (int)pl->kids[i]->num - 1;
+            if (idx >= 0 && idx < c->n_layers) c->ple_layer[idx] = 1;
+        }
+    }
+    c->ple_embed_dim = (int)jnum(o, "ple_embed_dim", c->D);
+    c->ple_conv_k = (int)jnum(o, "ple_conv_kernel_size", 4);
+    c->ngram_size = (int)jnum(o, "ngram_size", 3);
+    c->heads_per_ngram = (int)jnum(o, "heads_per_ngram", 8);
+    c->ngram_heads = (c->ngram_size - 1) * c->heads_per_ngram;
+    c->ple_head_dim = c->ngram_heads > 0 ? c->ple_embed_dim / c->ngram_heads : 0;
+
+    /* PLE eos_token_id comes from text_config.eos_token_id (scalar or first element) */
+    jval *ce = json_get(o, "eos_token_id");
+    if (ce && ce->t == J_NUM) c->ple_eos_id = (int)ce->num;
+    else if (ce && ce->t == J_ARR && ce->len > 0 && ce->kids[0]->t == J_NUM)
+        c->ple_eos_id = (int)ce->kids[0]->num;
+    else c->ple_eos_id = 0;
+
+    /* Rotary */
+    jval *rp = json_get(o, "rope_parameters");
+    float theta = (float)(rp ? jnum(rp, "rope_theta", 10000.0) : 10000.0);
+    float prf = (float)(rp ? jnum(rp, "partial_rotary_factor", 1.0) : jnum(o, "partial_rotary_factor", 1.0));
+    c->rdim = (int)(c->head_dim * prf) & ~1;
+    if (c->rdim / 2 > (int)(sizeof(c->inv) / sizeof(c->inv[0]))) {
+        fprintf(stderr, "rotary dim %d too large\n", c->rdim); exit(1); }
+    for (int j = 0; j < c->rdim / 2; j++)
+        c->inv[j] = 1.0f / powf(theta, (float)(2 * j) / (float)c->rdim);
+
+    c->ctx_max = (int)jnum(o, "max_position_embeddings", 4096);
+
+    /* Stop tokens (generation_config.json preferred) */
+    c->n_eos = 0;
+    for (int pass = 0; pass < 2 && !c->n_eos; pass++) {
+        jval *src = NULL; char *gbuf = NULL; char *garena = NULL;
+        if (pass == 0) {
+            char gp[1024]; snprintf(gp, sizeof(gp), "%s/generation_config.json", dir);
+            FILE *gf = fopen(gp, "rb");
+            if (gf) {
+                fseek(gf, 0, SEEK_END); long gn = ftell(gf); fseek(gf, 0, SEEK_SET);
+                gbuf = malloc(gn + 1);
+                if (fread(gbuf, 1, gn, gf) == (size_t)gn) { gbuf[gn] = 0; src = json_parse(gbuf, &garena); }
+                fclose(gf);
+            }
+        } else src = o;
+        jval *e = src ? json_get(src, "eos_token_id") : NULL;
+        if (e && e->t == J_NUM) c->eos[c->n_eos++] = (int)e->num;
+        else if (e && e->t == J_ARR)
+            for (int i = 0; i < e->len && c->n_eos < 8; i++)
+                if (e->kids[i]->t == J_NUM) c->eos[c->n_eos++] = (int)e->kids[i]->num;
+        free(gbuf); free(garena);
+    }
+    free(buf); free(arena);
+}
+
+static float *load_t(Model *m, const char *name) {
+    int64_t n = st_numel(&m->S, name);
+    if (n < 0) { fprintf(stderr, "missing tensor %s\n", name); exit(1); }
+    float *p = falloc(n); st_read_f32(&m->S, name, p, 0); return p;
+}
+/* Qwen4MoeTextRMSNorm scales by (1 + weight); fold +1 at load. */
+static float *load_norm(Model *m, const char *name) {
+    int64_t n = st_numel(&m->S, name);
+    if (n < 0) { fprintf(stderr, "missing tensor %s\n", name); exit(1); }
+    float *p = falloc(n); st_read_f32(&m->S, name, p, 0);
+    for (int64_t i = 0; i < n; i++) p[i] += 1.f;
+    return p;
+}
+static int64_t *load_i64(Model *m, const char *name) {
+    st_tensor *t = st_find(&m->S, name);
+    if (!t) { fprintf(stderr, "missing tensor %s\n", name); exit(1); }
+    if (t->dtype != 4) { fprintf(stderr, "tensor %s dtype %d != I64\n", name, t->dtype); exit(1); }
+    int64_t *p = malloc((size_t)t->nbytes);
+    if (!p) { fprintf(stderr, "OOM %s\n", name); exit(1); }
+    st_read_raw(&m->S, name, p, 0);
+    return p;
+}
+static uint8_t *load_u8(Model *m, const char *name) {
+    int64_t n = st_nbytes(&m->S, name);
+    if (n < 0) { fprintf(stderr, "missing tensor %s\n", name); exit(1); }
+    uint8_t *p = malloc(n);
+    if (!p) { fprintf(stderr, "OOM %lld\n", (long long)n); exit(1); }
+    st_read_raw(&m->S, name, p, 0); return p;
+}
+static void *load_res(Model *m, const char *name) {
+    st_tensor *t = st_find(&m->S, name);
+    if (!t) { fprintf(stderr, "missing tensor %s\n", name); exit(1); }
+    if (m->res_dt == 1 && t->dtype == 0) {
+        uint16_t *p = malloc((size_t)t->numel * 2);
+        if (!p) { fprintf(stderr, "OOM %s\n", name); exit(1); }
+        st_read_raw(&m->S, name, p, 0); return p;
+    }
+    return load_t(m, name);
+}
+static void resmm(Model *m, float *y, const float *x, const void *W, const void *Wdev,
+                  int S, int I, int O) {
+    (void)Wdev;
+    if (m->res_dt == 1) matmul_bf16_k(y, x, (const uint16_t *)W, S, I, O, 0, g_exact);
+    else matmul_f32(y, x, (const float *)W, S, I, O, g_exact);
+}
+static void *dev_up(Model *m, const char *name, const void *host) {
+    (void)m; (void)name; (void)host; return NULL;
+}
+
+static const char *g_pre = "model.";
+static void detect_prefix(Model *m) {
+    if (st_has(&m->S, "model.language_model.embed_tokens.weight")) g_pre = "model.language_model.";
+    else if (st_has(&m->S, "model.embed_tokens.weight")) g_pre = "model.";
+    else { fprintf(stderr, "no embed_tokens found\n"); exit(1); }
+}
+#define NM(buf, fmt, ...) (snprintf(buf, sizeof(buf), "%s" fmt, g_pre, ##__VA_ARGS__), buf)
+
+static void load_hc(Model *m, HC *h, const char *prefix, int use_combine) {
+    char nm[512];
+    NM(nm, "%s.hc_norm.weight", prefix);
+    h->norm = load_norm(m, nm);
+    NM(nm, "%s.input_mix_weight_down.weight", prefix);
+    h->w_down = load_res(m, nm); h->d_w_down = dev_up(m, nm, h->w_down);
+    NM(nm, "%s.input_mix_weight_up.weight", prefix);
+    h->w_up = load_res(m, nm); h->d_w_up = dev_up(m, nm, h->w_up);
+    if (use_combine) {
+        NM(nm, "%s.block_inject_weight.weight", prefix);
+        h->w_inj = load_res(m, nm); h->d_w_inj = dev_up(m, nm, h->w_inj);
+    } else {
+        h->w_inj = NULL; h->d_w_inj = NULL;
+    }
+}
+
+static void load_ple(Model *m, PLE *p, int li) {
+    Cfg *c = &m->c;
+    char nm[512];
+    NM(nm, "layers.%d.ple.ple_embedding.layer_multipliers", li);
+    p->mult = load_i64(m, nm);
+    NM(nm, "layers.%d.ple.ple_embedding.ngram_heads_vocab_sizes", li);
+    p->vsizes = load_i64(m, nm);
+    NM(nm, "layers.%d.ple.ple_embedding.ngram_heads_offsets", li);
+    p->offsets = load_i64(m, nm);
+
+    /* N-gram embedding table: either single merged tensor (converted container) or
+     * sharded shard_0..N (raw HF / tiny oracle). Kept on disk & pread on demand. */
+    p->n_shards = 0;
+    p->shard_off[0] = 0;
+    NM(nm, "layers.%d.ple.ple_embedding.ngram_embedding.weight", li);
+    st_tensor *single = st_find(&m->S, nm);
+    if (single) {
+        p->shards[0] = single;
+        p->shard_off[1] = single->numel / c->ple_head_dim;
+        p->n_shards = 1;
+    } else {
+        for (int s = 0; s < MAX_PLE_SHARDS; s++) {
+            NM(nm, "layers.%d.ple.ple_embedding.ngram_embedding.shard_%d.weight", li, s);
+            st_tensor *t = st_find(&m->S, nm);
+            if (!t) break;
+            p->shards[s] = t;
+            p->shard_off[s + 1] = p->shard_off[s] + t->numel / c->ple_head_dim;
+            p->n_shards = s + 1;
+        }
+    }
+    if (p->n_shards == 0) {
+        fprintf(stderr, "layer %d: missing PLE ngram_embedding table\n", li); exit(1);
+    }
+
+    NM(nm, "layers.%d.ple.key_proj.weight", li);
+    p->wk = load_res(m, nm); p->d_wk = dev_up(m, nm, p->wk);
+    NM(nm, "layers.%d.ple.value_proj.weight", li);
+    p->wv = load_res(m, nm); p->d_wv = dev_up(m, nm, p->wv);
+    NM(nm, "layers.%d.ple.norm_key.weight", li);
+    p->nk = load_norm(m, nm);
+    NM(nm, "layers.%d.ple.norm_query.weight", li);
+    p->nq = load_norm(m, nm);
+    NM(nm, "layers.%d.ple.norm_conv.weight", li);
+    p->nc = load_norm(m, nm);
+    NM(nm, "layers.%d.ple.conv1d.weight", li);
+    p->conv_w = load_t(m, nm);
+}
+
+static void model_load(Model *m, const char *snap);
+#ifdef COLI_CUDA
+static size_t up_wt(Model *m, Q4CudaWt *dst, const void *h, int O, int I) {
+    if (m->res_dt == 1) return q4_cuda_upload_wt_bf16(dst, (const uint16_t *)h, O, I, g_q8);
+    return q4_cuda_upload_wt_f32(dst, (const float *)h, O, I);
+}
+static float *up_f32(const float *h, size_t n, size_t *bytes) {
+    size_t nb = n * sizeof(float);
+    float *d = (float *)q4_cuda_upload(h, nb);
+    if (d) *bytes += nb;
+    return d;
+}
+static void upload_hc_gpu(Model *m, Q4CudaHC *dst, const HC *src, int use_inj, size_t *bytes) {
+    Cfg *c = &m->c;
+    dst->norm = up_f32(src->norm, (size_t)c->hc_D, bytes);
+    *bytes += up_wt(m, &dst->w_down, src->w_down, c->hc_lowrank, c->hc_D);
+    *bytes += up_wt(m, &dst->w_up,   src->w_up,   c->hc_D, c->hc_lowrank);
+    if (use_inj && src->w_inj)
+        *bytes += up_wt(m, &dst->w_inj, src->w_inj, c->hc_count, c->hc_D);
+}
+static void upload_cuda_model(Model *m) {
+    if (!g_cuda) return;
+    Cfg *c = &m->c;
+    Q4CudaModel *gm = &m->gm;
+    memset(gm, 0, sizeof(*gm));
+    Q4CudaCfg *gc = &gm->c;
+    gc->n_layers = c->n_layers; gc->D = c->D; gc->V = c->V;
+    gc->hc_count = c->hc_count; gc->hc_lowrank = c->hc_lowrank; gc->hc_D = c->hc_D;
+    gc->n_heads = c->n_heads; gc->n_kv = c->n_kv; gc->head_dim = c->head_dim; gc->rdim = c->rdim;
+    gc->idx_nh = c->idx_nh; gc->idx_nkv = c->idx_nkv; gc->idx_hd = c->idx_hd;
+    gc->idx_budget = c->idx_budget; gc->idx_ratio = c->idx_ratio;
+    gc->E = c->E; gc->K = c->K; gc->moe_I = c->moe_I; gc->shared_I = c->shared_I;
+    gc->norm_topk_prob = c->norm_topk_prob;
+    gc->lin_kh = c->lin_kh; gc->lin_vh = c->lin_vh; gc->lin_kd = c->lin_kd;
+    gc->lin_vd = c->lin_vd; gc->conv_k = c->conv_k;
+    gc->key_dim = c->key_dim; gc->value_dim = c->value_dim; gc->conv_dim = c->conv_dim;
+    gc->lin_gate_sigmoid = c->lin_gate_sigmoid;
+    gc->ple_embed_dim = c->ple_embed_dim; gc->ple_conv_k = c->ple_conv_k; gc->ngram_size = c->ngram_size;
+    gc->eps = c->eps;
+    for (int i = 0; i < c->n_layers; i++) {
+        gc->is_linear[i] = c->is_linear[i];
+        gc->has_ple[i] = c->ple_layer[i];
+    }
+
+    size_t bytes = 0;
+    gm->d_inv = up_f32(c->inv, (size_t)(c->rdim / 2), &bytes);
+    upload_hc_gpu(m, &gm->final_hc, &m->final_hc, 0, &bytes);
+    bytes += up_wt(m, &gm->lm_head, m->lm_head, c->V, c->D);
+
+    for (int i = 0; i < c->n_layers; i++) {
+        Layer *L = &m->L[i];
+        Q4CudaLayer *gL = &gm->L[i];
+        upload_hc_gpu(m, &gL->attn_hc, &L->attn_hc, 1, &bytes);
+        upload_hc_gpu(m, &gL->mlp_hc,  &L->mlp_hc,  1, &bytes);
+        gL->has_ple = L->has_ple;
+        if (L->has_ple) {
+            bytes += up_wt(m, &gL->ple.wk, L->ple.wk, c->hc_D, c->ple_embed_dim);
+            bytes += up_wt(m, &gL->ple.wv, L->ple.wv, c->D,    c->ple_embed_dim);
+            gL->ple.nk = up_f32(L->ple.nk, (size_t)c->hc_D, &bytes);
+            gL->ple.nq = up_f32(L->ple.nq, (size_t)c->hc_D, &bytes);
+            gL->ple.nc = up_f32(L->ple.nc, (size_t)c->hc_D, &bytes);
+            gL->ple.conv_w = up_f32(L->ple.conv_w, (size_t)c->hc_D * c->ple_conv_k, &bytes);
+        }
+        if (c->is_linear[i]) {
+            bytes += up_wt(m, &gL->w_qkv, L->w_qkv, c->conv_dim, c->D);
+            bytes += up_wt(m, &gL->w_z,   L->w_z,   c->value_dim, c->D);
+            bytes += up_wt(m, &gL->w_b,   L->w_b,   c->lin_vh, c->D);
+            bytes += up_wt(m, &gL->w_a,   L->w_a,   c->lin_vh, c->D);
+            bytes += up_wt(m, &gL->w_out, L->w_out, c->D, c->value_dim);
+            gL->conv_w  = up_f32(L->conv_w,  (size_t)c->conv_dim * c->conv_k, &bytes);
+            gL->dt_bias = up_f32(L->dt_bias, (size_t)c->lin_vh, &bytes);
+            gL->A_log   = up_f32(L->A_log,   (size_t)c->lin_vh, &bytes);
+            gL->gnorm   = up_f32(L->gnorm,   (size_t)c->lin_vd, &bytes);
+        } else {
+            bytes += up_wt(m, &gL->wq, L->wq, c->n_heads * c->head_dim * 2, c->D);
+            bytes += up_wt(m, &gL->wk, L->wk, c->n_kv * c->head_dim, c->D);
+            bytes += up_wt(m, &gL->wv, L->wv, c->n_kv * c->head_dim, c->D);
+            bytes += up_wt(m, &gL->wo, L->wo, c->D, c->n_heads * c->head_dim);
+            bytes += up_wt(m, &gL->w_idx_qk, L->w_idx_qk, (c->idx_nh + 1) * c->idx_hd, c->D);
+            gL->qn = up_f32(L->qn, (size_t)c->head_dim, &bytes);
+            gL->kn = up_f32(L->kn, (size_t)c->head_dim, &bytes);
+            gL->idx_qn = up_f32(L->idx_qn, (size_t)c->idx_hd, &bytes);
+            gL->idx_kn = up_f32(L->idx_kn, (size_t)c->idx_hd, &bytes);
+        }
+        bytes += q4_cuda_upload_wt_f32(&gL->router, L->router, c->E, c->D);
+        gL->sgate = up_f32(L->sgate, (size_t)c->D, &bytes);
+        bytes += up_wt(m, &gL->sg, L->sg, c->shared_I, c->D);
+        bytes += up_wt(m, &gL->su, L->su, c->shared_I, c->D);
+        bytes += up_wt(m, &gL->sd, L->sd, c->D, c->shared_I);
+        gL->xq = m->xq;
+        if (m->xq) {
+            size_t gub = (size_t)c->E * 2 * c->moe_I * (c->D / 2);
+            size_t gus = (size_t)c->E * 2 * c->moe_I * sizeof(float);
+            size_t dnb = (size_t)c->E * c->D * (c->moe_I / 2);
+            size_t dns = (size_t)c->E * c->D * sizeof(float);
+            gL->d_gu_q = q4_cuda_upload(L->gu_q, gub);
+            gL->d_gu_s = (float *)q4_cuda_upload(L->gu_s, gus);
+            gL->d_dn_q = q4_cuda_upload(L->dn_q, dnb);
+            gL->d_dn_s = (float *)q4_cuda_upload(L->dn_s, dns);
+            bytes += gub + gus + dnb + dns;
+        } else {
+            size_t gun = (size_t)c->E * 2 * c->moe_I * c->D;
+            size_t dnn = (size_t)c->E * c->D * c->moe_I;
+            float *gu = falloc(gun), *dn = falloc(dnn);
+            for (int e = 0; e < c->E; e++) {
+                memcpy(gu + (size_t)e * 2 * c->moe_I * c->D, L->eg[e], (size_t)c->moe_I * c->D * 4);
+                memcpy(gu + ((size_t)e * 2 + 1) * c->moe_I * c->D, L->eu[e], (size_t)c->moe_I * c->D * 4);
+                memcpy(dn + (size_t)e * c->D * c->moe_I, L->ed[e], (size_t)c->D * c->moe_I * 4);
+            }
+            gL->d_gu_q = q4_cuda_upload(gu, gun * 4);
+            gL->d_dn_q = q4_cuda_upload(dn, dnn * 4);
+            free(gu); free(dn);
+            bytes += (gun + dnn) * 4;
+        }
+    }
+    gm->active = 1;
+    g_vram_gb = (double)bytes / 1e9;
+}
+#endif
+
+static void model_load(Model *m, const char *snap) {
+    st_init(&m->S, snap);
+    cfg_load(&m->c, snap);
+    Cfg *c = &m->c;
+    detect_prefix(m);
+    char nm[512], base[256];
+
+    NM(nm, "embed_tokens.weight");
+    m->res_dt = (st_find(&m->S, nm)->dtype == 0) ? 1 : 0;
+
+    snprintf(base, sizeof(base), "layers.0.mlp.experts.gate_up_proj.qs");
+    m->xq = st_has(&m->S, NM(nm, "%s", base));
+
+    m->embed = load_res(m, NM(nm, "embed_tokens.weight"));
+    load_hc(m, &m->final_hc, "hyper_connection_mixer", 0);
+    m->lm_head = st_has(&m->S, "lm_head.weight") ? load_res(m, "lm_head.weight") : m->embed;
+    m->d_lm_head = dev_up(m, st_has(&m->S, "lm_head.weight") ? "lm_head.weight"
+                                                             : "embed_tokens.weight", m->lm_head);
+
+    int n_ple = 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        Layer *L = &m->L[i];
+        snprintf(base, sizeof(base), "layers.%d.attn_hyper_connection", i);
+        load_hc(m, &L->attn_hc, base, 1);
+        snprintf(base, sizeof(base), "layers.%d.mlp_hyper_connection", i);
+        load_hc(m, &L->mlp_hc, base, 1);
+
+        L->has_ple = c->ple_layer[i];
+        if (L->has_ple) { load_ple(m, &L->ple, i); n_ple++; }
+
+        if (c->is_linear[i]) {
+            const char *sfx[] = {"in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a", "out_proj"};
+            void **dst[] = {&L->w_qkv, &L->w_z, &L->w_b, &L->w_a, &L->w_out};
+            void **ddst[] = {&L->d_w_qkv, &L->d_w_z, &L->d_w_b, &L->d_w_a, &L->d_w_out};
+            for (int j = 0; j < 5; j++) {
+                snprintf(base, sizeof(base), "layers.%d.linear_attn.%s.weight", i, sfx[j]);
+                *dst[j] = load_res(m, NM(nm, "%s", base));
+                *ddst[j] = dev_up(m, nm, *dst[j]);
+            }
+            snprintf(base, sizeof(base), "layers.%d.linear_attn.conv1d.weight", i);
+            L->conv_w = load_t(m, NM(nm, "%s", base));
+            snprintf(base, sizeof(base), "layers.%d.linear_attn.dt_bias", i);
+            L->dt_bias = load_t(m, NM(nm, "%s", base));
+            snprintf(base, sizeof(base), "layers.%d.linear_attn.A_log", i);
+            L->A_log = load_t(m, NM(nm, "%s", base));
+            snprintf(base, sizeof(base), "layers.%d.linear_attn.norm.weight", i);
+            L->gnorm = load_t(m, NM(nm, "%s", base));
+        } else {
+            const char *sfx[] = {"q_proj", "k_proj", "v_proj", "o_proj"};
+            void **dst[] = {&L->wq, &L->wk, &L->wv, &L->wo};
+            void **ddst[] = {&L->d_wq, &L->d_wk, &L->d_wv, &L->d_wo};
+            for (int j = 0; j < 4; j++) {
+                snprintf(base, sizeof(base), "layers.%d.self_attn.%s.weight", i, sfx[j]);
+                *dst[j] = load_res(m, NM(nm, "%s", base));
+                *ddst[j] = dev_up(m, nm, *dst[j]);
+            }
+            snprintf(base, sizeof(base), "layers.%d.self_attn.q_norm.weight", i);
+            L->qn = load_norm(m, NM(nm, "%s", base));
+            snprintf(base, sizeof(base), "layers.%d.self_attn.k_norm.weight", i);
+            L->kn = load_norm(m, NM(nm, "%s", base));
+
+            snprintf(base, sizeof(base), "layers.%d.self_attn.indexer.index_qk_proj.weight", i);
+            L->w_idx_qk = load_res(m, NM(nm, "%s", base));
+            L->d_w_idx_qk = dev_up(m, nm, L->w_idx_qk);
+            snprintf(base, sizeof(base), "layers.%d.self_attn.indexer.q_layernorm.weight", i);
+            L->idx_qn = load_norm(m, NM(nm, "%s", base));
+            snprintf(base, sizeof(base), "layers.%d.self_attn.indexer.k_layernorm.weight", i);
+            L->idx_kn = load_norm(m, NM(nm, "%s", base));
+        }
+
+        snprintf(base, sizeof(base), "layers.%d.mlp.gate.weight", i);
+        L->router = load_t(m, NM(nm, "%s", base));
+        snprintf(base, sizeof(base), "layers.%d.mlp.shared_expert_gate.weight", i);
+        L->sgate = load_t(m, NM(nm, "%s", base));
+        const char *ssfx[] = {"gate_proj", "up_proj", "down_proj"};
+        void **sdst[] = {&L->sg, &L->su, &L->sd};
+        void **sddst[] = {&L->d_sg, &L->d_su, &L->d_sd};
+        for (int j = 0; j < 3; j++) {
+            snprintf(base, sizeof(base), "layers.%d.mlp.shared_expert.%s.weight", i, ssfx[j]);
+            *sdst[j] = load_res(m, NM(nm, "%s", base));
+            *sddst[j] = dev_up(m, nm, *sdst[j]);
+        }
+
+        if (m->xq) {
+            snprintf(base, sizeof(base), "layers.%d.mlp.experts.gate_up_proj", i);
+            L->gu_q = load_u8(m, NM(nm, "%s", base));
+            snprintf(base, sizeof(base), "layers.%d.mlp.experts.gate_up_proj.qs", i);
+            L->gu_s = load_t(m, NM(nm, "%s", base));
+            snprintf(base, sizeof(base), "layers.%d.mlp.experts.down_proj", i);
+            L->dn_q = load_u8(m, NM(nm, "%s", base));
+            snprintf(base, sizeof(base), "layers.%d.mlp.experts.down_proj.qs", i);
+            L->dn_s = load_t(m, NM(nm, "%s", base));
+        } else {
+            L->eg = malloc(sizeof(float *) * c->E);
+            L->eu = malloc(sizeof(float *) * c->E);
+            L->ed = malloc(sizeof(float *) * c->E);
+            snprintf(base, sizeof(base), "layers.%d.mlp.experts.gate_up_proj", i);
+            if (st_has(&m->S, NM(nm, "%s", base))) {
+                float *gu = load_t(m, nm);
+                snprintf(base, sizeof(base), "layers.%d.mlp.experts.down_proj", i);
+                float *dn = load_t(m, NM(nm, "%s", base));
+                int I = c->moe_I, D = c->D;
+                for (int e = 0; e < c->E; e++) {
+                    L->eg[e] = gu + (int64_t)e * 2 * I * D;
+                    L->eu[e] = gu + (int64_t)e * 2 * I * D + (int64_t)I * D;
+                    L->ed[e] = dn + (int64_t)e * D * I;
+                }
+            } else {
+                for (int e = 0; e < c->E; e++) {
+                    snprintf(base, sizeof(base), "layers.%d.mlp.experts.%d.gate_proj.weight", i, e);
+                    L->eg[e] = load_t(m, NM(nm, "%s", base));
+                    snprintf(base, sizeof(base), "layers.%d.mlp.experts.%d.up_proj.weight", i, e);
+                    L->eu[e] = load_t(m, NM(nm, "%s", base));
+                    snprintf(base, sizeof(base), "layers.%d.mlp.experts.%d.down_proj.weight", i, e);
+                    L->ed[e] = load_t(m, NM(nm, "%s", base));
+                }
+            }
+        }
+    }
+#ifdef COLI_CUDA
+    if (g_cuda) upload_cuda_model(m);
+#endif
+    int n_lin = 0;
+    for (int i = 0; i < c->n_layers; i++) n_lin += c->is_linear[i];
+    fprintf(stderr, "[qwen4] %d layers (%d linear, %d full, %d PLE), hc=%d D=%d V=%d E=%d top-%d, "
+            "qsa_budget=%d/%d, gate=%s, experts=%s residents=%s%s\n",
+            c->n_layers, n_lin, c->n_layers - n_lin, n_ple, c->hc_count, c->D, c->V,
+            c->E, c->K, c->idx_budget, c->idx_ratio,
+            c->lin_gate_sigmoid ? "sigmoid" : "silu",
+            m->xq ? "int4" : "f32", m->res_dt ? "bf16" : "f32",
+#ifdef COLI_CUDA
+            (g_cuda && m->res_dt == 1 && g_q8) ? " (GPU Q8_0)" : (g_cuda ? " (GPU)" : "")
+#else
+            ""
+#endif
+            );
+}
+
+/* ---------- state ---------- */
+static void state_init(Model *m, State *s, int ctx) {
+    memset(s, 0, sizeof(*s));
+    Cfg *c = &m->c;
+    s->ple_tok_ctx = calloc(c->n_layers, sizeof(int64_t *));
+    int ple_ctx_len = c->ngram_size - 1;
+    for (int i = 0; i < c->n_layers; i++) {
+        if (c->ple_layer[i]) {
+            s->ple_tok_ctx[i] = malloc((size_t)ple_ctx_len * sizeof(int64_t));
+            for (int j = 0; j < ple_ctx_len; j++) s->ple_tok_ctx[i][j] = c->ple_eos_id;
+        }
+    }
+#ifdef COLI_CUDA
+    if (m->gm.active && !g_exact) {
+        if (q4_cuda_state_init(&m->gm, &s->gs, ctx) == 0) {
+            s->use_gpu = 1;
+            s->len = 0;
+            return;
+        }
+        fprintf(stderr, "[qwen4] GPU state init failed; falling back to CPU\n");
+    }
+#endif
+    s->k = calloc(c->n_layers, sizeof(float *));
+    s->v = calloc(c->n_layers, sizeof(float *));
+    s->idx_k_comp = calloc(c->n_layers, sizeof(float *));
+    s->idx_k_tail = calloc(c->n_layers, sizeof(float *));
+    s->idx_n_comp = calloc(c->n_layers, sizeof(int));
+    s->idx_tail_len = calloc(c->n_layers, sizeof(int));
+    s->ls = calloc(c->n_layers, sizeof(LinAttnState));
+    s->ple_conv_buf = calloc(c->n_layers, sizeof(float *));
+
+    int max_groups = ctx / c->idx_ratio + 2;
+    int ple_slen = (c->ple_conv_k - 1) * c->ngram_size;
+
+    for (int i = 0; i < c->n_layers; i++) {
+        if (c->is_linear[i]) {
+            s->ls[i].state = calloc((size_t)c->lin_vh * c->lin_kd * c->lin_vd, sizeof(float));
+            s->ls[i].conv = calloc((size_t)c->conv_dim * c->conv_k, sizeof(float));
+            if (!s->ls[i].state || !s->ls[i].conv) { fprintf(stderr, "OOM lin state\n"); exit(1); }
+        } else {
+            s->k[i] = falloc((int64_t)ctx * c->n_kv * c->head_dim);
+            s->v[i] = falloc((int64_t)ctx * c->n_kv * c->head_dim);
+            s->idx_k_comp[i] = falloc((int64_t)max_groups * c->idx_hd);
+            s->idx_k_tail[i] = falloc((int64_t)c->idx_ratio * c->idx_hd);
+        }
+        if (c->ple_layer[i]) {
+            s->ple_conv_buf[i] = calloc((size_t)ple_slen * c->hc_D, sizeof(float));
+        }
+    }
+    s->len = 0;
+}
+
+static double state_bytes(Model *m, int ctx) {
+    Cfg *c = &m->c;
+    double bytes = 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        if (c->is_linear[i])
+            bytes += (double)linattn_state_bytes(c->lin_vh, c->lin_kd, c->lin_vd,
+                                                 c->conv_dim, c->conv_k);
+        else {
+            bytes += 2.0 * ctx * c->n_kv * c->head_dim * sizeof(float);
+            bytes += (double)(ctx / c->idx_ratio + 2) * c->idx_hd * sizeof(float);
+        }
+        if (c->ple_layer[i])
+            bytes += (double)(c->ple_conv_k - 1) * c->ngram_size * c->hc_D * sizeof(float);
+    }
+    return bytes;
+}
+
+static void state_free(Model *m, State *s) {
+#ifdef COLI_CUDA
+    if (s->use_gpu) q4_cuda_state_free(&s->gs);
+#endif
+    for (int i = 0; i < m->c.n_layers; i++) {
+        if (s->k) { free(s->k[i]); free(s->v[i]); }
+        if (s->idx_k_comp) { free(s->idx_k_comp[i]); free(s->idx_k_tail[i]); }
+        if (s->ls) { free(s->ls[i].state); free(s->ls[i].conv); }
+        if (s->ple_tok_ctx) free(s->ple_tok_ctx[i]);
+        if (s->ple_conv_buf) free(s->ple_conv_buf[i]);
+    }
+    free(s->k); free(s->v);
+    free(s->idx_k_comp); free(s->idx_k_tail);
+    free(s->idx_n_comp); free(s->idx_tail_len);
+    free(s->ls);
+    free(s->ple_tok_ctx); free(s->ple_conv_buf);
+}
+
+/* ---------- helpers ---------- */
+static inline float sigmoidf_q4(float x) { return 1.f / (1.f + expf(-x)); }
+
+/* Grouped RMSNorm: S rows, each of hc_count groups of size D. weight has length hc_count*D (+1 folded). */
+static void group_rmsnorm(float *out, const float *in, const float *w, int S, int hc, int D, float eps) {
+    int hcD = hc * D;
+    for (int s = 0; s < S; s++)
+        for (int g = 0; g < hc; g++)
+            rmsnorm_row(out + (int64_t)s * hcD + (int64_t)g * D,
+                        in  + (int64_t)s * hcD + (int64_t)g * D,
+                        w   + (int64_t)g * D, D, eps);
+}
+
+/* Qwen4MoeTextGatedResidual:
+ *   hyper_in: [S, hc_D] -> mixed: [S, D], inj: [S, hc] (if h->w_inj != NULL) */
+static void hc_forward(Model *m, const HC *h, const float *hyper_in, int S,
+                       float *mixed, float *inj) {
+    Cfg *c = &m->c;
+    int D = c->D, hc = c->hc_count, hcD = c->hc_D, lr = c->hc_lowrank;
+    float inv_hc = 1.f / (float)hc;
+
+    float *hn = falloc((int64_t)S * hcD);
+    float *dn = falloc((int64_t)S * lr);
+    float *up = falloc((int64_t)S * hcD);
+
+    group_rmsnorm(hn, hyper_in, h->norm, S, hc, D, c->eps);
+    resmm(m, dn, hn, h->w_down, h->d_w_down, S, hcD, lr);
+    for (int64_t i = 0; i < (int64_t)S * lr; i++) dn[i] = siluf(dn[i] * inv_hc);
+    resmm(m, up, dn, h->w_up, h->d_w_up, S, lr, hcD);
+
+    for (int s = 0; s < S; s++) {
+        float *mo = mixed + (int64_t)s * D;
+        const float *hs = hn + (int64_t)s * hcD;
+        const float *us = up + (int64_t)s * hcD;
+        for (int d = 0; d < D; d++) {
+            float acc = 0.f;
+            for (int g = 0; g < hc; g++)
+                acc += sigmoidf_q4(us[(int64_t)g * D + d]) * hs[(int64_t)g * D + d];
+            mo[d] = acc * inv_hc;
+        }
+    }
+
+    if (h->w_inj && inj) {
+        resmm(m, inj, hn, h->w_inj, h->d_w_inj, S, hcD, hc);
+        for (int64_t i = 0; i < (int64_t)S * hc; i++)
+            inj[i] = 2.f * sigmoidf_q4(inj[i] * inv_hc);
+    }
+
+    free(hn); free(dn); free(up);
+}
+
+static void hc_inject(float *hyper, const float *sub_out, const float *inj, int S, int hc, int D) {
+    int hcD = hc * D;
+    for (int s = 0; s < S; s++) {
+        const float *so = sub_out + (int64_t)s * D;
+        for (int g = 0; g < hc; g++) {
+            float w = inj[(int64_t)s * hc + g];
+            float *dst = hyper + (int64_t)s * hcD + (int64_t)g * D;
+            for (int d = 0; d < D; d++) dst[d] += w * so[d];
+        }
+    }
+}
+
+/* ---------- PLE (Per-Layer N-gram Embedding) ---------- */
+static void ple_lookup_row(const PLE *p, int64_t row, int head_dim, float *dst) {
+    /* binary search shard */
+    int lo = 0, hi = p->n_shards - 1;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (row < p->shard_off[mid + 1]) hi = mid;
+        else lo = mid + 1;
+    }
+    const st_tensor *t = p->shards[lo];
+    int64_t local_row = row - p->shard_off[lo];
+    if (t->dtype == 0) { /* BF16 */
+        uint16_t raw[256];
+        uint16_t *buf = head_dim <= 256 ? raw : malloc((size_t)head_dim * 2);
+        int64_t off = t->off + local_row * head_dim * 2;
+        ssize_t got = pread(t->fd, buf, (size_t)head_dim * 2, off);
+        if (got != (ssize_t)head_dim * 2) { fprintf(stderr, "PLE pread failed\n"); exit(1); }
+        for (int i = 0; i < head_dim; i++) dst[i] = bf16_to_f32(buf[i]);
+        if (head_dim > 256) free(buf);
+    } else if (t->dtype == 2) { /* F32 */
+        int64_t off = t->off + local_row * head_dim * 4;
+        ssize_t got = pread(t->fd, dst, (size_t)head_dim * 4, off);
+        if (got != (ssize_t)head_dim * 4) { fprintf(stderr, "PLE pread f32 failed\n"); exit(1); }
+    } else {
+        fprintf(stderr, "PLE unsupported dtype %d\n", t->dtype); exit(1);
+    }
+}
+
+static void ple_gather_emb(Model *m, Layer *L, State *s, int li, const int *ids, int n, float *emb) {
+    Cfg *c = &m->c;
+    const PLE *p = &L->ple;
+    int ns = c->ngram_size, ctx_len = ns - 1, hd = c->ple_head_dim;
+    int edim = c->ple_embed_dim;
+    int64_t eos = c->ple_eos_id;
+
+    int Lh = ctx_len + n;
+    int64_t *hist = malloc((size_t)Lh * sizeof(int64_t));
+    for (int i = 0; i < ctx_len; i++) hist[i] = s->ple_tok_ctx[li][i];
+    for (int i = 0; i < n; i++) hist[ctx_len + i] = (int64_t)ids[i];
+    for (int i = 0; i < ctx_len; i++) s->ple_tok_ctx[li][i] = hist[Lh - ctx_len + i];
+
+    int *seg_start = malloc((size_t)Lh * sizeof(int));
+    int last_eos = -1;
+    for (int t = 0; t < Lh; t++) {
+        seg_start[t] = last_eos + 1;
+        if (hist[t] == eos) last_eos = t;
+    }
+
+    for (int t = 0; t < n; t++) {
+        int pos = ctx_len + t;
+        int pos_in_seg = pos - seg_start[pos];
+        int64_t tok[16];
+        tok[0] = hist[pos];
+        for (int sh = 1; sh < ns; sh++)
+            tok[sh] = (pos_in_seg >= sh && pos - sh >= 0) ? hist[pos - sh] : eos;
+
+        float *erow = emb + (int64_t)t * edim;
+        for (int ng = 2; ng <= ns; ng++) {
+            uint64_t mixed = (uint64_t)tok[0] * (uint64_t)p->mult[0];
+            for (int k = 1; k < ng; k++)
+                mixed ^= (uint64_t)tok[k] * (uint64_t)p->mult[k];
+            int64_t smixed = (int64_t)mixed;
+            int h0 = (ng - 2) * c->heads_per_ngram;
+            for (int h = h0; h < h0 + c->heads_per_ngram; h++) {
+                int64_t vs = p->vsizes[h];
+                int64_t rem = smixed % vs;
+                if (rem < 0) rem += vs;
+                int64_t row_id = rem + p->offsets[h];
+                ple_lookup_row(p, row_id, hd, erow + (int64_t)h * hd);
+            }
+        }
+    }
+    free(hist); free(seg_start);
+}
+
+static void ple_forward(Model *m, Layer *L, State *s, int li, float *hyper,
+                        const int *ids, int n) {
+    Cfg *c = &m->c;
+    const PLE *p = &L->ple;
+    int D = c->D, hc = c->hc_count, hcD = c->hc_D;
+    int ns = c->ngram_size, edim = c->ple_embed_dim;
+
+    float *emb = falloc((int64_t)n * edim);
+    ple_gather_emb(m, L, s, li, ids, n, emb);
+
+    /* 3. key_proj, value_proj, grouped norms, signed-sqrt gate */
+    float *kp = falloc((int64_t)n * hcD), *kn = falloc((int64_t)n * hcD);
+    float *vp = falloc((int64_t)n * D);
+    float *qn = falloc((int64_t)n * hcD);
+    float *gv = falloc((int64_t)n * hcD), *gvn = falloc((int64_t)n * hcD);
+
+    resmm(m, kp, emb, p->wk, p->d_wk, n, edim, hcD);
+    resmm(m, vp, emb, p->wv, p->d_wv, n, edim, D);
+    group_rmsnorm(kn, kp, p->nk, n, hc, D, c->eps);
+    group_rmsnorm(qn, hyper, p->nq, n, hc, D, c->eps);
+
+    float inv_sqrt_D = 1.f / sqrtf((float)D);
+    for (int t = 0; t < n; t++) {
+        const float *vt = vp + (int64_t)t * D;
+        for (int g = 0; g < hc; g++) {
+            const float *kr = kn + (int64_t)t * hcD + (int64_t)g * D;
+            const float *qr = qn + (int64_t)t * hcD + (int64_t)g * D;
+            double dot = 0.0;
+            for (int d = 0; d < D; d++) dot += (double)kr[d] * (double)qr[d];
+            float gate = (float)dot * inv_sqrt_D;
+            float sgn = (gate > 0.f) ? 1.f : ((gate < 0.f) ? -1.f : 0.f);
+            float ag = fabsf(gate);
+            if (ag < 1e-6f) ag = 1e-6f;
+            float sg = sigmoidf_q4(sqrtf(ag) * sgn);
+            float *dst = gv + (int64_t)t * hcD + (int64_t)g * D;
+            for (int d = 0; d < D; d++) dst[d] = sg * vt[d];
+        }
+    }
+    group_rmsnorm(gvn, gv, p->nc, n, hc, D, c->eps);
+
+    /* 4. Dilated causal depthwise conv1d (kernel=ple_conv_k, dilation=ngram_size) + silu */
+    int K = c->ple_conv_k, dil = ns, slen = (K - 1) * dil;
+    float *win = falloc((int64_t)(slen + n) * hcD);
+    memcpy(win, s->ple_conv_buf[li], (size_t)slen * hcD * sizeof(float));
+    memcpy(win + (int64_t)slen * hcD, gvn, (size_t)n * hcD * sizeof(float));
+    memcpy(s->ple_conv_buf[li], win + (int64_t)n * hcD, (size_t)slen * hcD * sizeof(float));
+
+    for (int t = 0; t < n; t++) {
+        int idx = slen + t;
+        float *dst = hyper + (int64_t)t * hcD;
+        const float *gvt = gv + (int64_t)t * hcD;
+        for (int ch = 0; ch < hcD; ch++) {
+            const float *kw = p->conv_w + (int64_t)ch * K;
+            float acc = 0.f;
+            for (int k = 0; k < K; k++)
+                acc += win[(int64_t)(idx - (K - 1 - k) * dil) * hcD + ch] * kw[k];
+            dst[ch] += gvt[ch] + siluf(acc);
+        }
+    }
+
+    free(emb); free(kp); free(kn); free(vp); free(qn); free(gv); free(gvn); free(win);
+}
+
+/* ---------- MoE ---------- */
+#define MOE_ROUTE_STACK_E 1024
+static void moe_route(const float *logit, int E, int K, int norm_topk, int *sel, float *w) {
+    float ps[MOE_ROUTE_STACK_E];
+    unsigned char us[MOE_ROUTE_STACK_E];
+    float *p = ps;
+    unsigned char *used = us;
+    void *heap = NULL;
+    if (E > MOE_ROUTE_STACK_E) {
+        heap = malloc((size_t)E * (sizeof(float) + 1));
+        if (!heap) { fprintf(stderr, "OOM routing E=%d\n", E); exit(1); }
+        p = (float *)heap;
+        used = (unsigned char *)(p + E);
+    }
+    float mx = -INFINITY;
+    for (int e = 0; e < E; e++) if (logit[e] > mx) mx = logit[e];
+    double sum = 0;
+    for (int e = 0; e < E; e++) { p[e] = expf(logit[e] - mx); sum += p[e]; }
+    for (int e = 0; e < E; e++) p[e] = (float)(p[e] / sum);
+    memset(used, 0, (size_t)E);
+    for (int a = 0; a < K; a++) {
+        int best = -1;
+        for (int e = 0; e < E; e++) {
+            if (used[e]) continue;
+            if (best < 0 || p[e] > p[best]) best = e;
+        }
+        used[best] = 1;
+        sel[a] = best; w[a] = p[best];
+    }
+    if (norm_topk) {
+        double tot = 0;
+        for (int a = 0; a < K; a++) tot += w[a];
+        for (int a = 0; a < K; a++) w[a] = (float)(w[a] / tot);
+    }
+    free(heap);
+}
+
+static void moe_forward_rows(Model *m, Layer *L, const float *x, int S, float *out) {
+    Cfg *c = &m->c;
+    int D = c->D, I = c->moe_I, E = c->E, K = c->K, SI = c->shared_I;
+    int64_t T = (int64_t)S * K;
+
+    float *logit = falloc((int64_t)S * E);
+    matmul_f32(logit, x, L->router, S, D, E, g_exact);
+    int *sel = malloc(sizeof(int) * T);
+    float *w = falloc(T);
+    for (int s = 0; s < S; s++)
+        moe_route(logit + (int64_t)s * E, E, K, c->norm_topk_prob,
+                  sel + (int64_t)s * K, w + (int64_t)s * K);
+
+    int *cnt = calloc((size_t)E, sizeof(int));
+    for (int64_t i = 0; i < T; i++) cnt[sel[i]]++;
+    int *gexp = malloc((size_t)E * sizeof(int)), *gbeg = malloc((size_t)E * sizeof(int));
+    int *gcnt = malloc((size_t)E * sizeof(int)), *pos = malloc((size_t)E * sizeof(int));
+    int G = 0, off = 0;
+    for (int e = 0; e < E; e++) {
+        if (!cnt[e]) continue;
+        gexp[G] = e; gbeg[G] = off; gcnt[G] = cnt[e]; pos[e] = off; off += cnt[e]; G++;
+    }
+    int *grow = malloc((size_t)T * sizeof(int));
+    int *rowof = malloc((size_t)T * sizeof(int));
+    for (int s = 0; s < S; s++)
+        for (int a = 0; a < K; a++) {
+            int slot = pos[sel[(int64_t)s * K + a]]++;
+            grow[slot] = s; rowof[(int64_t)s * K + a] = slot;
+        }
+
+    int done = 0;
+    if (!done) {
+        float *slots = falloc(T * D);
+        float *xg = falloc((int64_t)S * D), *gu = falloc((int64_t)S * 2 * I);
+        float *glu = falloc((int64_t)S * I);
+        for (int g = 0; g < G; g++) {
+            int e = gexp[g], ng = gcnt[g], beg = gbeg[g];
+            for (int j = 0; j < ng; j++)
+                memcpy(xg + (int64_t)j * D, x + (int64_t)grow[beg + j] * D,
+                       (size_t)D * sizeof(float));
+            if (m->xq) {
+                matmul_q4_kb(gu, xg, L->gu_q + (int64_t)(e * 2 * I) * (D / 2),
+                             L->gu_s + (int64_t)e * 2 * I, ng, D, 2 * I, MOE_Q4_F32, g_exact);
+                for (int j = 0; j < ng; j++) {
+                    const float *gr = gu + (int64_t)j * 2 * I;
+                    float *o = glu + (int64_t)j * I;
+                    for (int i = 0; i < I; i++) o[i] = siluf(gr[i]) * gr[I + i];
+                }
+                matmul_q4_kb(slots + (int64_t)beg * D, glu,
+                             L->dn_q + (int64_t)(e * D) * (I / 2), L->dn_s + (int64_t)e * D,
+                             ng, I, D, MOE_Q4_F32, g_exact);
+            } else {
+                float *gg = gu, *uu = gu + (int64_t)ng * I;
+                matmul_f32(gg, xg, L->eg[e], ng, D, I, g_exact);
+                matmul_f32(uu, xg, L->eu[e], ng, D, I, g_exact);
+                for (int64_t i = 0; i < (int64_t)ng * I; i++) glu[i] = siluf(gg[i]) * uu[i];
+                matmul_f32(slots + (int64_t)beg * D, glu, L->ed[e], ng, I, D, g_exact);
+            }
+        }
+        for (int s = 0; s < S; s++) {
+            float *o = out + (int64_t)s * D;
+            for (int i = 0; i < D; i++) o[i] = 0.f;
+            for (int a = 0; a < K; a++) {
+                const float *v = slots + (int64_t)rowof[(int64_t)s * K + a] * D;
+                float wa = w[(int64_t)s * K + a];
+                for (int i = 0; i < D; i++) o[i] += wa * v[i];
+            }
+        }
+        free(slots); free(xg); free(gu); free(glu);
+    }
+
+    float *sg = falloc((int64_t)S * SI), *su = falloc((int64_t)S * SI);
+    float *so = falloc((int64_t)S * D), *gv = falloc((int64_t)S);
+    matmul_f32(gv, x, L->sgate, S, D, 1, g_exact);
+    resmm(m, sg, x, L->sg, L->d_sg, S, D, SI);
+    resmm(m, su, x, L->su, L->d_su, S, D, SI);
+    for (int64_t i = 0; i < (int64_t)S * SI; i++) sg[i] = siluf(sg[i]) * su[i];
+    resmm(m, so, sg, L->sd, L->d_sd, S, SI, D);
+    for (int s = 0; s < S; s++) {
+        float gs = sigmoidf_q4(gv[s]);
+        float *o = out + (int64_t)s * D;
+        const float *sr = so + (int64_t)s * D;
+        for (int i = 0; i < D; i++) o[i] += gs * sr[i];
+    }
+
+    free(logit); free(sel); free(w); free(cnt);
+    free(gexp); free(gbeg); free(gcnt); free(pos); free(grow); free(rowof);
+    free(sg); free(su); free(so); free(gv);
+}
+
+/* ---------- mixers ---------- */
+static void rope_apply(float *h, int pos, const float *inv, int rdim) {
+    int half = rdim / 2;
+    for (int j = 0; j < half; j++) {
+        float ang = pos * inv[j];
+        float cs = cosf(ang), sn = sinf(ang);
+        float a = h[j], b = h[j + half];
+        h[j] = a * cs - b * sn;
+        h[j + half] = b * cs + a * sn;
+    }
+}
+
+static int cmp_int_asc(const void *a, const void *b) {
+    int x = *(const int *)a, y = *(const int *)b;
+    return (x > y) - (x < y);
+}
+
+/* Sparse SDPA for one query head over an explicit list of `n_sel` KV positions. */
+static void sdpa_sparse_head(const float *q, const float *Kb, const float *Vb, int kvw,
+                             int hd, const int *sel, int n_sel, float scale, float *out) {
+    float *sc = falloc(n_sel);
+    float mx = -INFINITY;
+    for (int i = 0; i < n_sel; i++) {
+        const float *kt = Kb + (int64_t)sel[i] * kvw;
+        double dot = 0.0;
+        for (int d = 0; d < hd; d++) dot += (double)q[d] * (double)kt[d];
+        sc[i] = (float)(dot * scale);
+        if (sc[i] > mx) mx = sc[i];
+    }
+    double sum = 0.0;
+    for (int i = 0; i < n_sel; i++) { sc[i] = expf(sc[i] - mx); sum += sc[i]; }
+    float inv = (float)(1.0 / sum);
+    for (int d = 0; d < hd; d++) out[d] = 0.f;
+    for (int i = 0; i < n_sel; i++) {
+        float w = sc[i] * inv;
+        const float *vt = Vb + (int64_t)sel[i] * kvw;
+        for (int d = 0; d < hd; d++) out[d] += w * vt[d];
+    }
+    free(sc);
+}
+
+/* Full attention + QSA sparse indexer over `n` tokens starting at `pos0`. */
+static void attn_forward(Model *m, Layer *L, State *s, int li, const float *xn, int n,
+                         int pos0, float *out) {
+    Cfg *c = &m->c;
+    int D = c->D, H = c->n_heads, hd = c->head_dim, nkv = c->n_kv;
+    int qw = H * hd * 2, kvw = nkv * hd, grp = H / nkv;
+    int inh = c->idx_nh, ihd = c->idx_hd, iratio = c->idx_ratio, ibudget = c->idx_budget;
+    int idx_w = (inh + 1) * ihd;
+    float scale = 1.f / sqrtf((float)hd);
+    float inv_sqrt_ihd = 1.f / sqrtf((float)ihd);
+
+    float *qp = falloc((int64_t)n * qw);
+    float *kp = falloc((int64_t)n * kvw), *vp = falloc((int64_t)n * kvw);
+    float *iqk = falloc((int64_t)n * idx_w);
+    resmm(m, qp, xn, L->wq, L->d_wq, n, D, qw);
+    resmm(m, kp, xn, L->wk, L->d_wk, n, D, kvw);
+    resmm(m, vp, xn, L->wv, L->d_wv, n, D, kvw);
+    resmm(m, iqk, xn, L->w_idx_qk, L->d_w_idx_qk, n, D, idx_w);
+
+    /* Pass 1: write K/V cache and update QSA compressed key groups */
+    for (int t = 0; t < n; t++) {
+        int pos = pos0 + t;
+        float *kdst = s->k[li] + (int64_t)pos * kvw;
+        float *vdst = s->v[li] + (int64_t)pos * kvw;
+        for (int h = 0; h < nkv; h++) {
+            rmsnorm_row(kdst + h * hd, kp + (int64_t)t * kvw + h * hd, L->kn, hd, c->eps);
+            rope_apply(kdst + h * hd, pos, c->inv, c->rdim);
+        }
+        memcpy(vdst, vp + (int64_t)t * kvw, (size_t)kvw * sizeof(float));
+
+        /* QSA indexer key compression: accumulate iratio raw keys, then mean -> norm -> rope */
+        const float *ki = iqk + (int64_t)t * idx_w + (int64_t)inh * ihd;
+        memcpy(s->idx_k_tail[li] + (int64_t)s->idx_tail_len[li] * ihd, ki, (size_t)ihd * sizeof(float));
+        s->idx_tail_len[li]++;
+        if (s->idx_tail_len[li] == iratio) {
+            int g = s->idx_n_comp[li];
+            float kmean[512];
+            for (int d = 0; d < ihd; d++) {
+                double acc = 0.0;
+                for (int r = 0; r < iratio; r++)
+                    acc += (double)s->idx_k_tail[li][(int64_t)r * ihd + d];
+                kmean[d] = (float)(acc / (double)iratio);
+            }
+            float *kcomp = s->idx_k_comp[li] + (int64_t)g * ihd;
+            rmsnorm_row(kcomp, kmean, L->idx_kn, ihd, c->eps);
+            rope_apply(kcomp, g * iratio, c->inv, c->rdim);
+            s->idx_n_comp[li]++;
+            s->idx_tail_len[li] = 0;
+        }
+    }
+
+    /* Pass 2: attention (dense when all causal groups fit in budget, sparse QSA otherwise) */
+    float *ao = falloc((int64_t)n * H * hd);
+    int group_budget = ibudget / iratio;
+
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static) if (n > 1)
+#endif
+    for (int t = 0; t < n; t++) {
+        int pos = pos0 + t;
+        int complete_groups = (pos + 1) / iratio;
+        int use_sparse = (complete_groups > group_budget);
+        int *sel_toks = NULL;
+        int n_sel = 0;
+
+        if (use_sparse) {
+            /* Score complete groups with QSA indexer */
+            float iq[16 * 256];
+            for (int h = 0; h < inh; h++) {
+                const float *qsrc = iqk + (int64_t)t * idx_w + (int64_t)h * ihd;
+                rmsnorm_row(iq + (int64_t)h * ihd, qsrc, L->idx_qn, ihd, c->eps);
+                rope_apply(iq + (int64_t)h * ihd, pos, c->inv, c->rdim);
+            }
+            float *gsc = falloc(complete_groups);
+            unsigned char *used = calloc((size_t)(complete_groups > 0 ? complete_groups : 1), 1);
+            for (int g = 0; g < complete_groups; g++) {
+                const float *kc = s->idx_k_comp[li] + (int64_t)g * ihd;
+                float tot = 0.f;
+                for (int h = 0; h < inh; h++) {
+                    const float *qh = iq + (int64_t)h * ihd;
+                    double dot = 0.0;
+                    for (int d = 0; d < ihd; d++) dot += (double)qh[d] * (double)kc[d];
+                    if (dot > 0.0) tot += (float)dot;
+                }
+                gsc[g] = tot * inv_sqrt_ihd;
+            }
+            int tail_cnt = (pos + 1) - complete_groups * iratio;
+            sel_toks = malloc((size_t)(group_budget * iratio + tail_cnt) * sizeof(int));
+            for (int k = 0; k < group_budget; k++) {
+                int best = -1;
+                for (int g = 0; g < complete_groups; g++) {
+                    if (used[g]) continue;
+                    if (best < 0 || gsc[g] > gsc[best]) best = g;
+                }
+                used[best] = 1;
+                for (int r = 0; r < iratio; r++) sel_toks[n_sel++] = best * iratio + r;
+            }
+            for (int r = 0; r < tail_cnt; r++)
+                sel_toks[n_sel++] = complete_groups * iratio + r;
+            qsort(sel_toks, (size_t)n_sel, sizeof(int), cmp_int_asc);
+            free(gsc); free(used);
+        }
+
+        for (int kh = 0; kh < nkv; kh++) {
+            float qg[SDPA_MAX_GROUP * 512];
+            for (int j = 0; j < grp; j++) {
+                int h = kh * grp + j;
+                const float *qsrc = qp + (int64_t)t * qw + (int64_t)h * hd * 2;
+                rmsnorm_row(qg + (int64_t)j * hd, qsrc, L->qn, hd, c->eps);
+                rope_apply(qg + (int64_t)j * hd, pos, c->inv, c->rdim);
+            }
+            float *og = ao + (int64_t)t * H * hd + (int64_t)kh * grp * hd;
+            const float *Kb = s->k[li] + (int64_t)kh * hd;
+            const float *Vb = s->v[li] + (int64_t)kh * hd;
+            if (use_sparse) {
+                for (int j = 0; j < grp; j++)
+                    sdpa_sparse_head(qg + (int64_t)j * hd, Kb, Vb, kvw, hd,
+                                     sel_toks, n_sel, scale, og + (int64_t)j * hd);
+            } else if (g_exact) {
+                float *scl = falloc(pos + 1);
+                for (int j = 0; j < grp; j++)
+                    sdpa_head(qg + (int64_t)j * hd, Kb, Vb, kvw, hd, 0, pos, scale, 1.f,
+                              NULL, 0, MOE_QK_DBL, og + (int64_t)j * hd, scl, 0);
+                free(scl);
+            } else {
+                sdpa_group(qg, hd, Kb, Vb, kvw, hd, 0, pos, scale, 1.f, og, hd, grp, 0);
+            }
+            for (int j = 0; j < grp; j++) {
+                const float *gate = qp + (int64_t)t * qw + (int64_t)(kh * grp + j) * hd * 2 + hd;
+                float *o = og + (int64_t)j * hd;
+                for (int d = 0; d < hd; d++) o[d] *= sigmoidf_q4(gate[d]);
+            }
+        }
+        free(sel_toks);
+    }
+
+    resmm(m, out, ao, L->wo, L->d_wo, n, H * hd, D);
+    free(qp); free(kp); free(vp); free(iqk); free(ao);
+}
+
+/* Gated RMSNorm with sigmoid (Qwen4) or silu (Qwen3.5) */
+static void q4_linattn_gated_norm(float *x, const float *gate, const float *weight,
+                                  int v_dim, float eps, int use_sigmoid) {
+    float var = 0.f;
+    for (int i = 0; i < v_dim; i++) var += x[i] * x[i];
+    var /= (float)v_dim;
+    float inv = 1.f / sqrtf(var + eps);
+    if (use_sigmoid) {
+        for (int i = 0; i < v_dim; i++)
+            x[i] = (x[i] * inv) * weight[i] * sigmoidf_q4(gate[i]);
+    } else {
+        for (int i = 0; i < v_dim; i++) {
+            float g = gate[i];
+            x[i] = (x[i] * inv) * weight[i] * (g / (1.f + expf(-g)));
+        }
+    }
+}
+
+static void linattn_forward(Model *m, Layer *L, State *s, int li, const float *xn, int n,
+                            float *out) {
+    Cfg *c = &m->c;
+    int D = c->D, cd = c->conv_dim, vdim = c->value_dim, kdim = c->key_dim, nv = c->lin_vh;
+
+    float *mix = falloc((int64_t)n * cd);
+    float *z = falloc((int64_t)n * vdim);
+    float *bb = falloc((int64_t)n * nv), *aa = falloc((int64_t)n * nv);
+    resmm(m, mix, xn, L->w_qkv, L->d_w_qkv, n, D, cd);
+    resmm(m, z, xn, L->w_z, L->d_w_z, n, D, vdim);
+    resmm(m, bb, xn, L->w_b, L->d_w_b, n, D, nv);
+    resmm(m, aa, xn, L->w_a, L->d_w_a, n, D, nv);
+
+    linattn_conv_span(s->ls[li].conv, mix, L->conv_w, NULL, mix, n, cd, c->conv_k);
+
+    float *g = falloc((int64_t)n * nv);
+    for (int t = 0; t < n; t++)
+        for (int h = 0; h < nv; h++) {
+            int64_t o = (int64_t)t * nv + h;
+            g[o] = -expf(L->A_log[h]) * linattn_softplus(aa[o] + L->dt_bias[h]);
+            bb[o] = sigmoidf_q4(bb[o]);
+        }
+
+    float *q = falloc((int64_t)n * kdim), *k = falloc((int64_t)n * kdim);
+    float *v = falloc((int64_t)n * vdim);
+    for (int t = 0; t < n; t++) {
+        const float *r = mix + (int64_t)t * cd;
+        memcpy(q + (int64_t)t * kdim, r, (size_t)kdim * sizeof(float));
+        memcpy(k + (int64_t)t * kdim, r + kdim, (size_t)kdim * sizeof(float));
+        memcpy(v + (int64_t)t * vdim, r + 2 * kdim, (size_t)vdim * sizeof(float));
+    }
+    float *core = falloc((int64_t)n * vdim);
+    linattn_scan(&s->ls[li], q, k, v, g, bb, core, n, c->lin_kh, nv, c->lin_kd, c->lin_vd);
+
+    for (int t = 0; t < n; t++)
+        for (int h = 0; h < nv; h++)
+            q4_linattn_gated_norm(core + (int64_t)t * vdim + h * c->lin_vd,
+                                  z + (int64_t)t * vdim + h * c->lin_vd,
+                                  L->gnorm, c->lin_vd, c->eps, c->lin_gate_sigmoid);
+    resmm(m, out, core, L->w_out, L->d_w_out, n, vdim, D);
+
+    free(mix); free(z); free(bb); free(aa); free(g);
+    free(q); free(k); free(v); free(core);
+}
+
+/* ---------- forward ---------- */
+static void forward(Model *m, State *s, const int *ids, int n, int pos0, float *logits,
+                    int logits_all) {
+    Cfg *c = &m->c;
+    int D = c->D, V = c->V, hc = c->hc_count, hcD = c->hc_D;
+
+#ifdef COLI_CUDA
+    if (s->use_gpu) {
+        float *emb = falloc((int64_t)n * D);
+        for (int t = 0; t < n; t++) {
+            float *dst0 = emb + (int64_t)t * D;
+            if (m->res_dt == 1) {
+                const uint16_t *e = (const uint16_t *)m->embed + (int64_t)ids[t] * D;
+                for (int i = 0; i < D; i++) dst0[i] = bf16_f32(e[i]);
+            } else {
+                memcpy(dst0, (const float *)m->embed + (int64_t)ids[t] * D, (size_t)D * sizeof(float));
+            }
+        }
+        float *ple_emb = NULL;
+        for (int li = 0; li < c->n_layers; li++) {
+            if (m->L[li].has_ple) {
+                ple_emb = falloc((int64_t)n * c->ple_embed_dim);
+                ple_gather_emb(m, &m->L[li], s, li, ids, n, ple_emb);
+                break;
+            }
+        }
+        if (q4_cuda_forward(&m->gm, &s->gs, emb, ple_emb, n, pos0, logits, logits_all) != 0) {
+            fprintf(stderr, "[qwen4] CUDA forward failed\n"); exit(1);
+        }
+        s->len = pos0 + n;
+        free(emb); free(ple_emb);
+        return;
+    }
+#endif
+
+    /* Embed tokens and replicate across hc_count hyper-connection streams */
+    float *hyper = falloc((int64_t)n * hcD);
+    for (int t = 0; t < n; t++) {
+        float *dst0 = hyper + (int64_t)t * hcD;
+        if (m->res_dt == 1) {
+            const uint16_t *e = (const uint16_t *)m->embed + (int64_t)ids[t] * D;
+            for (int i = 0; i < D; i++) dst0[i] = bf16_f32(e[i]);
+        } else {
+            memcpy(dst0, (const float *)m->embed + (int64_t)ids[t] * D, (size_t)D * sizeof(float));
+        }
+        for (int g = 1; g < hc; g++)
+            memcpy(dst0 + (int64_t)g * D, dst0, (size_t)D * sizeof(float));
+    }
+
+    float *xn = falloc((int64_t)n * D);
+    float *mo = falloc((int64_t)n * D);
+    float *inj = falloc((int64_t)n * hc);
+
+    int dbg = getenv("Q4_DUMP") ? 1 : 0;
+    for (int li = 0; li < c->n_layers; li++) {
+        Layer *L = &m->L[li];
+        if (L->has_ple) ple_forward(m, L, s, li, hyper, ids, n);
+
+        hc_forward(m, &L->attn_hc, hyper, n, xn, inj);
+        if (c->is_linear[li]) linattn_forward(m, L, s, li, xn, n, mo);
+        else                  attn_forward(m, L, s, li, xn, n, pos0, mo);
+        hc_inject(hyper, mo, inj, n, hc, D);
+
+        hc_forward(m, &L->mlp_hc, hyper, n, xn, inj);
+        moe_forward_rows(m, L, xn, n, mo);
+        hc_inject(hyper, mo, inj, n, hc, D);
+        if (dbg && logits_all) {
+            const float *v = hyper + (int64_t)(n - 1) * hcD;
+            double s2 = 0; for (int i = 0; i < hcD; i++) s2 += (double)v[i] * v[i];
+            fprintf(stderr, "layer%-2d L2=%.6f first3=[%.6f, %.6f, %.6f]\n",
+                    li, sqrt(s2), v[0], v[1], v[2]);
+        }
+    }
+    s->len = pos0 + n;
+
+    int t0 = logits_all ? 0 : n - 1;
+    int nt = n - t0;
+    float *hn = falloc((int64_t)nt * D);
+    hc_forward(m, &m->final_hc, hyper + (int64_t)t0 * hcD, nt, hn, NULL);
+    resmm(m, logits, hn, m->lm_head, m->d_lm_head, nt, D, V);
+    if (dbg && logits_all) {
+        const float *v = logits + (int64_t)(nt - 1) * V;
+        double s2 = 0; for (int i = 0; i < V; i++) s2 += (double)v[i] * v[i];
+        fprintf(stderr, "logits  L2=%.6f first3=[%.6f, %.6f, %.6f]\n",
+                sqrt(s2), v[0], v[1], v[2]);
+    }
+
+    free(hyper); free(xn); free(mo); free(inj); free(hn);
+}
+
+/* ---------- oracle ---------- */
+static void *q4_ora_new(void *ctx, int max_ctx) {
+    State *s = malloc(sizeof(State));
+    if (!s) { fprintf(stderr, "OOM\n"); exit(1); }
+    state_init((Model *)ctx, s, max_ctx);
+    return s;
+}
+static void q4_ora_free(void *ctx, void *st) { state_free((Model *)ctx, (State *)st); free(st); }
+static void q4_ora_fwd(void *ctx, void *st, const int *ids, int S, int pos0, float *logits, int all) {
+    forward((Model *)ctx, (State *)st, ids, S, pos0, logits, all);
+}
+
+static int run_oracle(Model *m, const char *ref_path) {
+    const MoeOracleOps ops = { m, m->c.V, 1, "Q4_TF", q4_ora_new, q4_ora_free, q4_ora_fwd };
+    return moe_oracle_run(&ops, ref_path);
+}
+
+/* ---------- serve mode ---------- */
+static void serve_one(Model *m, Tok *T, SReq *q) {
+    Cfg *c = &m->c;
+    int cap = q->plen + 16;
+    int *ids = malloc((size_t)cap * sizeof(int));
+    int np = tok_encode(T, q->payload, q->plen, ids, cap);
+    if (np <= 0) { printf("ERROR %s empty prompt\n", q->id); fflush(stdout); free(ids); return; }
+    int ctx_max = getenv("CTX_MAX") ? atoi(getenv("CTX_MAX")) : 8192;
+    const char *bad = serve_fit(np, &q->max_tok, ctx_max);
+    if (bad) { printf("ERROR %s %s\n", q->id, bad); fflush(stdout); free(ids); return; }
+
+    State s; state_init(m, &s, np + q->max_tok + 8);
+    float *lg = falloc(c->V);
+    double t0 = now_s();
+    forward(m, &s, ids, np, 0, lg, 0);
+    char buf[512];
+    int gen = 0, limited = 1, pos = np, cancelled = 0;
+    for (int i = 0; i < q->max_tok && !cancelled; i++) {
+        int tk = sample_logits(lg, c->V, q->temp, q->top_p);
+        if (moe_is_eos(c->eos, c->n_eos, tk)) { limited = 0; break; }
+        int nb = tok_decode(T, &tk, 1, buf, sizeof(buf) - 1);
+        moe_serve_emit_data(q->id, buf, nb);
+        gen++;
+        forward(m, &s, &tk, 1, pos, lg, 0); pos++;
+        while (stdin_readable()) {
+            int r = serve_read_cmd(q->id);
+            if (r < 0) { free(ids); free(lg); state_free(m, &s); return; }
+            if (r > 0) { cancelled = 1; limited = 0; }
+        }
+    }
+    double dt = now_s() - t0;
+    moe_serve_emit_done(q->id, gen, dt, 100.0, rss_gb(), np, limited);
+    printf("PROF %.3f %d %d 0.000 0.000 %.3f 0.000 0.000 %d\n", dt, np, gen, dt, gen + 1);
+    fflush(stdout);
+    free(ids); free(lg); state_free(m, &s);
+}
+
+typedef struct { Model *m; Tok *T; } Q4ServeCtx;
+static void q4_serve_req(void *ctx, SReq *q) {
+    Q4ServeCtx *sc = (Q4ServeCtx *)ctx;
+    serve_one(sc->m, sc->T, q);
+}
+
+static void serve_loop(Model *m, Tok *T) {
+    const char *sd = getenv("SEED");
+    g_rng ^= sd ? (uint64_t)strtoull(sd, NULL, 10) : (uint64_t)time(NULL) * 2654435761u;
+    Q4ServeCtx sctx = { m, T };
+    moe_serve_loop(&sctx, rss_gb(), q4_serve_req);
+}
+
+/* ---------- main ---------- */
+int main(int argc, char **argv) {
+    moe_omp_autotune();
+    const char *snap = getenv("SNAP");
+    if (!snap) { fprintf(stderr, "set SNAP=<snapshot directory>\n"); return 1; }
+    if (getenv("EXACT")) g_exact = 1;
+
+    const char *ref = NULL, *pfile = NULL, *prompt = NULL;
+    int n_gen = 64;
+    float temp = 0.f, top_p = 0.95f;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "-f") && i + 1 < argc) pfile = argv[++i];
+        else if (!strcmp(argv[i], "-p") && i + 1 < argc) prompt = argv[++i];
+        else if (!strcmp(argv[i], "-n") && i + 1 < argc) n_gen = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-t") && i + 1 < argc) temp = (float)atof(argv[++i]);
+        else if (strstr(argv[i], ".json")) ref = argv[i];
+    }
+
+    Model m;
+    memset(&m, 0, sizeof(m));
+#ifdef COLI_CUDA
+    if (getenv("Q4_Q8")) g_q8 = atoi(getenv("Q4_Q8"));
+    if (!getenv("NOCUDA")) {
+        int dev = getenv("CUDA_DEV") ? atoi(getenv("CUDA_DEV")) : 0;
+        g_cuda = (q4_cuda_init(dev) == 0);
+        if (g_cuda)
+            fprintf(stderr, "[qwen4] CUDA device %d: %.1f GB free of %.1f GB\n", dev,
+                    q4_cuda_free_bytes() / 1e9, q4_cuda_total_bytes() / 1e9);
+        else fprintf(stderr, "[qwen4] CUDA init failed; CPU only\n");
+    }
+#endif
+    double t0 = now_s();
+    model_load(&m, snap);
+    fprintf(stderr, "[qwen4] loaded in %.1fs (rss %.1f GB, VRAM %.1f GB)\n",
+            now_s() - t0, rss_gb(), g_vram_gb);
+
+    if (ref) {
+        g_exact = getenv("Q4_CUDA_ORACLE") ? 0 : 1;
+        return run_oracle(&m, ref);
+    }
+
+    if (getenv("SERVE") && getenv("SERVE")[0] == '1') {
+        char tkp[2048]; snprintf(tkp, sizeof(tkp), "%s/tokenizer.json", snap);
+        Tok Ts; tok_load(&Ts, tkp);
+        int ctxm = getenv("CTX_MAX") ? atoi(getenv("CTX_MAX")) : 8192;
+        fprintf(stderr, "[qwen4] serve: serial, %d stop tokens, state %.2f GB at %d ctx\n",
+                m.c.n_eos, state_bytes(&m, ctxm) / 1e9, ctxm);
+        printf("serve: serial (KV_SLOTS=1)\n");
+        fflush(stdout);
+        serve_loop(&m, &Ts);
+        return 0;
+    }
+
+    Tok T;
+    char tp[1024];
+    snprintf(tp, sizeof(tp), "%s/tokenizer.json", snap);
+    tok_load(&T, tp);
+    char *text = NULL;
+    long tn = 0;
+    if (pfile) text = moe_read_file(pfile, &tn);
+    else if (prompt) { text = strdup(prompt); tn = (long)strlen(text); }
+    else { fprintf(stderr, "give -f <file> or -p <prompt>, or a ref .json for the oracle\n"); return 1; }
+
+    int cap = (int)tn + 16;
+    int *ids = malloc((size_t)cap * sizeof(int));
+    int np = tok_encode(&T, text, (int)tn, ids, cap);
+    fprintf(stderr, "[qwen4] prompt %d tokens\n", np);
+
+    Cfg *c = &m.c;
+    int ctx = np + n_gen + 8;
+    State s; state_init(&m, &s, ctx);
+    float *lg = falloc(c->V);
+
+    double tp0 = now_s();
+    forward(&m, &s, ids, np, 0, lg, 0);
+    double pre = now_s() - tp0;
+    fprintf(stderr, "[qwen4] prefill %.2fs (%.1f tok/s)\n", pre, np / pre);
+
+    double td0 = now_s();
+    char buf[512];
+    int n_out = 0;
+    for (int i = 0; i < n_gen; i++) {
+        int nxt = temp > 0 ? sample_logits(lg, c->V, temp, top_p)
+                           : ({ int a = 0; for (int v = 1; v < c->V; v++) if (lg[v] > lg[a]) a = v; a; });
+        int stop = 0;
+        for (int e = 0; e < c->n_eos; e++) if (nxt == c->eos[e]) stop = 1;
+        if (stop) break;
+        int one = nxt;
+        if (tok_decode(&T, &one, 1, buf, sizeof(buf)) > 0) { fputs(buf, stdout); fflush(stdout); }
+        n_out++;
+        if (i + 1 < n_gen) forward(&m, &s, &nxt, 1, np + i, lg, 0);
+    }
+    double dec = now_s() - td0;
+    printf("\n");
+    fprintf(stderr, "[qwen4] decode %d tok in %.2fs (%.2f tok/s)\n", n_out, dec, dec > 0 ? n_out / dec : 0.0);
+    state_free(&m, &s);
+    free(ids); free(lg); free(text);
+    return 0;
+}
