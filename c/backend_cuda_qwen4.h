@@ -16,6 +16,7 @@ extern "C" {
 #endif
 
 #define Q4_CUDA_MAXL 80
+#define Q4_CUDA_MAX_DEVS 8
 
 typedef struct {
     void *d;       /* __nv_bfloat16* (is_bf16=1), int8_t* (is_q8=1), or float* */
@@ -66,13 +67,17 @@ typedef struct {
     int xq;                    /* 1 = int4 fused, 0 = f32 fused */
     void *d_gu_q, *d_dn_q;     /* u8* (xq=1) or float* (xq=0) */
     float *d_gu_s, *d_dn_s;    /* f32 row scales (xq=1), NULL (xq=0) */
+    int stage;                 /* pipeline stage owning this layer (0..n_stages-1) */
 } Q4CudaLayer;
 
 typedef struct {
     Q4CudaCfg c;
-    float *d_inv;              /* [rdim / 2] rotary inv_freq */
-    Q4CudaHC final_hc;
-    Q4CudaWt lm_head;
+    int n_stages;
+    int stage_beg[Q4_CUDA_MAX_DEVS]; /* inclusive first layer of stage s */
+    int stage_end[Q4_CUDA_MAX_DEVS]; /* exclusive last layer of stage s */
+    float *d_inv[Q4_CUDA_MAX_DEVS];  /* [rdim / 2] rotary inv_freq per stage */
+    Q4CudaHC final_hc;         /* lives on stage n_stages - 1 */
+    Q4CudaWt lm_head;          /* lives on stage n_stages - 1 */
     Q4CudaLayer L[Q4_CUDA_MAXL];
     int active;
 } Q4CudaModel;
@@ -85,14 +90,23 @@ typedef struct {
     float **d_lin_state;           /* [layer], [lin_vh, lin_kd, lin_vd] */
     float **d_lin_conv;            /* [layer], [conv_dim, conv_k] */
     float **d_ple_conv;            /* [layer], [(ple_conv_k-1)*ngram_size, hc_D] */
-    int *d_pos;                    /* [1] device pos for S=1 CUDA Graph */
-    int *d_idx_st;                 /* [n_layers * 2] device (n_comp, tail_len) */
+    int *d_pos[Q4_CUDA_MAX_DEVS];    /* [1] device pos per stage for S=1 CUDA Graph */
+    int *d_idx_st[Q4_CUDA_MAX_DEVS]; /* [n_layers * 2] device (n_comp, tail_len) per stage */
+    int *layer_stage;              /* [n_layers] stage index owning each layer */
+    int n_stages;
     int n_layers;
     int cap;
     int len;
 } Q4CudaState;
 
+int    q4_cuda_device_count(void);
+int    q4_cuda_device_mem(int dev, size_t *free_b, size_t *total_b);
 int    q4_cuda_init(int dev);
+int    q4_cuda_init_multi(const int *devs, int n_devs);
+int    q4_cuda_set_stage(int stage);
+int    q4_cuda_num_stages(void);
+int    q4_cuda_stage_dev(int stage);
+int    q4_cuda_p2p_mode(int stage_a, int stage_b);
 size_t q4_cuda_free_bytes(void);
 size_t q4_cuda_total_bytes(void);
 void  *q4_cuda_upload(const void *h, size_t n);
@@ -107,10 +121,25 @@ size_t q4_cuda_upload_wt_f32_as_bf16(Q4CudaWt *dst, const float *h_f32, int O, i
 int  q4_cuda_state_init(const Q4CudaModel *gm, Q4CudaState *gs, int max_ctx);
 void q4_cuda_state_free(Q4CudaState *gs);
 
+/* Snapshot live GPU state [0..gs->len) into host arrays / restore from host arrays
+ * (used by host-RAM prefix cache so cached slots pin 0 bytes of VRAM). */
+int  q4_cuda_state_download(const Q4CudaModel *gm, const Q4CudaState *gs,
+                            float **h_K, float **h_V,
+                            float **h_idx_comp, float **h_idx_tail,
+                            int *h_idx_n_comp, int *h_idx_tail_len,
+                            float **h_lin_state, float **h_lin_conv,
+                            float **h_ple_conv);
+int  q4_cuda_state_upload(const Q4CudaModel *gm, Q4CudaState *gs, int len,
+                          float *const *h_K, float *const *h_V,
+                          float *const *h_idx_comp, float *const *h_idx_tail,
+                          const int *h_idx_n_comp, const int *h_idx_tail_len,
+                          float *const *h_lin_state, float *const *h_lin_conv,
+                          float *const *h_ple_conv);
+
 /* Full GPU-resident forward pass for S tokens starting at pos0.
  *   x_emb_host:   [S, D] f32 token embeddings
  *   ple_emb_host: [S, ple_embed_dim] f32 PLE n-gram embeddings (NULL if no PLE layers)
- *   logits_host:  [S, V] if logits_all else [1, V]
+ *   logits_host:  [S, V] if logits_all else [1, V]; may be NULL to skip final HC/lm_head
  * Returns 0 on success, -1 on CUDA error. */
 int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
                     const float *x_emb_host, const float *ple_emb_host,

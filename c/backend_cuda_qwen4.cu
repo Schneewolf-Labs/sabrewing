@@ -17,15 +17,138 @@ using namespace nvcuda;
 #define Q4_HAS_BF16_WMMA 1
 #endif
 
+struct Q4Ws {
+    float *emb, *ple_emb, *hyper, *hn, *dn, *up, *xn, *inj, *mo, *logits;
+    float *a1, *a2, *a3, *a4, *a5, *a6, *a7;
+    __nv_bfloat16 *xh;
+    int *sel, *cnt, *beg, *cur, *grow, *rowof, *sel_toks, *sel_cnt;
+    float *rw, *gsc;
+    unsigned char *used;
+    __nv_bfloat16 *gdn_qdec, *gdn_kdec, *gdn_kcum, *gdn_intra;
+    float *gdn_newv, *gdn_cdec;
+    size_t cap_emb, cap_ple, cap_hyper, cap_dn, cap_xn, cap_inj, cap_logits;
+    size_t cap_a1, cap_a2, cap_a3, cap_a4, cap_a5, cap_a6, cap_a7, cap_xh;
+    size_t cap_sel, cap_cnt, cap_sel_toks, cap_gsc, cap_used;
+    size_t cap_gdn_bf, cap_gdn_nv, cap_gdn_in, cap_gdn_cd;
+};
+
+struct Q4DevCtx {
+    int dev_id;
+    cudaStream_t st;
+    int sm_major;
+    Q4Ws ws;
+    cudaGraphExec_t dec_exec;
+    cudaEvent_t hop_ev;
+};
+
+static Q4DevCtx g_devs[Q4_CUDA_MAX_DEVS] = {};
+static int g_n_devs = 0;
+static int g_p2p[Q4_CUDA_MAX_DEVS][Q4_CUDA_MAX_DEVS] = {};
+static float *g_hop_host = nullptr;
+static size_t g_hop_cap = 0;
+static int g_cur_dev_id = -1;
+
 static cudaStream_t g_st = nullptr;
 static int g_ok = 0;
 static int g_sm_major = 0;
+static Q4Ws *g_cur_ws = nullptr;
+#define g_ws (*g_cur_ws)
+
+static inline void select_stage(int stage) {
+    if (stage < 0 || stage >= g_n_devs) return;
+    int dev = g_devs[stage].dev_id;
+    if (g_cur_dev_id != dev) {
+        cudaSetDevice(dev);
+        g_cur_dev_id = dev;
+    }
+    g_st = g_devs[stage].st;
+    g_sm_major = g_devs[stage].sm_major;
+    g_cur_ws = &g_devs[stage].ws;
+}
+
+extern "C" int q4_cuda_device_count(void) {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess) return 0;
+    return n;
+}
+
+extern "C" int q4_cuda_device_mem(int dev, size_t *free_b, size_t *total_b) {
+    if (cudaSetDevice(dev) != cudaSuccess) return -1;
+    g_cur_dev_id = dev;
+    cudaSetDeviceFlags(cudaDeviceScheduleSpin);
+    cudaGetLastError();
+    size_t fr = 0, to = 0;
+    if (cudaMemGetInfo(&fr, &to) != cudaSuccess) return -1;
+    if (free_b) *free_b = fr;
+    if (total_b) *total_b = to;
+    return 0;
+}
+
+extern "C" int q4_cuda_init_multi(const int *devs, int n_devs) {
+    if (g_ok) return 0;
+    if (!devs || n_devs <= 0 || n_devs > Q4_CUDA_MAX_DEVS) return -1;
+    memset(g_devs, 0, sizeof(g_devs));
+    memset(g_p2p, 0, sizeof(g_p2p));
+    for (int s = 0; s < n_devs; s++) {
+        int dev = devs[s];
+        if (cudaSetDevice(dev) != cudaSuccess) return -1;
+        g_cur_dev_id = dev;
+        cudaSetDeviceFlags(cudaDeviceScheduleSpin);
+        cudaGetLastError();
+        if (cudaStreamCreate(&g_devs[s].st) != cudaSuccess) return -1;
+        if (cudaEventCreateWithFlags(&g_devs[s].hop_ev, cudaEventDisableTiming) != cudaSuccess) return -1;
+        void *probe = nullptr;
+        if (cudaMalloc(&probe, 1 << 20) != cudaSuccess) return -1;
+        cudaFree(probe);
+        cudaDeviceProp prop;
+        g_devs[s].sm_major = (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) ? prop.major : 0;
+        g_devs[s].dev_id = dev;
+    }
+    const char *no_p2p_env = getenv("Q4_CUDA_NO_P2P");
+    int force_no_p2p = (no_p2p_env && no_p2p_env[0] && no_p2p_env[0] != '0');
+    for (int s = 0; s + 1 < n_devs; s++) {
+        int da = g_devs[s].dev_id, db = g_devs[s + 1].dev_id;
+        if (force_no_p2p) {
+            g_p2p[s][s + 1] = 0;
+        } else if (da == db) {
+            g_p2p[s][s + 1] = 2; /* same physical device (e.g. single-GPU split test) */
+        } else {
+            int can_ab = 0, can_ba = 0;
+            cudaDeviceCanAccessPeer(&can_ab, da, db);
+            cudaDeviceCanAccessPeer(&can_ba, db, da);
+            if (can_ab && can_ba) {
+                cudaSetDevice(da);
+                cudaError_t e1 = cudaDeviceEnablePeerAccess(db, 0);
+                if (e1 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e1 = cudaSuccess; }
+                cudaSetDevice(db);
+                cudaError_t e2 = cudaDeviceEnablePeerAccess(da, 0);
+                if (e2 == cudaErrorPeerAccessAlreadyEnabled) { cudaGetLastError(); e2 = cudaSuccess; }
+                g_cur_dev_id = db;
+                if (e1 == cudaSuccess && e2 == cudaSuccess) g_p2p[s][s + 1] = 1;
+            }
+        }
+    }
+    g_n_devs = n_devs;
+    g_ok = 1;
+    select_stage(0);
+    return 0;
+}
 
 extern "C" int q4_cuda_init(int dev) {
-    if (cuda_common_init(dev, &g_st, &g_ok) != 0) return -1;
-    cudaDeviceProp prop;
-    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) g_sm_major = prop.major;
+    return q4_cuda_init_multi(&dev, 1);
+}
+extern "C" int q4_cuda_set_stage(int stage) {
+    if (!g_ok || stage < 0 || stage >= g_n_devs) return -1;
+    select_stage(stage);
     return 0;
+}
+extern "C" int q4_cuda_num_stages(void) { return g_n_devs; }
+extern "C" int q4_cuda_stage_dev(int stage) {
+    return (stage >= 0 && stage < g_n_devs) ? g_devs[stage].dev_id : -1;
+}
+extern "C" int q4_cuda_p2p_mode(int stage_a, int stage_b) {
+    if (stage_a < 0 || stage_a >= g_n_devs || stage_b < 0 || stage_b >= g_n_devs) return 0;
+    return g_p2p[stage_a][stage_b];
 }
 extern "C" size_t q4_cuda_free_bytes(void) { return cuda_common_free_bytes(); }
 extern "C" size_t q4_cuda_total_bytes(void) { return cuda_common_total_bytes(); }
@@ -2997,22 +3120,6 @@ __global__ void q4_sgate_add_kernel(float * __restrict__ out, const float * __re
 }
 
 /* ---------------- workspace arena ---------------- */
-struct Q4Ws {
-    float *emb, *ple_emb, *hyper, *hn, *dn, *up, *xn, *inj, *mo, *logits;
-    float *a1, *a2, *a3, *a4, *a5, *a6, *a7;
-    __nv_bfloat16 *xh;
-    int *sel, *cnt, *beg, *cur, *grow, *rowof, *sel_toks, *sel_cnt;
-    float *rw, *gsc;
-    unsigned char *used;
-    __nv_bfloat16 *gdn_qdec, *gdn_kdec, *gdn_kcum, *gdn_intra;
-    float *gdn_newv, *gdn_cdec;
-    size_t cap_emb, cap_ple, cap_hyper, cap_dn, cap_xn, cap_inj, cap_logits;
-    size_t cap_a1, cap_a2, cap_a3, cap_a4, cap_a5, cap_a6, cap_a7, cap_xh;
-    size_t cap_sel, cap_cnt, cap_sel_toks, cap_gsc, cap_used;
-    size_t cap_gdn_bf, cap_gdn_nv, cap_gdn_in, cap_gdn_cd;
-};
-static Q4Ws g_ws = {};
-
 static int grow(void **p, size_t *cap, size_t need) {
     return cuda_common_grow_dev(p, cap, need, nullptr);
 }
@@ -3066,13 +3173,18 @@ static void launch_mm(float *y, const float *x, Q4CudaWt W, int S, int I, int O)
 }
 
 /* ---------------- S=1 CUDA Graph cache ---------------- */
-static cudaGraphExec_t g_dec_exec = nullptr;
 static const Q4CudaModel *g_dec_gm = nullptr;
 static const Q4CudaState *g_dec_gs = nullptr;
 static int g_dec_has_ple = 0;
 
 static void invalidate_dec_graph(void) {
-    if (g_dec_exec) { cudaGraphExecDestroy(g_dec_exec); g_dec_exec = nullptr; }
+    for (int s = 0; s < g_n_devs; s++) {
+        if (g_devs[s].dec_exec) {
+            select_stage(s);
+            cudaGraphExecDestroy(g_devs[s].dec_exec);
+            g_devs[s].dec_exec = nullptr;
+        }
+    }
     g_dec_gm = nullptr; g_dec_gs = nullptr; g_dec_has_ple = 0;
 }
 
@@ -3080,6 +3192,8 @@ static void invalidate_dec_graph(void) {
 extern "C" int q4_cuda_state_init(const Q4CudaModel *gm, Q4CudaState *gs, int max_ctx) {
     memset(gs, 0, sizeof(*gs));
     const Q4CudaCfg *c = &gm->c;
+    int n_stages = gm->n_stages > 0 ? gm->n_stages : 1;
+    gs->n_stages = n_stages;
     gs->n_layers = c->n_layers;
     gs->cap = max_ctx;
     gs->d_K = (float **)calloc(c->n_layers, sizeof(float *));
@@ -3091,21 +3205,40 @@ extern "C" int q4_cuda_state_init(const Q4CudaModel *gm, Q4CudaState *gs, int ma
     gs->d_lin_state = (float **)calloc(c->n_layers, sizeof(float *));
     gs->d_lin_conv = (float **)calloc(c->n_layers, sizeof(float *));
     gs->d_ple_conv = (float **)calloc(c->n_layers, sizeof(float *));
-    if (cudaMalloc(&gs->d_pos, sizeof(int)) != cudaSuccess ||
-        cudaMalloc(&gs->d_idx_st, (size_t)c->n_layers * 2 * sizeof(int)) != cudaSuccess)
+    gs->layer_stage = (int *)calloc(c->n_layers, sizeof(int));
+    if (!gs->d_K || !gs->d_V || !gs->d_idx_k_comp || !gs->d_idx_k_tail ||
+        !gs->idx_n_comp || !gs->idx_tail_len || !gs->d_lin_state ||
+        !gs->d_lin_conv || !gs->d_ple_conv || !gs->layer_stage) {
+        q4_cuda_state_free(gs);
         return -1;
-    cudaMemset(gs->d_pos, 0, sizeof(int));
-    cudaMemset(gs->d_idx_st, 0, (size_t)c->n_layers * 2 * sizeof(int));
+    }
+
+    for (int s = 0; s < n_stages; s++) {
+        select_stage(s);
+        if (cudaMalloc(&gs->d_pos[s], sizeof(int)) != cudaSuccess ||
+            cudaMalloc(&gs->d_idx_st[s], (size_t)c->n_layers * 2 * sizeof(int)) != cudaSuccess) {
+            q4_cuda_state_free(gs);
+            return -1;
+        }
+        cudaMemset(gs->d_pos[s], 0, sizeof(int));
+        cudaMemset(gs->d_idx_st[s], 0, (size_t)c->n_layers * 2 * sizeof(int));
+    }
 
     int max_groups = max_ctx / c->idx_ratio + 2;
     int ple_slen = (c->ple_conv_k - 1) * c->ngram_size;
 
     for (int i = 0; i < c->n_layers; i++) {
+        int s = gm->L[i].stage;
+        gs->layer_stage[i] = s;
+        select_stage(s);
         if (c->is_linear[i]) {
             size_t sn = (size_t)c->lin_vh * c->lin_kd * c->lin_vd * sizeof(float);
             size_t cn = (size_t)c->conv_dim * c->conv_k * sizeof(float);
             if (cudaMalloc(&gs->d_lin_state[i], sn) != cudaSuccess ||
-                cudaMalloc(&gs->d_lin_conv[i], cn) != cudaSuccess) return -1;
+                cudaMalloc(&gs->d_lin_conv[i], cn) != cudaSuccess) {
+                q4_cuda_state_free(gs);
+                return -1;
+            }
             cudaMemset(gs->d_lin_state[i], 0, sn);
             cudaMemset(gs->d_lin_conv[i], 0, cn);
         } else {
@@ -3115,34 +3248,172 @@ extern "C" int q4_cuda_state_init(const Q4CudaModel *gm, Q4CudaState *gs, int ma
             if (cudaMalloc(&gs->d_K[i], kvn) != cudaSuccess ||
                 cudaMalloc(&gs->d_V[i], kvn) != cudaSuccess ||
                 cudaMalloc(&gs->d_idx_k_comp[i], gcn) != cudaSuccess ||
-                cudaMalloc(&gs->d_idx_k_tail[i], gtn) != cudaSuccess) return -1;
+                cudaMalloc(&gs->d_idx_k_tail[i], gtn) != cudaSuccess) {
+                q4_cuda_state_free(gs);
+                return -1;
+            }
             cudaMemset(gs->d_idx_k_comp[i], 0, gcn);
             cudaMemset(gs->d_idx_k_tail[i], 0, gtn);
         }
         if (c->has_ple[i]) {
             size_t pn = (size_t)ple_slen * c->hc_D * sizeof(float);
-            if (cudaMalloc(&gs->d_ple_conv[i], pn) != cudaSuccess) return -1;
+            if (cudaMalloc(&gs->d_ple_conv[i], pn) != cudaSuccess) {
+                q4_cuda_state_free(gs);
+                return -1;
+            }
             cudaMemset(gs->d_ple_conv[i], 0, pn);
         }
     }
+    select_stage(0);
     return 0;
 }
 
 extern "C" void q4_cuda_state_free(Q4CudaState *gs) {
     if (gs == g_dec_gs) invalidate_dec_graph();
-    cudaFree(gs->d_pos);
-    cudaFree(gs->d_idx_st);
+    for (int s = 0; s < gs->n_stages && s < Q4_CUDA_MAX_DEVS; s++) {
+        select_stage(s);
+        cudaFree(gs->d_pos[s]);
+        cudaFree(gs->d_idx_st[s]);
+    }
     for (int i = 0; i < gs->n_layers; i++) {
-        cudaFree(gs->d_K[i]); cudaFree(gs->d_V[i]);
-        cudaFree(gs->d_idx_k_comp[i]); cudaFree(gs->d_idx_k_tail[i]);
-        cudaFree(gs->d_lin_state[i]); cudaFree(gs->d_lin_conv[i]);
-        cudaFree(gs->d_ple_conv[i]);
+        if (gs->layer_stage) select_stage(gs->layer_stage[i]);
+        if (gs->d_K) cudaFree(gs->d_K[i]);
+        if (gs->d_V) cudaFree(gs->d_V[i]);
+        if (gs->d_idx_k_comp) cudaFree(gs->d_idx_k_comp[i]);
+        if (gs->d_idx_k_tail) cudaFree(gs->d_idx_k_tail[i]);
+        if (gs->d_lin_state) cudaFree(gs->d_lin_state[i]);
+        if (gs->d_lin_conv) cudaFree(gs->d_lin_conv[i]);
+        if (gs->d_ple_conv) cudaFree(gs->d_ple_conv[i]);
     }
     free(gs->d_K); free(gs->d_V);
     free(gs->d_idx_k_comp); free(gs->d_idx_k_tail);
     free(gs->idx_n_comp); free(gs->idx_tail_len);
     free(gs->d_lin_state); free(gs->d_lin_conv); free(gs->d_ple_conv);
+    free(gs->layer_stage);
     memset(gs, 0, sizeof(*gs));
+    if (g_ok) select_stage(0);
+}
+
+extern "C" int q4_cuda_state_download(const Q4CudaModel *gm, const Q4CudaState *gs,
+                                      float **h_K, float **h_V,
+                                      float **h_idx_comp, float **h_idx_tail,
+                                      int *h_idx_n_comp, int *h_idx_tail_len,
+                                      float **h_lin_state, float **h_lin_conv,
+                                      float **h_ple_conv) {
+    if (!g_ok || !gm || !gs) return -1;
+    const Q4CudaCfg *c = &gm->c;
+    int len = gs->len;
+    int ple_slen = (c->ple_conv_k - 1) * c->ngram_size;
+    int n_stages = gm->n_stages > 0 ? gm->n_stages : 1;
+
+    for (int s = 0; s < n_stages; s++) {
+        select_stage(s);
+        int idx_st_host[Q4_CUDA_MAXL * 2];
+        if (cudaMemcpyAsync(idx_st_host, gs->d_idx_st[s],
+                            (size_t)c->n_layers * 2 * sizeof(int),
+                            cudaMemcpyDeviceToHost, g_st) != cudaSuccess)
+            return -1;
+        if (cudaStreamSynchronize(g_st) != cudaSuccess) return -1;
+
+        for (int i = gm->stage_beg[s]; i < gm->stage_end[s]; i++) {
+            if (c->is_linear[i]) {
+                size_t sn = (size_t)c->lin_vh * c->lin_kd * c->lin_vd * sizeof(float);
+                size_t cn = (size_t)c->conv_dim * c->conv_k * sizeof(float);
+                if (cudaMemcpyAsync(h_lin_state[i], gs->d_lin_state[i], sn, cudaMemcpyDeviceToHost, g_st) != cudaSuccess ||
+                    cudaMemcpyAsync(h_lin_conv[i], gs->d_lin_conv[i], cn, cudaMemcpyDeviceToHost, g_st) != cudaSuccess)
+                    return -1;
+            } else {
+                int nc = idx_st_host[i * 2 + 0];
+                int tl = idx_st_host[i * 2 + 1];
+                h_idx_n_comp[i] = nc;
+                h_idx_tail_len[i] = tl;
+                if (len > 0) {
+                    size_t kvn = (size_t)len * c->n_kv * c->head_dim * sizeof(float);
+                    if (cudaMemcpyAsync(h_K[i], gs->d_K[i], kvn, cudaMemcpyDeviceToHost, g_st) != cudaSuccess ||
+                        cudaMemcpyAsync(h_V[i], gs->d_V[i], kvn, cudaMemcpyDeviceToHost, g_st) != cudaSuccess)
+                        return -1;
+                }
+                if (nc > 0) {
+                    size_t gcn = (size_t)nc * c->idx_hd * sizeof(float);
+                    if (cudaMemcpyAsync(h_idx_comp[i], gs->d_idx_k_comp[i], gcn, cudaMemcpyDeviceToHost, g_st) != cudaSuccess)
+                        return -1;
+                }
+                size_t gtn = (size_t)c->idx_ratio * c->idx_hd * sizeof(float);
+                if (cudaMemcpyAsync(h_idx_tail[i], gs->d_idx_k_tail[i], gtn, cudaMemcpyDeviceToHost, g_st) != cudaSuccess)
+                    return -1;
+            }
+            if (c->has_ple[i]) {
+                size_t pn = (size_t)ple_slen * c->hc_D * sizeof(float);
+                if (cudaMemcpyAsync(h_ple_conv[i], gs->d_ple_conv[i], pn, cudaMemcpyDeviceToHost, g_st) != cudaSuccess)
+                    return -1;
+            }
+        }
+        if (cudaStreamSynchronize(g_st) != cudaSuccess) return -1;
+    }
+    select_stage(0);
+    return 0;
+}
+
+extern "C" int q4_cuda_state_upload(const Q4CudaModel *gm, Q4CudaState *gs, int len,
+                                    float *const *h_K, float *const *h_V,
+                                    float *const *h_idx_comp, float *const *h_idx_tail,
+                                    const int *h_idx_n_comp, const int *h_idx_tail_len,
+                                    float *const *h_lin_state, float *const *h_lin_conv,
+                                    float *const *h_ple_conv) {
+    if (!g_ok || !gm || !gs || len < 0 || len > gs->cap) return -1;
+    const Q4CudaCfg *c = &gm->c;
+    int ple_slen = (c->ple_conv_k - 1) * c->ngram_size;
+    int n_stages = gm->n_stages > 0 ? gm->n_stages : 1;
+
+    for (int s = 0; s < n_stages; s++) {
+        select_stage(s);
+        int idx_st_host[Q4_CUDA_MAXL * 2];
+        memset(idx_st_host, 0, sizeof(idx_st_host));
+
+        for (int i = gm->stage_beg[s]; i < gm->stage_end[s]; i++) {
+            if (c->is_linear[i]) {
+                size_t sn = (size_t)c->lin_vh * c->lin_kd * c->lin_vd * sizeof(float);
+                size_t cn = (size_t)c->conv_dim * c->conv_k * sizeof(float);
+                if (cudaMemcpyAsync(gs->d_lin_state[i], h_lin_state[i], sn, cudaMemcpyHostToDevice, g_st) != cudaSuccess ||
+                    cudaMemcpyAsync(gs->d_lin_conv[i], h_lin_conv[i], cn, cudaMemcpyHostToDevice, g_st) != cudaSuccess)
+                    return -1;
+            } else {
+                int nc = h_idx_n_comp[i];
+                int tl = h_idx_tail_len[i];
+                idx_st_host[i * 2 + 0] = nc;
+                idx_st_host[i * 2 + 1] = tl;
+                gs->idx_n_comp[i] = nc;
+                gs->idx_tail_len[i] = tl;
+                if (len > 0) {
+                    size_t kvn = (size_t)len * c->n_kv * c->head_dim * sizeof(float);
+                    if (cudaMemcpyAsync(gs->d_K[i], h_K[i], kvn, cudaMemcpyHostToDevice, g_st) != cudaSuccess ||
+                        cudaMemcpyAsync(gs->d_V[i], h_V[i], kvn, cudaMemcpyHostToDevice, g_st) != cudaSuccess)
+                        return -1;
+                }
+                if (nc > 0) {
+                    size_t gcn = (size_t)nc * c->idx_hd * sizeof(float);
+                    if (cudaMemcpyAsync(gs->d_idx_k_comp[i], h_idx_comp[i], gcn, cudaMemcpyHostToDevice, g_st) != cudaSuccess)
+                        return -1;
+                }
+                size_t gtn = (size_t)c->idx_ratio * c->idx_hd * sizeof(float);
+                if (cudaMemcpyAsync(gs->d_idx_k_tail[i], h_idx_tail[i], gtn, cudaMemcpyHostToDevice, g_st) != cudaSuccess)
+                    return -1;
+            }
+            if (c->has_ple[i]) {
+                size_t pn = (size_t)ple_slen * c->hc_D * sizeof(float);
+                if (cudaMemcpyAsync(gs->d_ple_conv[i], h_ple_conv[i], pn, cudaMemcpyHostToDevice, g_st) != cudaSuccess)
+                    return -1;
+            }
+        }
+        if (cudaMemcpyAsync(gs->d_idx_st[s], idx_st_host,
+                            (size_t)c->n_layers * 2 * sizeof(int),
+                            cudaMemcpyHostToDevice, g_st) != cudaSuccess)
+            return -1;
+        if (cudaStreamSynchronize(g_st) != cudaSuccess) return -1;
+    }
+    gs->len = len;
+    select_stage(0);
+    return 0;
 }
 
 /* ---------------- full GPU forward pass ---------------- */
@@ -3204,24 +3475,26 @@ static void launch_hc(const Q4CudaCfg *c, const Q4CudaHC *h, const float *hyper,
     }
 }
 
-static void enqueue_forward_body(const Q4CudaModel *gm, Q4CudaState *gs,
-                                 int has_ple, int S, int pos0, const int *d_pos,
-                                 int logits_all, int prof_on) {
+static void enqueue_forward_stage(const Q4CudaModel *gm, Q4CudaState *gs, int stage,
+                                  int has_ple, int S, int pos0, const int *d_pos,
+                                  int want_logits, int logits_all, int prof_on) {
     const Q4CudaCfg *c = &gm->c;
     int D = c->D, V = c->V, hc = c->hc_count, hcD = c->hc_D;
     int T = S * c->K;
     int qw = c->n_heads * c->head_dim * 2, kvw = c->n_kv * c->head_dim;
     int idx_w = (c->idx_nh + 1) * c->idx_hd;
     int nt_l = logits_all ? S : 1;
+    int n_stages = gm->n_stages > 0 ? gm->n_stages : 1;
 
     double p_ple = 0, p_hc = 0, p_linp = 0, p_lins = 0, p_attn = 0, p_moer = 0, p_moex = 0, p_sh = 0, p_head = 0;
     auto pt0 = [&]() -> double { if (!prof_on) return 0.0; cudaStreamSynchronize(g_st); return cuda_common_now_s(); };
     auto padd = [&](double &acc, double t0) { if (!prof_on) return; cudaStreamSynchronize(g_st); acc += (cuda_common_now_s() - t0) * 1e3; };
 
-    q4_replicate_hc_kernel<<<((size_t)S * hcD + 255) / 256, 256, 0, g_st>>>(g_ws.hyper, g_ws.emb, S, hc, D);
+    if (stage == 0)
+        q4_replicate_hc_kernel<<<((size_t)S * hcD + 255) / 256, 256, 0, g_st>>>(g_ws.hyper, g_ws.emb, S, hc, D);
 
     int ntD = D >= 256 ? 256 : 64;
-    for (int li = 0; li < c->n_layers; li++) {
+    for (int li = gm->stage_beg[stage]; li < gm->stage_end[stage]; li++) {
         const Q4CudaLayer *L = &gm->L[li];
 
         /* PLE */
@@ -3351,15 +3624,15 @@ static void enqueue_forward_body(const Q4CudaModel *gm, Q4CudaState *gs,
 
             int nt_hd = hd >= 128 ? 128 : 32;
             q4_attn_kv_prep_kernel<<<dim3(S, nkv), nt_hd, 0, g_st>>>(
-                gs->d_K[li], gs->d_V[li], kp, vp, L->kn, gm->d_inv, S, pos0, d_pos, nkv, hd, c->rdim, c->eps);
+                gs->d_K[li], gs->d_V[li], kp, vp, L->kn, gm->d_inv[stage], S, pos0, d_pos, nkv, hd, c->rdim, c->eps);
             int nt_ihd = c->idx_hd >= 128 ? 128 : 32;
             q4_qsa_compress_k_kernel<<<1, nt_ihd, 0, g_st>>>(
-                gs->d_idx_k_comp[li], gs->d_idx_k_tail[li], iqk, L->idx_kn, gm->d_inv,
+                gs->d_idx_k_comp[li], gs->d_idx_k_tail[li], iqk, L->idx_kn, gm->d_inv[stage],
                 S, c->idx_nh, c->idx_hd, c->idx_ratio, c->rdim, c->eps,
-                0, 0, gs->d_idx_st + li * 2);
+                0, 0, gs->d_idx_st[stage] + li * 2);
 
             q4_attn_q_prep_kernel<<<dim3(S, H), nt_hd, 0, g_st>>>(
-                q_prep, qp, L->qn, gm->d_inv, S, pos0, d_pos, H, hd, c->rdim, c->eps);
+                q_prep, qp, L->qn, gm->d_inv[stage], S, pos0, d_pos, H, hd, c->rdim, c->eps);
 
             int max_pos = pos0 + S - 1;
             int complete_groups = (max_pos + 1) / c->idx_ratio;
@@ -3390,7 +3663,7 @@ static void enqueue_forward_body(const Q4CudaModel *gm, Q4CudaState *gs,
                 grow((void **)&g_ws.used, &g_ws.cap_used, (size_t)S * max_g);
                 g_ws.sel_cnt = g_ws.sel_toks + (size_t)S * max_sel;
                 q4_qsa_select_kernel<<<S, 128, 0, g_st>>>(
-                    g_ws.sel_toks, g_ws.sel_cnt, iqk, gs->d_idx_k_comp[li], L->idx_qn, gm->d_inv,
+                    g_ws.sel_toks, g_ws.sel_cnt, iqk, gs->d_idx_k_comp[li], L->idx_qn, gm->d_inv[stage],
                     g_ws.gsc, g_ws.used, S, pos0, c->idx_nh, c->idx_hd, c->idx_ratio, c->idx_budget,
                     c->rdim, c->eps, max_g, max_sel);
                 q4_attn_sdpa_sparse_kernel<<<dim3(H, S), 128, sm_bytes, g_st>>>(
@@ -3511,8 +3784,8 @@ static void enqueue_forward_body(const Q4CudaModel *gm, Q4CudaState *gs,
         { double t0 = pt0(); size_t inj_n = (D & 3) == 0 ? (size_t)S * hc * (D >> 2) : (size_t)S * hcD; q4_hc_inject_kernel<<<(inj_n + 255) / 256, 256, 0, g_st>>>(g_ws.hyper, g_ws.mo, g_ws.inj, S, hc, D); padd(p_hc, t0); }
     }
 
-    /* Final HC mixer -> lm_head */
-    {
+    /* Final HC mixer -> lm_head (on last stage) */
+    if (stage == n_stages - 1 && want_logits) {
         double t0 = pt0();
         int t0_idx = logits_all ? 0 : S - 1;
         launch_hc(c, &gm->final_hc, g_ws.hyper + (size_t)t0_idx * hcD, nt_l, g_ws.xn, nullptr);
@@ -3521,8 +3794,8 @@ static void enqueue_forward_body(const Q4CudaModel *gm, Q4CudaState *gs,
     }
     if (prof_on) {
         double tot = p_ple + p_hc + p_linp + p_lins + p_attn + p_moer + p_moex + p_sh + p_head;
-        fprintf(stderr, "[q4-prof S=%d pos=%d] tot=%.2fms | hc=%.2f linp=%.2f lins=%.2f attn=%.2f moer=%.2f moex=%.2f sh=%.2f ple=%.2f head=%.2f\n",
-                S, pos0, tot, p_hc, p_linp, p_lins, p_attn, p_moer, p_moex, p_sh, p_ple, p_head);
+        fprintf(stderr, "[q4-prof st=%d dev=%d S=%d pos=%d] tot=%.2fms | hc=%.2f linp=%.2f lins=%.2f attn=%.2f moer=%.2f moex=%.2f sh=%.2f ple=%.2f head=%.2f\n",
+                stage, g_devs[stage].dev_id, S, pos0, tot, p_hc, p_linp, p_lins, p_attn, p_moer, p_moex, p_sh, p_ple, p_head);
     }
 }
 
@@ -3531,6 +3804,9 @@ extern "C" int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
                                int S, int pos0, float *logits_host, int logits_all) {
     if (!g_ok || !gm->active) return -1;
     const Q4CudaCfg *c = &gm->c;
+    int n_stages = gm->n_stages > 0 ? gm->n_stages : 1;
+    int last_stage = n_stages - 1;
+    int want_logits = (logits_host != nullptr);
     int D = c->D, V = c->V, hc = c->hc_count, hcD = c->hc_D;
     int T = S * c->K;
     int qw = c->n_heads * c->head_dim * 2, kvw = c->n_kv * c->head_dim;
@@ -3545,77 +3821,153 @@ extern "C" int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
     if (hcD > a7_w) a7_w = hcD;
     int nt_l = logits_all ? S : 1;
 
-    /* Ensure scratch buffers BEFORE any CUDA Graph capture */
-    size_t old_caps = g_ws.cap_emb + g_ws.cap_hyper + g_ws.cap_a1 + g_ws.cap_a2 + g_ws.cap_dn
-                    + g_ws.cap_xn + g_ws.cap_a3 + g_ws.cap_inj + g_ws.cap_a4 + g_ws.cap_a5
-                    + g_ws.cap_a6 + g_ws.cap_a7 + g_ws.cap_logits + g_ws.cap_sel + g_ws.cap_cnt + g_ws.cap_ple;
+    int has_ple = (ple_emb_host != nullptr);
+    int stage_has_ple[Q4_CUDA_MAX_DEVS] = {};
+    if (has_ple) {
+        for (int s = 0; s < n_stages; s++)
+            for (int li = gm->stage_beg[s]; li < gm->stage_end[s]; li++)
+                if (gm->L[li].has_ple) stage_has_ple[s] = 1;
+    }
+
+    /* Ensure scratch buffers on every stage BEFORE any CUDA Graph capture */
     size_t a4_need = (size_t)T * (c->moe_I * 2 > D ? c->moe_I * 2 : D) * 4;
     size_t sdpa_part_need = (size_t)c->n_heads * 32 * (c->head_dim + 2) * 4;
     if (sdpa_part_need > a4_need) a4_need = sdpa_part_need;
-    if (grow((void **)&g_ws.emb, &g_ws.cap_emb, (size_t)S * D * 4) ||
-        grow((void **)&g_ws.hyper, &g_ws.cap_hyper, (size_t)S * hcD * 4) ||
-        grow((void **)&g_ws.hn, &g_ws.cap_a1, (size_t)S * max_w * 4) ||
-        grow((void **)&g_ws.up, &g_ws.cap_a2, (size_t)S * max_w * 4) ||
-        grow((void **)&g_ws.dn, &g_ws.cap_dn, (size_t)S * dn_w * 4) ||
-        grow((void **)&g_ws.xn, &g_ws.cap_xn, (size_t)S * D * 4) ||
-        grow((void **)&g_ws.mo, &g_ws.cap_a3, (size_t)S * max_w * 4) ||
-        grow((void **)&g_ws.inj, &g_ws.cap_inj, (size_t)S * hc * 4) ||
-        grow((void **)&g_ws.a4, &g_ws.cap_a4, a4_need) ||
-        grow((void **)&g_ws.a5, &g_ws.cap_a5, (size_t)T * (c->moe_I > D ? c->moe_I : D) * 4) ||
-        grow((void **)&g_ws.a6, &g_ws.cap_a6, (size_t)S * (max_w + idx_w + c->E) * 4) ||
-        grow((void **)&g_ws.a7, &g_ws.cap_a7, (size_t)S * a7_w * 4) ||
-        grow((void **)&g_ws.logits, &g_ws.cap_logits, (size_t)nt_l * V * 4) ||
-        grow((void **)&g_ws.sel, &g_ws.cap_sel, (size_t)T * 4 * 4) ||
-        grow((void **)&g_ws.cnt, &g_ws.cap_cnt, (size_t)(c->E + 2) * 3 * 4))
-        return -1;
-    g_ws.rw = (float *)(g_ws.sel + T);
-    g_ws.grow = g_ws.sel + 2 * T;
-    g_ws.rowof = g_ws.sel + 3 * T;
-    g_ws.beg = g_ws.cnt + (c->E + 2);
-    g_ws.cur = g_ws.beg + (c->E + 2);
-
-    int has_ple = (ple_emb_host != nullptr);
-    if (has_ple) {
-        if (grow((void **)&g_ws.ple_emb, &g_ws.cap_ple, (size_t)S * c->ple_embed_dim * 4)) return -1;
+    int caps_changed = 0;
+    for (int s = 0; s < n_stages; s++) {
+        select_stage(s);
+        size_t old_caps = g_ws.cap_emb + g_ws.cap_hyper + g_ws.cap_a1 + g_ws.cap_a2 + g_ws.cap_dn
+                        + g_ws.cap_xn + g_ws.cap_a3 + g_ws.cap_inj + g_ws.cap_a4 + g_ws.cap_a5
+                        + g_ws.cap_a6 + g_ws.cap_a7 + g_ws.cap_logits + g_ws.cap_sel + g_ws.cap_cnt + g_ws.cap_ple;
+        if ((s == 0 && grow((void **)&g_ws.emb, &g_ws.cap_emb, (size_t)S * D * 4)) ||
+            grow((void **)&g_ws.hyper, &g_ws.cap_hyper, (size_t)S * hcD * 4) ||
+            grow((void **)&g_ws.hn, &g_ws.cap_a1, (size_t)S * max_w * 4) ||
+            grow((void **)&g_ws.up, &g_ws.cap_a2, (size_t)S * max_w * 4) ||
+            grow((void **)&g_ws.dn, &g_ws.cap_dn, (size_t)S * dn_w * 4) ||
+            grow((void **)&g_ws.xn, &g_ws.cap_xn, (size_t)S * D * 4) ||
+            grow((void **)&g_ws.mo, &g_ws.cap_a3, (size_t)S * max_w * 4) ||
+            grow((void **)&g_ws.inj, &g_ws.cap_inj, (size_t)S * hc * 4) ||
+            grow((void **)&g_ws.a4, &g_ws.cap_a4, a4_need) ||
+            grow((void **)&g_ws.a5, &g_ws.cap_a5, (size_t)T * (c->moe_I > D ? c->moe_I : D) * 4) ||
+            grow((void **)&g_ws.a6, &g_ws.cap_a6, (size_t)S * (max_w + idx_w + c->E) * 4) ||
+            grow((void **)&g_ws.a7, &g_ws.cap_a7, (size_t)S * a7_w * 4) ||
+            (s == last_stage && want_logits && grow((void **)&g_ws.logits, &g_ws.cap_logits, (size_t)nt_l * V * 4)) ||
+            grow((void **)&g_ws.sel, &g_ws.cap_sel, (size_t)T * 4 * 4) ||
+            grow((void **)&g_ws.cnt, &g_ws.cap_cnt, (size_t)(c->E + 2) * 3 * 4))
+            return -1;
+        g_ws.rw = (float *)(g_ws.sel + T);
+        g_ws.grow = g_ws.sel + 2 * T;
+        g_ws.rowof = g_ws.sel + 3 * T;
+        g_ws.beg = g_ws.cnt + (c->E + 2);
+        g_ws.cur = g_ws.beg + (c->E + 2);
+        if (stage_has_ple[s]) {
+            if (grow((void **)&g_ws.ple_emb, &g_ws.cap_ple, (size_t)S * c->ple_embed_dim * 4)) return -1;
+        }
+        size_t new_caps = g_ws.cap_emb + g_ws.cap_hyper + g_ws.cap_a1 + g_ws.cap_a2 + g_ws.cap_dn
+                        + g_ws.cap_xn + g_ws.cap_a3 + g_ws.cap_inj + g_ws.cap_a4 + g_ws.cap_a5
+                        + g_ws.cap_a6 + g_ws.cap_a7 + g_ws.cap_logits + g_ws.cap_sel + g_ws.cap_cnt + g_ws.cap_ple;
+        if (new_caps != old_caps) caps_changed = 1;
     }
-    size_t new_caps = g_ws.cap_emb + g_ws.cap_hyper + g_ws.cap_a1 + g_ws.cap_a2 + g_ws.cap_dn
-                    + g_ws.cap_xn + g_ws.cap_a3 + g_ws.cap_inj + g_ws.cap_a4 + g_ws.cap_a5
-                    + g_ws.cap_a6 + g_ws.cap_a7 + g_ws.cap_logits + g_ws.cap_sel + g_ws.cap_cnt + g_ws.cap_ple;
-    if (new_caps != old_caps) invalidate_dec_graph();
+    if (caps_changed) invalidate_dec_graph();
 
-    if (has_ple)
-        cudaMemcpyAsync(g_ws.ple_emb, ple_emb_host, (size_t)S * c->ple_embed_dim * 4, cudaMemcpyHostToDevice, g_st);
+    /* Ensure pinned host bounce buffer if any stage boundary lacks P2P */
+    size_t hop_bytes = (size_t)S * hcD * sizeof(float);
+    for (int s = 0; s + 1 < n_stages; s++) {
+        if (g_p2p[s][s + 1] == 0) {
+            if (cuda_common_grow_pinned((void **)&g_hop_host, &g_hop_cap, hop_bytes, nullptr)) return -1;
+            break;
+        }
+    }
+
+    select_stage(0);
     cudaMemcpyAsync(g_ws.emb, x_emb_host, (size_t)S * D * 4, cudaMemcpyHostToDevice, g_st);
+    for (int s = 0; s < n_stages; s++) {
+        if (stage_has_ple[s]) {
+            select_stage(s);
+            cudaMemcpyAsync(g_ws.ple_emb, ple_emb_host, (size_t)S * c->ple_embed_dim * 4, cudaMemcpyHostToDevice, g_st);
+        }
+    }
 
-    /* Use CUDA Graph for S=1 dense-QSA decode (eliminates ~1,000 kernel launch overheads/tok) */
+    /* Use per-stage CUDA Graphs for S=1 dense-QSA decode (eliminates ~1,000 kernel launch overheads/tok) */
     int prof_on = getenv("Q4_PROF") != nullptr;
-    int use_graph = (!prof_on && S == 1 && !logits_all && ((pos0 + 1) / c->idx_ratio <= c->idx_budget / c->idx_ratio));
+    int use_graph = (!prof_on && want_logits && S == 1 && !logits_all && ((pos0 + 1) / c->idx_ratio <= c->idx_budget / c->idx_ratio));
+    int need_capture = 0;
     if (use_graph) {
-        cudaMemcpyAsync(gs->d_pos, &pos0, sizeof(int), cudaMemcpyHostToDevice, g_st);
-        if (!g_dec_exec || g_dec_gm != gm || g_dec_gs != gs || g_dec_has_ple != has_ple) {
+        if (g_dec_gm != gm || g_dec_gs != gs || g_dec_has_ple != has_ple) {
             invalidate_dec_graph();
-            cudaGraph_t graph = nullptr;
-            if (cudaStreamBeginCapture(g_st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                enqueue_forward_body(gm, gs, has_ple, 1, 0, gs->d_pos, 0, 0);
-                if (cudaStreamEndCapture(g_st, &graph) == cudaSuccess && graph) {
-                    if (cudaGraphInstantiate(&g_dec_exec, graph, nullptr, nullptr, 0) == cudaSuccess) {
-                        g_dec_gm = gm; g_dec_gs = gs; g_dec_has_ple = has_ple;
+            need_capture = 1;
+        } else {
+            for (int s = 0; s < n_stages; s++)
+                if (!g_devs[s].dec_exec) need_capture = 1;
+        }
+    }
+
+    for (int s = 0; s < n_stages; s++) {
+        select_stage(s);
+        if (use_graph) {
+            cudaMemcpyAsync(gs->d_pos[s], &pos0, sizeof(int), cudaMemcpyHostToDevice, g_st);
+            if (need_capture && !g_devs[s].dec_exec) {
+                cudaGraph_t graph = nullptr;
+                if (cudaStreamBeginCapture(g_st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                    enqueue_forward_stage(gm, gs, s, has_ple, 1, 0, gs->d_pos[s], 1, 0, 0);
+                    if (cudaStreamEndCapture(g_st, &graph) == cudaSuccess && graph) {
+                        cudaGraphInstantiate(&g_devs[s].dec_exec, graph, nullptr, nullptr, 0);
+                        cudaGraphDestroy(graph);
                     }
-                    cudaGraphDestroy(graph);
                 }
             }
-        }
-        if (g_dec_exec) {
-            cudaGraphLaunch(g_dec_exec, g_st);
+            if (g_devs[s].dec_exec) {
+                cudaGraphLaunch(g_devs[s].dec_exec, g_st);
+            } else {
+                enqueue_forward_stage(gm, gs, s, has_ple, 1, pos0, nullptr, 1, 0, 0);
+            }
         } else {
-            enqueue_forward_body(gm, gs, has_ple, 1, pos0, nullptr, 0, 0);
+            enqueue_forward_stage(gm, gs, s, has_ple, S, pos0, nullptr, want_logits, logits_all, prof_on);
         }
-    } else {
-        enqueue_forward_body(gm, gs, has_ple, S, pos0, nullptr, logits_all, prof_on);
+
+        /* Pipeline activation handoff: [S, hcD] f32 (32 KB for S=1) from stage s -> s+1 */
+        if (s + 1 < n_stages) {
+            int mode = g_p2p[s][s + 1];
+            if (mode == 2) {
+                /* Same physical GPU (e.g. single-GPU multi-stage verification) */
+                cudaEventRecord(g_devs[s].hop_ev, g_devs[s].st);
+                select_stage(s + 1);
+                cudaStreamWaitEvent(g_devs[s + 1].st, g_devs[s].hop_ev, 0);
+                cudaMemcpyAsync(g_devs[s + 1].ws.hyper, g_devs[s].ws.hyper, hop_bytes,
+                                cudaMemcpyDeviceToDevice, g_devs[s + 1].st);
+            } else if (mode == 1) {
+                /* Direct GPU-to-GPU P2P transfer */
+                cudaEventRecord(g_devs[s].hop_ev, g_devs[s].st);
+                select_stage(s + 1);
+                cudaStreamWaitEvent(g_devs[s + 1].st, g_devs[s].hop_ev, 0);
+                cudaMemcpyPeerAsync(g_devs[s + 1].ws.hyper, g_devs[s + 1].dev_id,
+                                    g_devs[s].ws.hyper, g_devs[s].dev_id,
+                                    hop_bytes, g_devs[s + 1].st);
+            } else {
+                /* Pinned host bounce (when PCIe topology has no P2P) */
+                cudaMemcpyAsync(g_hop_host, g_devs[s].ws.hyper, hop_bytes,
+                                cudaMemcpyDeviceToHost, g_devs[s].st);
+                if (cudaStreamSynchronize(g_devs[s].st) != cudaSuccess) return -1;
+                select_stage(s + 1);
+                cudaMemcpyAsync(g_devs[s + 1].ws.hyper, g_hop_host, hop_bytes,
+                                cudaMemcpyHostToDevice, g_devs[s + 1].st);
+            }
+        }
     }
 
-    cudaMemcpyAsync(logits_host, g_ws.logits, (size_t)nt_l * V * sizeof(float), cudaMemcpyDeviceToHost, g_st);
+    if (use_graph && need_capture) {
+        int all_ok = 1;
+        for (int s = 0; s < n_stages; s++)
+            if (!g_devs[s].dec_exec) all_ok = 0;
+        if (all_ok) { g_dec_gm = gm; g_dec_gs = gs; g_dec_has_ple = has_ple; }
+        else invalidate_dec_graph();
+    }
+
+    select_stage(last_stage);
+    if (want_logits)
+        cudaMemcpyAsync(logits_host, g_ws.logits, (size_t)nt_l * V * sizeof(float), cudaMemcpyDeviceToHost, g_st);
     cudaError_t err = cudaStreamSynchronize(g_st);
     gs->len = pos0 + S;
+    select_stage(0);
     return err == cudaSuccess ? 0 : -1;
 }

@@ -61,11 +61,9 @@
 #define MAX_PLE_SHARDS 512
 
 static int g_exact = 0;          /* double accumulation, for the oracle */
-#ifdef COLI_CUDA
 static int g_cuda = 0;           /* 1 = GPU tier active */
 static int g_q8 = 1;             /* 1 = quantize bf16 dense weights to Q8_0 (GPU & CPU) */
 static int g_dense_q4 = 0;       /* Q4_DENSE_Q4=1: Q4_0 (group-32, BF16 scales) for CPU dense + lm_head */
-#endif
 static double g_vram_gb = 0;     /* what we actually uploaded */
 
 /* ---------- config ---------- */
@@ -786,9 +784,159 @@ static void upload_hc_gpu(Model *m, Q4CudaHC *dst, const HC *src, int use_inj, s
     if (use_inj && src->w_inj)
         *bytes += up_wt(m, &dst->w_inj, src->w_inj, c->hc_count, c->hc_D);
 }
+static size_t est_wt_bytes(const Model *m, int O, int I) {
+    if (m->res_dt == 1 && g_q8 && (I % 32) == 0 && O >= 64)
+        return (size_t)O * I + (size_t)O * (I / 32) * sizeof(float);
+    if (m->res_dt == 1) return (size_t)O * I * 2;
+    return (size_t)O * I * sizeof(float);
+}
+static size_t est_hc_bytes(const Model *m, int use_inj) {
+    const Cfg *c = &m->c;
+    size_t b = (size_t)c->hc_D * sizeof(float);
+    b += est_wt_bytes(m, c->hc_lowrank, c->hc_D);
+    b += est_wt_bytes(m, c->hc_D, c->hc_lowrank);
+    if (use_inj) b += est_wt_bytes(m, c->hc_count, c->hc_D);
+    return b;
+}
+static size_t est_layer_bytes(const Model *m, int i) {
+    const Cfg *c = &m->c;
+    size_t b = 2 * est_hc_bytes(m, 1);
+    if (m->L[i].has_ple) {
+        b += est_wt_bytes(m, c->hc_D, c->ple_embed_dim);
+        b += est_wt_bytes(m, c->D, c->ple_embed_dim);
+        b += (size_t)c->hc_D * (3 + c->ple_conv_k) * sizeof(float);
+    }
+    if (c->is_linear[i]) {
+        b += est_wt_bytes(m, c->conv_dim, c->D);
+        b += est_wt_bytes(m, c->value_dim, c->D);
+        b += est_wt_bytes(m, c->lin_vh, c->D) * 2;
+        b += est_wt_bytes(m, c->D, c->value_dim);
+        b += ((size_t)c->conv_dim * c->conv_k + 2 * (size_t)c->lin_vh + c->lin_vd) * sizeof(float);
+    } else {
+        b += est_wt_bytes(m, c->n_heads * c->head_dim * 2, c->D);
+        b += est_wt_bytes(m, c->n_kv * c->head_dim, c->D) * 2;
+        b += est_wt_bytes(m, c->D, c->n_heads * c->head_dim);
+        b += est_wt_bytes(m, (c->idx_nh + 1) * c->idx_hd, c->D);
+        b += (size_t)(2 * c->head_dim + 2 * c->idx_hd) * sizeof(float);
+    }
+    b += (size_t)c->E * c->D * (m->res_dt == 1 ? 2 : 4);
+    b += (size_t)c->D * sizeof(float);
+    b += est_wt_bytes(m, c->shared_I, c->D) * 2 + est_wt_bytes(m, c->D, c->shared_I);
+    if (m->xq) {
+        b += (size_t)c->E * 2 * c->moe_I * (c->D / 2) + (size_t)c->E * 2 * c->moe_I * sizeof(float);
+        b += (size_t)c->E * c->D * (c->moe_I / 2)     + (size_t)c->E * c->D * sizeof(float);
+    } else {
+        b += (size_t)c->E * 3 * c->moe_I * c->D * sizeof(float);
+    }
+    return b;
+}
+static int parse_csv_ints(const char *s, int *out, int max_n) {
+    int n = 0;
+    const char *p = s;
+    while (*p && n < max_n) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end == p) break;
+        out[n++] = (int)v;
+        p = end;
+    }
+    return n;
+}
+static int parse_csv_doubles(const char *s, double *out, int max_n) {
+    int n = 0;
+    const char *p = s;
+    while (*p && n < max_n) {
+        while (*p == ' ' || *p == '\t' || *p == ',') p++;
+        if (!*p) break;
+        char *end = NULL;
+        double v = strtod(p, &end);
+        if (end == p) break;
+        out[n++] = v;
+        p = end;
+    }
+    return n;
+}
 static void upload_cuda_model(Model *m) {
-    if (!g_cuda) return;
+    if (getenv("NOCUDA")) return;
     Cfg *c = &m->c;
+    int n_vis = q4_cuda_device_count();
+    if (n_vis <= 0) {
+        fprintf(stderr, "[qwen4] no CUDA devices available; CPU only\n");
+        return;
+    }
+
+    size_t layer_b[MAXL];
+    size_t layers_tot_b = 0;
+    for (int i = 0; i < c->n_layers; i++) {
+        layer_b[i] = est_layer_bytes(m, i);
+        layers_tot_b += layer_b[i];
+    }
+    size_t head_b = est_hc_bytes(m, 0) + est_wt_bytes(m, c->V, c->D);
+    size_t est_tot_b = layers_tot_b + head_b;
+
+    const char *env_devs  = getenv("Q4_CUDA_DEVS");
+    const char *env_split = getenv("Q4_CUDA_SPLIT");
+    const char *env_dev   = getenv("CUDA_DEV");
+    int split_is_auto = (env_split && strcmp(env_split, "auto") == 0);
+    double split_vals[Q4_CUDA_MAX_DEVS] = {0};
+    int n_split_vals = (env_split && !split_is_auto) ? parse_csv_doubles(env_split, split_vals, Q4_CUDA_MAX_DEVS) : 0;
+
+    int devs[Q4_CUDA_MAX_DEVS] = {0};
+    int n_stages = 0;
+
+    if (env_devs && env_devs[0]) {
+        n_stages = parse_csv_ints(env_devs, devs, Q4_CUDA_MAX_DEVS);
+        if (n_stages <= 0) { fprintf(stderr, "[qwen4] invalid Q4_CUDA_DEVS=%s\n", env_devs); exit(1); }
+        for (int s = 0; s < n_stages; s++) {
+            if (devs[s] < 0 || devs[s] >= n_vis) {
+                fprintf(stderr, "[qwen4] Q4_CUDA_DEVS device %d out of range [0..%d)\n", devs[s], n_vis);
+                exit(1);
+            }
+        }
+    } else if (env_dev && env_dev[0] && (!env_split || n_split_vals <= 1)) {
+        devs[0] = atoi(env_dev);
+        n_stages = 1;
+    } else if (n_split_vals > 1) {
+        if (n_split_vals > n_vis) {
+            fprintf(stderr, "[qwen4] Q4_CUDA_SPLIT requests %d stages, only %d CUDA devices visible\n",
+                    n_split_vals, n_vis);
+            exit(1);
+        }
+        n_stages = n_split_vals;
+        for (int s = 0; s < n_stages; s++) devs[s] = s;
+    } else {
+        /* Auto mode: single GPU if 1 device or GPU 0 comfortably fits model (+ headroom),
+         * else split across all visible GPUs proportional to free VRAM. */
+        size_t fr0 = 0, tot0 = 0;
+        q4_cuda_device_mem(0, &fr0, &tot0);
+        double reserve = est_tot_b > 2e9 ? 2.0e9 : (double)est_tot_b * 0.25;
+        if (!split_is_auto && (n_vis == 1 || (double)fr0 >= (double)est_tot_b + reserve)) {
+            devs[0] = 0;
+            n_stages = 1;
+        } else {
+            n_stages = n_vis < Q4_CUDA_MAX_DEVS ? n_vis : Q4_CUDA_MAX_DEVS;
+            for (int s = 0; s < n_stages; s++) devs[s] = s;
+        }
+    }
+
+    if (n_split_vals > 0 && n_split_vals != n_stages) {
+        fprintf(stderr, "[qwen4] Q4_CUDA_SPLIT has %d entries but %d stages selected\n",
+                n_split_vals, n_stages);
+        exit(1);
+    }
+
+    if (q4_cuda_init_multi(devs, n_stages) != 0) {
+        fprintf(stderr, "[qwen4] CUDA init failed; CPU only\n");
+        return;
+    }
+    g_cuda = 1;
+
+    size_t fr_st[Q4_CUDA_MAX_DEVS] = {0}, tot_st[Q4_CUDA_MAX_DEVS] = {0};
+    for (int s = 0; s < n_stages; s++)
+        q4_cuda_device_mem(devs[s], &fr_st[s], &tot_st[s]);
+
     Q4CudaModel *gm = &m->gm;
     memset(gm, 0, sizeof(*gm));
     Q4CudaCfg *gc = &gm->c;
@@ -810,82 +958,193 @@ static void upload_cuda_model(Model *m) {
         gc->has_ple[i] = c->ple_layer[i];
     }
 
-    size_t bytes = 0;
-    gm->d_inv = up_f32(c->inv, (size_t)(c->rdim / 2), &bytes);
-    upload_hc_gpu(m, &gm->final_hc, &m->final_hc, 0, &bytes);
-    bytes += up_wt(m, &gm->lm_head, m->lm_head, c->V, c->D);
-
-    for (int i = 0; i < c->n_layers; i++) {
-        Layer *L = &m->L[i];
-        Q4CudaLayer *gL = &gm->L[i];
-        upload_hc_gpu(m, &gL->attn_hc, &L->attn_hc, 1, &bytes);
-        upload_hc_gpu(m, &gL->mlp_hc,  &L->mlp_hc,  1, &bytes);
-        gL->has_ple = L->has_ple;
-        if (L->has_ple) {
-            bytes += up_wt(m, &gL->ple.wk, L->ple.wk, c->hc_D, c->ple_embed_dim);
-            bytes += up_wt(m, &gL->ple.wv, L->ple.wv, c->D,    c->ple_embed_dim);
-            gL->ple.nk = up_f32(L->ple.nk, (size_t)c->hc_D, &bytes);
-            gL->ple.nq = up_f32(L->ple.nq, (size_t)c->hc_D, &bytes);
-            gL->ple.nc = up_f32(L->ple.nc, (size_t)c->hc_D, &bytes);
-            gL->ple.conv_w = up_f32(L->ple.conv_w, (size_t)c->hc_D * c->ple_conv_k, &bytes);
+    gm->n_stages = n_stages;
+    if (n_stages == 1) {
+        gm->stage_beg[0] = 0;
+        gm->stage_end[0] = c->n_layers;
+    } else if (n_split_vals == n_stages) {
+        int all_int = 1, sum_int = 0;
+        double sum_w = 0.0;
+        for (int s = 0; s < n_stages; s++) {
+            double v = split_vals[s];
+            if (v < 0.0) { fprintf(stderr, "[qwen4] negative value in Q4_CUDA_SPLIT\n"); exit(1); }
+            if (fabs(v - floor(v + 0.5)) > 1e-6) all_int = 0;
+            sum_int += (int)floor(v + 0.5);
+            sum_w += v;
         }
-        if (c->is_linear[i]) {
-            bytes += up_wt(m, &gL->w_qkv, L->w_qkv, c->conv_dim, c->D);
-            bytes += up_wt(m, &gL->w_z,   L->w_z,   c->value_dim, c->D);
-            bytes += up_wt(m, &gL->w_b,   L->w_b,   c->lin_vh, c->D);
-            bytes += up_wt(m, &gL->w_a,   L->w_a,   c->lin_vh, c->D);
-            bytes += up_wt(m, &gL->w_out, L->w_out, c->D, c->value_dim);
-            gL->conv_w  = up_f32(L->conv_w,  (size_t)c->conv_dim * c->conv_k, &bytes);
-            gL->dt_bias = up_f32(L->dt_bias, (size_t)c->lin_vh, &bytes);
-            gL->A_log   = up_f32(L->A_log,   (size_t)c->lin_vh, &bytes);
-            gL->gnorm   = up_f32(L->gnorm,   (size_t)c->lin_vd, &bytes);
-        } else {
-            bytes += up_wt(m, &gL->wq, L->wq, c->n_heads * c->head_dim * 2, c->D);
-            bytes += up_wt(m, &gL->wk, L->wk, c->n_kv * c->head_dim, c->D);
-            bytes += up_wt(m, &gL->wv, L->wv, c->n_kv * c->head_dim, c->D);
-            bytes += up_wt(m, &gL->wo, L->wo, c->D, c->n_heads * c->head_dim);
-            bytes += up_wt(m, &gL->w_idx_qk, L->w_idx_qk, (c->idx_nh + 1) * c->idx_hd, c->D);
-            gL->qn = up_f32(L->qn, (size_t)c->head_dim, &bytes);
-            gL->kn = up_f32(L->kn, (size_t)c->head_dim, &bytes);
-            gL->idx_qn = up_f32(L->idx_qn, (size_t)c->idx_hd, &bytes);
-            gL->idx_kn = up_f32(L->idx_kn, (size_t)c->idx_hd, &bytes);
-        }
-        if (m->res_dt == 1)
-            bytes += q4_cuda_upload_wt_f32_as_bf16(&gL->router, L->router, c->E, c->D);
-        else
-            bytes += q4_cuda_upload_wt_f32(&gL->router, L->router, c->E, c->D);
-        gL->sgate = up_f32(L->sgate, (size_t)c->D, &bytes);
-        bytes += up_wt(m, &gL->sg, L->sg, c->shared_I, c->D);
-        bytes += up_wt(m, &gL->su, L->su, c->shared_I, c->D);
-        bytes += up_wt(m, &gL->sd, L->sd, c->D, c->shared_I);
-        gL->xq = m->xq;
-        if (m->xq) {
-            size_t gub = (size_t)c->E * 2 * c->moe_I * (c->D / 2);
-            size_t gus = (size_t)c->E * 2 * c->moe_I * sizeof(float);
-            size_t dnb = (size_t)c->E * c->D * (c->moe_I / 2);
-            size_t dns = (size_t)c->E * c->D * sizeof(float);
-            gL->d_gu_q = q4_cuda_upload(L->gu_q, gub);
-            gL->d_gu_s = (float *)q4_cuda_upload(L->gu_s, gus);
-            gL->d_dn_q = q4_cuda_upload(L->dn_q, dnb);
-            gL->d_dn_s = (float *)q4_cuda_upload(L->dn_s, dns);
-            bytes += gub + gus + dnb + dns;
-        } else {
-            size_t gun = (size_t)c->E * 2 * c->moe_I * c->D;
-            size_t dnn = (size_t)c->E * c->D * c->moe_I;
-            float *gu = falloc(gun), *dn = falloc(dnn);
-            for (int e = 0; e < c->E; e++) {
-                memcpy(gu + (size_t)e * 2 * c->moe_I * c->D, L->eg[e], (size_t)c->moe_I * c->D * 4);
-                memcpy(gu + ((size_t)e * 2 + 1) * c->moe_I * c->D, L->eu[e], (size_t)c->moe_I * c->D * 4);
-                memcpy(dn + (size_t)e * c->D * c->moe_I, L->ed[e], (size_t)c->D * c->moe_I * 4);
+        int cur = 0;
+        if (all_int && sum_int == c->n_layers) {
+            for (int s = 0; s < n_stages; s++) {
+                int cnt = (int)floor(split_vals[s] + 0.5);
+                gm->stage_beg[s] = cur;
+                cur += cnt;
+                gm->stage_end[s] = cur;
             }
-            gL->d_gu_q = q4_cuda_upload(gu, gun * 4);
-            gL->d_dn_q = q4_cuda_upload(dn, dnn * 4);
-            free(gu); free(dn);
-            bytes += (gun + dnn) * 4;
+        } else {
+            if (sum_w <= 0.0) { fprintf(stderr, "[qwen4] invalid zero Q4_CUDA_SPLIT\n"); exit(1); }
+            double acc = 0.0;
+            for (int s = 0; s < n_stages; s++) {
+                gm->stage_beg[s] = cur;
+                acc += split_vals[s];
+                int target = (s == n_stages - 1) ? c->n_layers : (int)floor((acc / sum_w) * c->n_layers + 0.5);
+                if (target < cur) target = cur;
+                if (target > c->n_layers) target = c->n_layers;
+                gm->stage_end[s] = target;
+                cur = target;
+            }
+        }
+    } else {
+        /* Proportional to usable free VRAM (accounting for lm_head + final_hc on last stage) */
+        double avail[Q4_CUDA_MAX_DEVS];
+        double sum_av = 0.0;
+        for (int s = 0; s < n_stages; s++) {
+            double fr = (double)fr_st[s];
+            double res = fr * 0.12;
+            if (res > 1.5e9) res = 1.5e9;
+            double a = fr - res - (s == n_stages - 1 ? (double)head_b : 0.0);
+            if (a < fr * 0.05) a = fr * 0.05;
+            avail[s] = a;
+            sum_av += a;
+        }
+        int cur = 0;
+        double cum_av = 0.0, cum_b = 0.0;
+        for (int s = 0; s < n_stages; s++) {
+            gm->stage_beg[s] = cur;
+            if (s == n_stages - 1) {
+                gm->stage_end[s] = c->n_layers;
+                break;
+            }
+            cum_av += avail[s];
+            double target_b = (cum_av / sum_av) * (double)layers_tot_b;
+            while (cur < c->n_layers) {
+                double next_b = cum_b + (double)layer_b[cur];
+                if (next_b - target_b > target_b - cum_b && cur > gm->stage_beg[s]) break;
+                cum_b = next_b;
+                cur++;
+            }
+            gm->stage_end[s] = cur;
         }
     }
+
+    size_t total_bytes = 0;
+    size_t stage_bytes[Q4_CUDA_MAX_DEVS] = {0};
+
+    for (int s = 0; s < n_stages; s++) {
+        q4_cuda_set_stage(s);
+        size_t *sb = &stage_bytes[s];
+        gm->d_inv[s] = up_f32(c->inv, (size_t)(c->rdim / 2), sb);
+        if (!gm->d_inv[s]) { fprintf(stderr, "[qwen4] CUDA OOM uploading inv_freq on stage %d (dev %d)\n", s, devs[s]); exit(1); }
+
+        for (int i = gm->stage_beg[s]; i < gm->stage_end[s]; i++) {
+            Layer *L = &m->L[i];
+            Q4CudaLayer *gL = &gm->L[i];
+            gL->stage = s;
+            upload_hc_gpu(m, &gL->attn_hc, &L->attn_hc, 1, sb);
+            upload_hc_gpu(m, &gL->mlp_hc,  &L->mlp_hc,  1, sb);
+            gL->has_ple = L->has_ple;
+            if (L->has_ple) {
+                *sb += up_wt(m, &gL->ple.wk, L->ple.wk, c->hc_D, c->ple_embed_dim);
+                *sb += up_wt(m, &gL->ple.wv, L->ple.wv, c->D,    c->ple_embed_dim);
+                gL->ple.nk = up_f32(L->ple.nk, (size_t)c->hc_D, sb);
+                gL->ple.nq = up_f32(L->ple.nq, (size_t)c->hc_D, sb);
+                gL->ple.nc = up_f32(L->ple.nc, (size_t)c->hc_D, sb);
+                gL->ple.conv_w = up_f32(L->ple.conv_w, (size_t)c->hc_D * c->ple_conv_k, sb);
+            }
+            if (c->is_linear[i]) {
+                *sb += up_wt(m, &gL->w_qkv, L->w_qkv, c->conv_dim, c->D);
+                *sb += up_wt(m, &gL->w_z,   L->w_z,   c->value_dim, c->D);
+                *sb += up_wt(m, &gL->w_b,   L->w_b,   c->lin_vh, c->D);
+                *sb += up_wt(m, &gL->w_a,   L->w_a,   c->lin_vh, c->D);
+                *sb += up_wt(m, &gL->w_out, L->w_out, c->D, c->value_dim);
+                gL->conv_w  = up_f32(L->conv_w,  (size_t)c->conv_dim * c->conv_k, sb);
+                gL->dt_bias = up_f32(L->dt_bias, (size_t)c->lin_vh, sb);
+                gL->A_log   = up_f32(L->A_log,   (size_t)c->lin_vh, sb);
+                gL->gnorm   = up_f32(L->gnorm,   (size_t)c->lin_vd, sb);
+            } else {
+                *sb += up_wt(m, &gL->wq, L->wq, c->n_heads * c->head_dim * 2, c->D);
+                *sb += up_wt(m, &gL->wk, L->wk, c->n_kv * c->head_dim, c->D);
+                *sb += up_wt(m, &gL->wv, L->wv, c->n_kv * c->head_dim, c->D);
+                *sb += up_wt(m, &gL->wo, L->wo, c->D, c->n_heads * c->head_dim);
+                *sb += up_wt(m, &gL->w_idx_qk, L->w_idx_qk, (c->idx_nh + 1) * c->idx_hd, c->D);
+                gL->qn = up_f32(L->qn, (size_t)c->head_dim, sb);
+                gL->kn = up_f32(L->kn, (size_t)c->head_dim, sb);
+                gL->idx_qn = up_f32(L->idx_qn, (size_t)c->idx_hd, sb);
+                gL->idx_kn = up_f32(L->idx_kn, (size_t)c->idx_hd, sb);
+            }
+            if (m->res_dt == 1)
+                *sb += q4_cuda_upload_wt_f32_as_bf16(&gL->router, L->router, c->E, c->D);
+            else
+                *sb += q4_cuda_upload_wt_f32(&gL->router, L->router, c->E, c->D);
+            gL->sgate = up_f32(L->sgate, (size_t)c->D, sb);
+            *sb += up_wt(m, &gL->sg, L->sg, c->shared_I, c->D);
+            *sb += up_wt(m, &gL->su, L->su, c->shared_I, c->D);
+            *sb += up_wt(m, &gL->sd, L->sd, c->D, c->shared_I);
+            gL->xq = m->xq;
+            if (m->xq) {
+                size_t gub = (size_t)c->E * 2 * c->moe_I * (c->D / 2);
+                size_t gus = (size_t)c->E * 2 * c->moe_I * sizeof(float);
+                size_t dnb = (size_t)c->E * c->D * (c->moe_I / 2);
+                size_t dns = (size_t)c->E * c->D * sizeof(float);
+                gL->d_gu_q = q4_cuda_upload(L->gu_q, gub);
+                gL->d_gu_s = (float *)q4_cuda_upload(L->gu_s, gus);
+                gL->d_dn_q = q4_cuda_upload(L->dn_q, dnb);
+                gL->d_dn_s = (float *)q4_cuda_upload(L->dn_s, dns);
+                if (!gL->d_gu_q || !gL->d_gu_s || !gL->d_dn_q || !gL->d_dn_s) {
+                    fprintf(stderr, "[qwen4] CUDA OOM uploading layer %d experts on stage %d (dev %d)\n", i, s, devs[s]);
+                    exit(1);
+                }
+                *sb += gub + gus + dnb + dns;
+            } else {
+                size_t gun = (size_t)c->E * 2 * c->moe_I * c->D;
+                size_t dnn = (size_t)c->E * c->D * c->moe_I;
+                float *gu = falloc(gun), *dn = falloc(dnn);
+                for (int e = 0; e < c->E; e++) {
+                    memcpy(gu + (size_t)e * 2 * c->moe_I * c->D, L->eg[e], (size_t)c->moe_I * c->D * 4);
+                    memcpy(gu + ((size_t)e * 2 + 1) * c->moe_I * c->D, L->eu[e], (size_t)c->moe_I * c->D * 4);
+                    memcpy(dn + (size_t)e * c->D * c->moe_I, L->ed[e], (size_t)c->D * c->moe_I * 4);
+                }
+                gL->d_gu_q = q4_cuda_upload(gu, gun * 4);
+                gL->d_dn_q = q4_cuda_upload(dn, dnn * 4);
+                free(gu); free(dn);
+                if (!gL->d_gu_q || !gL->d_dn_q) {
+                    fprintf(stderr, "[qwen4] CUDA OOM uploading layer %d experts on stage %d (dev %d)\n", i, s, devs[s]);
+                    exit(1);
+                }
+                *sb += (gun + dnn) * 4;
+            }
+        }
+        if (s == n_stages - 1) {
+            upload_hc_gpu(m, &gm->final_hc, &m->final_hc, 0, sb);
+            *sb += up_wt(m, &gm->lm_head, m->lm_head, c->V, c->D);
+            if (!gm->lm_head.d) {
+                fprintf(stderr, "[qwen4] CUDA OOM uploading lm_head on stage %d (dev %d)\n", s, devs[s]);
+                exit(1);
+            }
+        }
+        total_bytes += *sb;
+    }
+    q4_cuda_set_stage(0);
     gm->active = 1;
-    g_vram_gb = (double)bytes / 1e9;
+    g_vram_gb = (double)total_bytes / 1e9;
+
+    if (n_stages == 1) {
+        fprintf(stderr, "[qwen4] CUDA device %d: %.2f GB uploaded (%.1f GB free of %.1f GB)\n",
+                devs[0], (double)stage_bytes[0] / 1e9, fr_st[0] / 1e9, tot_st[0] / 1e9);
+    } else {
+        fprintf(stderr, "[qwen4] CUDA pipeline split (%d stages, %.2f GB total):\n",
+                n_stages, g_vram_gb);
+        for (int s = 0; s < n_stages; s++) {
+            const char *hop = "";
+            if (s + 1 < n_stages) {
+                int pm = q4_cuda_p2p_mode(s, s + 1);
+                hop = (pm == 1) ? " -> P2P" : (pm == 2) ? " -> D2D(same-dev)" : " -> pinned-host";
+            }
+            fprintf(stderr, "[qwen4]   stage %d (dev %d): layers %d..%d%s (%.2f GB / %.1f GB free)%s\n",
+                    s, devs[s], gm->stage_beg[s], gm->stage_end[s] - 1,
+                    s == n_stages - 1 ? " + head" : "",
+                    (double)stage_bytes[s] / 1e9, fr_st[s] / 1e9, hop);
+        }
+    }
 }
 #endif
 
@@ -1009,8 +1268,8 @@ static void model_load(Model *m, const char *snap) {
         }
     }
 #ifdef COLI_CUDA
-    if (g_cuda) upload_cuda_model(m);
-    else        quantize_cpu_model(m);
+    upload_cuda_model(m);
+    if (!g_cuda) quantize_cpu_model(m);
 #else
     quantize_cpu_model(m);
 #endif
@@ -1115,6 +1374,132 @@ static void state_free(Model *m, State *s) {
     free(s->idx_n_comp); free(s->idx_tail_len);
     free(s->ls);
     free(s->ple_tok_ctx); free(s->ple_conv_buf);
+    memset(s, 0, sizeof(*s));
+}
+
+/* Snapshot live State (GPU or CPU) into a compact host-RAM State (0 bytes VRAM). */
+static void state_snapshot_to_host(Model *m, State *dst, const State *src) {
+    memset(dst, 0, sizeof(*dst));
+    Cfg *c = &m->c;
+    int len = src->len;
+    int max_groups = len / c->idx_ratio + 2;
+    int ple_slen = (c->ple_conv_k - 1) * c->ngram_size;
+    int ple_ctx_len = c->ngram_size - 1;
+
+    dst->k = calloc(c->n_layers, sizeof(float *));
+    dst->v = calloc(c->n_layers, sizeof(float *));
+    dst->idx_k_comp = calloc(c->n_layers, sizeof(float *));
+    dst->idx_k_tail = calloc(c->n_layers, sizeof(float *));
+    dst->idx_n_comp = calloc(c->n_layers, sizeof(int));
+    dst->idx_tail_len = calloc(c->n_layers, sizeof(int));
+    dst->ls = calloc(c->n_layers, sizeof(LinAttnState));
+    dst->ple_tok_ctx = calloc(c->n_layers, sizeof(int64_t *));
+    dst->ple_conv_buf = calloc(c->n_layers, sizeof(float *));
+    dst->len = len;
+
+    for (int i = 0; i < c->n_layers; i++) {
+        if (c->ple_layer[i]) {
+            dst->ple_tok_ctx[i] = malloc((size_t)ple_ctx_len * sizeof(int64_t));
+            memcpy(dst->ple_tok_ctx[i], src->ple_tok_ctx[i], (size_t)ple_ctx_len * sizeof(int64_t));
+            dst->ple_conv_buf[i] = falloc((int64_t)ple_slen * c->hc_D);
+        }
+        if (c->is_linear[i]) {
+            dst->ls[i].state = falloc((int64_t)c->lin_vh * c->lin_kd * c->lin_vd);
+            dst->ls[i].conv = falloc((int64_t)c->conv_dim * c->conv_k);
+        } else {
+            if (len > 0) {
+                dst->k[i] = falloc((int64_t)len * c->n_kv * c->head_dim);
+                dst->v[i] = falloc((int64_t)len * c->n_kv * c->head_dim);
+            }
+            dst->idx_k_comp[i] = falloc((int64_t)max_groups * c->idx_hd);
+            dst->idx_k_tail[i] = falloc((int64_t)c->idx_ratio * c->idx_hd);
+        }
+    }
+
+#ifdef COLI_CUDA
+    if (src->use_gpu) {
+        float *ls_st[MAXL] = {0}, *ls_cv[MAXL] = {0};
+        for (int i = 0; i < c->n_layers; i++) {
+            if (c->is_linear[i]) { ls_st[i] = dst->ls[i].state; ls_cv[i] = dst->ls[i].conv; }
+        }
+        if (q4_cuda_state_download(&m->gm, &src->gs,
+                                   dst->k, dst->v,
+                                   dst->idx_k_comp, dst->idx_k_tail,
+                                   dst->idx_n_comp, dst->idx_tail_len,
+                                   ls_st, ls_cv, dst->ple_conv_buf) != 0) {
+            fprintf(stderr, "[qwen4] CUDA state snapshot failed\n"); exit(1);
+        }
+        return;
+    }
+#endif
+    for (int i = 0; i < c->n_layers; i++) {
+        if (c->is_linear[i]) {
+            memcpy(dst->ls[i].state, src->ls[i].state, (size_t)c->lin_vh * c->lin_kd * c->lin_vd * sizeof(float));
+            memcpy(dst->ls[i].conv,  src->ls[i].conv,  (size_t)c->conv_dim * c->conv_k * sizeof(float));
+        } else {
+            dst->idx_n_comp[i] = src->idx_n_comp[i];
+            dst->idx_tail_len[i] = src->idx_tail_len[i];
+            if (len > 0) {
+                size_t kvn = (size_t)len * c->n_kv * c->head_dim * sizeof(float);
+                memcpy(dst->k[i], src->k[i], kvn);
+                memcpy(dst->v[i], src->v[i], kvn);
+            }
+            if (src->idx_n_comp[i] > 0)
+                memcpy(dst->idx_k_comp[i], src->idx_k_comp[i], (size_t)src->idx_n_comp[i] * c->idx_hd * sizeof(float));
+            memcpy(dst->idx_k_tail[i], src->idx_k_tail[i], (size_t)c->idx_ratio * c->idx_hd * sizeof(float));
+        }
+        if (c->ple_layer[i])
+            memcpy(dst->ple_conv_buf[i], src->ple_conv_buf[i], (size_t)ple_slen * c->hc_D * sizeof(float));
+    }
+}
+
+/* Initialize a live State (GPU or CPU) sized for ctx and restore from a host-RAM snapshot. */
+static void state_restore_from_host(Model *m, State *dst, const State *src_host, int ctx) {
+    state_init(m, dst, ctx);
+    Cfg *c = &m->c;
+    int len = src_host->len;
+    int ple_slen = (c->ple_conv_k - 1) * c->ngram_size;
+    int ple_ctx_len = c->ngram_size - 1;
+    for (int i = 0; i < c->n_layers; i++) {
+        if (c->ple_layer[i])
+            memcpy(dst->ple_tok_ctx[i], src_host->ple_tok_ctx[i], (size_t)ple_ctx_len * sizeof(int64_t));
+    }
+    dst->len = len;
+#ifdef COLI_CUDA
+    if (dst->use_gpu) {
+        float *ls_st[MAXL] = {0}, *ls_cv[MAXL] = {0};
+        for (int i = 0; i < c->n_layers; i++) {
+            if (c->is_linear[i]) { ls_st[i] = src_host->ls[i].state; ls_cv[i] = src_host->ls[i].conv; }
+        }
+        if (q4_cuda_state_upload(&m->gm, &dst->gs, len,
+                                 src_host->k, src_host->v,
+                                 src_host->idx_k_comp, src_host->idx_k_tail,
+                                 src_host->idx_n_comp, src_host->idx_tail_len,
+                                 ls_st, ls_cv, src_host->ple_conv_buf) != 0) {
+            fprintf(stderr, "[qwen4] CUDA state restore failed\n"); exit(1);
+        }
+        return;
+    }
+#endif
+    for (int i = 0; i < c->n_layers; i++) {
+        if (c->is_linear[i]) {
+            memcpy(dst->ls[i].state, src_host->ls[i].state, (size_t)c->lin_vh * c->lin_kd * c->lin_vd * sizeof(float));
+            memcpy(dst->ls[i].conv,  src_host->ls[i].conv,  (size_t)c->conv_dim * c->conv_k * sizeof(float));
+        } else {
+            dst->idx_n_comp[i] = src_host->idx_n_comp[i];
+            dst->idx_tail_len[i] = src_host->idx_tail_len[i];
+            if (len > 0) {
+                size_t kvn = (size_t)len * c->n_kv * c->head_dim * sizeof(float);
+                memcpy(dst->k[i], src_host->k[i], kvn);
+                memcpy(dst->v[i], src_host->v[i], kvn);
+            }
+            if (src_host->idx_n_comp[i] > 0)
+                memcpy(dst->idx_k_comp[i], src_host->idx_k_comp[i], (size_t)src_host->idx_n_comp[i] * c->idx_hd * sizeof(float));
+            memcpy(dst->idx_k_tail[i], src_host->idx_k_tail[i], (size_t)c->idx_ratio * c->idx_hd * sizeof(float));
+        }
+        if (c->ple_layer[i])
+            memcpy(dst->ple_conv_buf[i], src_host->ple_conv_buf[i], (size_t)ple_slen * c->hc_D * sizeof(float));
+    }
 }
 
 /* ---------- helpers ---------- */
@@ -1894,19 +2279,22 @@ static void forward(Model *m, State *s, const int *ids, int n, int pos0, float *
     }
     s->len = pos0 + n;
 
-    int t0 = logits_all ? 0 : n - 1;
-    int nt = n - t0;
-    float *hn = falloc((int64_t)nt * D);
-    hc_forward(m, &m->final_hc, hyper + (int64_t)t0 * hcD, nt, hn, NULL);
-    resmm(m, logits, hn, m->lm_head, m->d_lm_head, nt, D, V);
-    if (dbg && logits_all) {
-        const float *v = logits + (int64_t)(nt - 1) * V;
-        double s2 = 0; for (int i = 0; i < V; i++) s2 += (double)v[i] * v[i];
-        fprintf(stderr, "logits  L2=%.6f first3=[%.6f, %.6f, %.6f]\n",
-                sqrt(s2), v[0], v[1], v[2]);
+    if (logits) {
+        int t0 = logits_all ? 0 : n - 1;
+        int nt = n - t0;
+        float *hn = falloc((int64_t)nt * D);
+        hc_forward(m, &m->final_hc, hyper + (int64_t)t0 * hcD, nt, hn, NULL);
+        resmm(m, logits, hn, m->lm_head, m->d_lm_head, nt, D, V);
+        if (dbg && logits_all) {
+            const float *v = logits + (int64_t)(nt - 1) * V;
+            double s2 = 0; for (int i = 0; i < V; i++) s2 += (double)v[i] * v[i];
+            fprintf(stderr, "logits  L2=%.6f first3=[%.6f, %.6f, %.6f]\n",
+                    sqrt(s2), v[0], v[1], v[2]);
+        }
+        free(hn);
     }
 
-    free(hyper); free(xn); free(mo); free(inj); free(hn);
+    free(hyper); free(xn); free(mo); free(inj);
 }
 
 /* ---------- oracle ---------- */
@@ -1926,8 +2314,72 @@ static int run_oracle(Model *m, const char *ref_path) {
     return moe_oracle_run(&ops, ref_path);
 }
 
-/* ---------- serve mode ---------- */
-static void serve_one(Model *m, Tok *T, SReq *q) {
+/* ---------- serve mode + 3-slot host-RAM prefix cache ---------- */
+/* Chunked prefill keeps scratch bounded, skips intermediate lm_head work, and
+ * polls CANCEL between chunks. Returns 0 on completion, 1 if cancelled, -1 on EOF. */
+static int forward_chunked(Model *m, State *s, const int *ids, int S, int pos0,
+                           float *logits, const char *cancel_id) {
+    int pf_chunk = getenv("Q4_PREFILL_CHUNK") ? atoi(getenv("Q4_PREFILL_CHUNK")) : 512;
+    if (pf_chunk < 32) pf_chunk = 32;
+    for (int off = 0; off < S; ) {
+        int rem = S - off;
+        int ch = rem <= pf_chunk + pf_chunk / 2 ? rem : pf_chunk;
+        int last = (off + ch == S);
+        forward(m, s, ids + off, ch, pos0 + off, last ? logits : NULL, 0);
+        off += ch;
+        if (!last && cancel_id) {
+            while (stdin_readable()) {
+                int r = serve_read_cmd(cancel_id);
+                if (r < 0) return -1;
+                if (r > 0) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+enum { Q4_PC_SYS = 0, Q4_PC_PROMPT = 1, Q4_PC_TURN = 2, Q4_PC_SLOTS = 3 };
+typedef struct { State st; int *ids; float *lg; int len; } Q4PCSlot;
+typedef struct {
+    Q4PCSlot s[Q4_PC_SLOTS];
+    int enabled;
+    int user_pat[8];
+    int user_pat_len;
+} Q4PrefixCache;
+
+static void q4_pc_slot_free(Model *m, Q4PCSlot *p) {
+    state_free(m, &p->st);
+    free(p->ids); p->ids = NULL;
+    free(p->lg);  p->lg = NULL;
+    p->len = 0;
+}
+
+static void q4_pc_slot_save(Model *m, Q4PCSlot *p, const State *st, const int *ids, int len, const float *lg) {
+    q4_pc_slot_free(m, p);
+    if (len <= 0) return;
+    state_snapshot_to_host(m, &p->st, st);
+    p->ids = malloc((size_t)len * sizeof(int));
+    if (!p->ids) { fprintf(stderr, "OOM cache ids\n"); exit(1); }
+    memcpy(p->ids, ids, (size_t)len * sizeof(int));
+    p->lg = falloc(m->c.V);
+    memcpy(p->lg, lg, (size_t)m->c.V * sizeof(float));
+    p->len = len;
+}
+
+static int q4_pc_match(const Q4PrefixCache *pc, const int *ids, int np) {
+    if (!pc->enabled) return -1;
+    int best = -1, best_len = 0;
+    for (int k = 0; k < Q4_PC_SLOTS; k++) {
+        int l = pc->s[k].len;
+        if (l > best_len && l <= np && memcmp(pc->s[k].ids, ids, (size_t)l * sizeof(int)) == 0) {
+            best = k;
+            best_len = l;
+        }
+    }
+    return best;
+}
+
+static void serve_one(Model *m, Tok *T, Q4PrefixCache *pc, SReq *q) {
     Cfg *c = &m->c;
     int cap = q->plen + 16;
     int *ids = malloc((size_t)cap * sizeof(int));
@@ -1937,43 +2389,108 @@ static void serve_one(Model *m, Tok *T, SReq *q) {
     const char *bad = serve_fit(np, &q->max_tok, ctx_max);
     if (bad) { printf("ERROR %s %s\n", q->id, bad); fflush(stdout); free(ids); return; }
 
-    State s; state_init(m, &s, np + q->max_tok + 8);
-    float *lg = falloc(c->V);
+    int *hist = malloc((size_t)(np + q->max_tok + 1) * sizeof(int));
+    if (!hist) { fprintf(stderr, "OOM hist\n"); exit(1); }
+    memcpy(hist, ids, (size_t)np * sizeof(int));
+    free(ids);
+
     double t0 = now_s();
-    forward(m, &s, ids, np, 0, lg, 0);
+    int best = q4_pc_match(pc, hist, np);
+    int reuse = best >= 0 ? pc->s[best].len : 0;
+    int ctx_need = np + q->max_tok + 8;
+    State s;
+    float *lg = falloc(c->V);
+    if (best >= 0) {
+        state_restore_from_host(m, &s, &pc->s[best].st, ctx_need);
+        if (reuse == np) memcpy(lg, pc->s[best].lg, (size_t)c->V * sizeof(float));
+    } else {
+        state_init(m, &s, ctx_need);
+    }
+
+    int sys_end = 0;
+    if (pc->enabled && pc->user_pat_len > 0 && np > pc->user_pat_len) {
+        int pl = pc->user_pat_len;
+        for (int k = 0; k + pl <= np; k++) {
+            if (memcmp(hist + k, pc->user_pat, (size_t)pl * sizeof(int)) == 0) {
+                sys_end = k;
+                break;
+            }
+        }
+    }
+
+    int cancelled = 0, eof = 0;
+    if (reuse < np) {
+        int rc = 0;
+        if (pc->enabled && sys_end >= 32 && sys_end < np && reuse < sys_end) {
+            rc = forward_chunked(m, &s, hist + reuse, sys_end - reuse, reuse, lg, q->id);
+            if (rc == 0) {
+                q4_pc_slot_save(m, &pc->s[Q4_PC_SYS], &s, hist, sys_end, lg);
+                rc = forward_chunked(m, &s, hist + sys_end, np - sys_end, sys_end, lg, q->id);
+            }
+        } else {
+            rc = forward_chunked(m, &s, hist + reuse, np - reuse, reuse, lg, q->id);
+        }
+        if (rc < 0) eof = 1;
+        else if (rc > 0) cancelled = 1;
+    }
+    if (eof) { free(hist); free(lg); state_free(m, &s); return; }
+    if (!cancelled && pc->enabled && !(best == Q4_PC_PROMPT && reuse == np))
+        q4_pc_slot_save(m, &pc->s[Q4_PC_PROMPT], &s, hist, np, lg);
+
+    double t1 = now_s(), t_pf = t1 - t0;
     char buf[512];
-    int gen = 0, limited = 1, pos = np, cancelled = 0;
+    int gen = 0, limited = cancelled ? 0 : 1, pos = np, hist_len = np;
     for (int i = 0; i < q->max_tok && !cancelled; i++) {
         int tk = sample_logits(lg, c->V, q->temp, q->top_p);
         if (moe_is_eos(c->eos, c->n_eos, tk)) { limited = 0; break; }
         int nb = tok_decode(T, &tk, 1, buf, sizeof(buf) - 1);
         moe_serve_emit_data(q->id, buf, nb);
         gen++;
-        forward(m, &s, &tk, 1, pos, lg, 0); pos++;
         while (stdin_readable()) {
             int r = serve_read_cmd(q->id);
-            if (r < 0) { free(ids); free(lg); state_free(m, &s); return; }
+            if (r < 0) { free(hist); free(lg); state_free(m, &s); return; }
             if (r > 0) { cancelled = 1; limited = 0; }
         }
+        if (i + 1 < q->max_tok && !cancelled) {
+            forward(m, &s, &tk, 1, pos, lg, 0);
+            pos++;
+            hist[hist_len++] = tk;
+        }
     }
-    double dt = now_s() - t0;
+    double t_end = now_s(), t_dec = t_end - t1, dt = t_end - t0;
     moe_serve_emit_done(q->id, gen, dt, 100.0, rss_gb(), np, limited);
     printf("PROF %.3f %d %d 0.000 0.000 %.3f 0.000 0.000 %d\n", dt, np, gen, dt, gen + 1);
     fflush(stdout);
-    free(ids); free(lg); state_free(m, &s);
+    fprintf(stderr, "[qwen4] %s: reuse %d/%d tok, prefill %d in %.2fs, gen %d in %.2fs (%.2f tok/s), rss %.1f GB\n",
+            q->id, reuse, np, np - reuse, t_pf, gen, t_dec,
+            gen > 0 && t_dec > 0 ? gen / t_dec : 0.0, rss_gb());
+
+    if (!cancelled && pc->enabled && hist_len > np)
+        q4_pc_slot_save(m, &pc->s[Q4_PC_TURN], &s, hist, hist_len, lg);
+
+    free(hist); free(lg); state_free(m, &s);
 }
 
-typedef struct { Model *m; Tok *T; } Q4ServeCtx;
+typedef struct { Model *m; Tok *T; Q4PrefixCache *pc; } Q4ServeCtx;
 static void q4_serve_req(void *ctx, SReq *q) {
     Q4ServeCtx *sc = (Q4ServeCtx *)ctx;
-    serve_one(sc->m, sc->T, q);
+    serve_one(sc->m, sc->T, sc->pc, q);
 }
 
 static void serve_loop(Model *m, Tok *T) {
     const char *sd = getenv("SEED");
     g_rng ^= sd ? (uint64_t)strtoull(sd, NULL, 10) : (uint64_t)time(NULL) * 2654435761u;
-    Q4ServeCtx sctx = { m, T };
+    Q4PrefixCache pc;
+    memset(&pc, 0, sizeof(pc));
+    const char *pce = getenv("Q4_PREFIX_CACHE");
+    pc.enabled = !(pce && pce[0] == '0');
+    pc.user_pat_len = tok_encode(T, "<|im_start|>user\n", 17, pc.user_pat, 8);
+    if (pc.user_pat_len <= 0) pc.user_pat_len = 0;
+    fprintf(stderr, "[qwen4] prefix cache: %s (3 host-RAM slots, user_pat=%d tok)\n",
+            pc.enabled ? "on" : "off", pc.user_pat_len);
+    Q4ServeCtx sctx = { m, T, &pc };
     moe_serve_loop(&sctx, rss_gb(), q4_serve_req);
+    for (int k = 0; k < Q4_PC_SLOTS; k++) q4_pc_slot_free(m, &pc.s[k]);
 }
 
 /* ---------- main ---------- */
@@ -1999,14 +2516,6 @@ int main(int argc, char **argv) {
 #ifdef COLI_CUDA
     if (getenv("Q4_Q8")) g_q8 = atoi(getenv("Q4_Q8"));
     if (getenv("Q4_DENSE_Q4") && atoi(getenv("Q4_DENSE_Q4")) != 0) g_dense_q4 = 1;
-    if (!getenv("NOCUDA")) {
-        int dev = getenv("CUDA_DEV") ? atoi(getenv("CUDA_DEV")) : 0;
-        g_cuda = (q4_cuda_init(dev) == 0);
-        if (g_cuda)
-            fprintf(stderr, "[qwen4] CUDA device %d: %.1f GB free of %.1f GB\n", dev,
-                    q4_cuda_free_bytes() / 1e9, q4_cuda_total_bytes() / 1e9);
-        else fprintf(stderr, "[qwen4] CUDA init failed; CPU only\n");
-    }
 #endif
     double t0 = now_s();
     model_load(&m, snap);
