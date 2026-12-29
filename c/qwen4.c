@@ -122,8 +122,11 @@ typedef struct {
     float *conv_w, *dt_bias, *A_log, *gnorm;
     /* MoE */
     float *router, *sgate;
-    uint8_t *gu_q, *dn_q;                      /* int4 fused experts */
-    float *gu_s, *dn_s;
+    int xq;                                    /* 0 = f32, 1 = int4, 2 = int8 */
+    int xgs;                                   /* 0 = per-row f32 scales, 32/64 = group-xgs bf16 scales */
+    int xs_bf16;                               /* 1 = gu_s/dn_s are uint16_t bf16, 0 = float32 */
+    uint8_t *gu_q, *dn_q;                      /* int4 packed (u8) or int8 (i8) fused experts */
+    void *gu_s, *dn_s;                         /* float* (xgs=0) or uint16_t* bf16 (xgs>0) */
     float **eg, **eu, **ed;                    /* f32 per-expert (tiny oracle) */
     void *sg, *su, *sd;                        /* shared expert */
     /* VRAM copies; NULL = CPU path */
@@ -131,7 +134,7 @@ typedef struct {
     void *d_w_qkv, *d_w_z, *d_w_b, *d_w_a, *d_w_out;
     void *d_sg, *d_su, *d_sd;
     void *d_gu_q, *d_dn_q;
-    float *d_gu_s, *d_dn_s;
+    void *d_gu_s, *d_dn_s;
 } Layer;
 
 typedef struct {
@@ -149,8 +152,10 @@ typedef struct {
 } Model;
 
 typedef struct {
-    float **k, **v;                            /* [layer], [ctx][n_kv*head_dim] */
-    float **idx_k_comp;                        /* [layer], [max_groups][idx_hd] */
+    float **k, **v;                            /* [layer], [ctx][n_kv*head_dim] (CPU f32) */
+    float **idx_k_comp;                        /* [layer], [max_groups][idx_hd] (CPU f32) */
+    uint16_t **k_bf16, **v_bf16;               /* [layer], [ctx][n_kv*head_dim] (GPU BF16 snapshot) */
+    uint16_t **idx_k_comp_bf16;                /* [layer], [max_groups][idx_hd] (GPU BF16 snapshot) */
     float **idx_k_tail;                        /* [layer], [idx_ratio][idx_hd] */
     int *idx_n_comp;                           /* [layer] */
     int *idx_tail_len;                         /* [layer] */
@@ -159,6 +164,7 @@ typedef struct {
     float **ple_conv_buf;                      /* [layer], [(ple_conv_k-1)*ngram_size][hc_D] */
     int cap;
     int len;
+    int kv_bf16;
 #ifdef COLI_CUDA
     Q4CudaState gs;
     int use_gpu;
@@ -323,6 +329,25 @@ static uint8_t *load_u8(Model *m, const char *name) {
     uint8_t *p = malloc(n);
     if (!p) { fprintf(stderr, "OOM %lld\n", (long long)n); exit(1); }
     st_read_raw(&m->S, name, p, 0); return p;
+}
+static uint16_t *load_bf16_scales(Model *m, const char *name) {
+    st_tensor *t = st_find(&m->S, name);
+    if (!t) { fprintf(stderr, "missing tensor %s\n", name); exit(1); }
+    if (t->dtype == 0) {
+        uint16_t *p = malloc((size_t)t->numel * sizeof(uint16_t));
+        if (!p) { fprintf(stderr, "OOM %s\n", name); exit(1); }
+        st_read_raw(&m->S, name, p, 0);
+        return p;
+    }
+    float *f = load_t(m, name);
+    uint16_t *p = malloc((size_t)t->numel * sizeof(uint16_t));
+    if (!p) { fprintf(stderr, "OOM %s\n", name); exit(1); }
+    for (int64_t i = 0; i < t->numel; i++) {
+        uint32_t u; memcpy(&u, &f[i], 4);
+        p[i] = (uint16_t)((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    }
+    free(f);
+    return p;
 }
 static void *load_res(Model *m, const char *name) {
     st_tensor *t = st_find(&m->S, name);
@@ -823,9 +848,17 @@ static size_t est_layer_bytes(const Model *m, int i) {
     b += (size_t)c->E * c->D * (m->res_dt == 1 ? 2 : 4);
     b += (size_t)c->D * sizeof(float);
     b += est_wt_bytes(m, c->shared_I, c->D) * 2 + est_wt_bytes(m, c->D, c->shared_I);
-    if (m->xq) {
-        b += (size_t)c->E * 2 * c->moe_I * (c->D / 2) + (size_t)c->E * 2 * c->moe_I * sizeof(float);
-        b += (size_t)c->E * c->D * (c->moe_I / 2)     + (size_t)c->E * c->D * sizeof(float);
+    const Layer *L = &m->L[i];
+    if (L->xq == 1 || L->xq == 2) {
+        size_t gub = (size_t)c->E * 2 * c->moe_I * (L->xq == 1 ? (size_t)(c->D / 2) : (size_t)c->D);
+        size_t dnb = (size_t)c->E * c->D * (L->xq == 1 ? (size_t)(c->moe_I / 2) : (size_t)c->moe_I);
+        size_t gus = (L->xgs > 0)
+            ? (size_t)c->E * 2 * c->moe_I * (size_t)(c->D / L->xgs) * sizeof(uint16_t)
+            : (size_t)c->E * 2 * c->moe_I * sizeof(float);
+        size_t dns = (L->xgs > 0)
+            ? (size_t)c->E * c->D * (size_t)(c->moe_I / L->xgs) * sizeof(uint16_t)
+            : (size_t)c->E * c->D * sizeof(float);
+        b += gub + gus + dnb + dns;
     } else {
         b += (size_t)c->E * 3 * c->moe_I * c->D * sizeof(float);
     }
@@ -1080,16 +1113,22 @@ static void upload_cuda_model(Model *m) {
             *sb += up_wt(m, &gL->sg, L->sg, c->shared_I, c->D);
             *sb += up_wt(m, &gL->su, L->su, c->shared_I, c->D);
             *sb += up_wt(m, &gL->sd, L->sd, c->D, c->shared_I);
-            gL->xq = m->xq;
-            if (m->xq) {
-                size_t gub = (size_t)c->E * 2 * c->moe_I * (c->D / 2);
-                size_t gus = (size_t)c->E * 2 * c->moe_I * sizeof(float);
-                size_t dnb = (size_t)c->E * c->D * (c->moe_I / 2);
-                size_t dns = (size_t)c->E * c->D * sizeof(float);
+            gL->xq = L->xq;
+            gL->xgs = L->xgs;
+            gL->xs_bf16 = L->xs_bf16;
+            if (L->xq == 1 || L->xq == 2) {
+                size_t gub = (size_t)c->E * 2 * c->moe_I * (L->xq == 1 ? (size_t)(c->D / 2) : (size_t)c->D);
+                size_t dnb = (size_t)c->E * c->D * (L->xq == 1 ? (size_t)(c->moe_I / 2) : (size_t)c->moe_I);
+                size_t gus = (L->xgs > 0)
+                    ? (size_t)c->E * 2 * c->moe_I * (size_t)(c->D / L->xgs) * sizeof(uint16_t)
+                    : (size_t)c->E * 2 * c->moe_I * sizeof(float);
+                size_t dns = (L->xgs > 0)
+                    ? (size_t)c->E * c->D * (size_t)(c->moe_I / L->xgs) * sizeof(uint16_t)
+                    : (size_t)c->E * c->D * sizeof(float);
                 gL->d_gu_q = q4_cuda_upload(L->gu_q, gub);
-                gL->d_gu_s = (float *)q4_cuda_upload(L->gu_s, gus);
+                gL->d_gu_s = q4_cuda_upload(L->gu_s, gus);
                 gL->d_dn_q = q4_cuda_upload(L->dn_q, dnb);
-                gL->d_dn_s = (float *)q4_cuda_upload(L->dn_s, dns);
+                gL->d_dn_s = q4_cuda_upload(L->dn_s, dns);
                 if (!gL->d_gu_q || !gL->d_gu_s || !gL->d_dn_q || !gL->d_dn_s) {
                     fprintf(stderr, "[qwen4] CUDA OOM uploading layer %d experts on stage %d (dev %d)\n", i, s, devs[s]);
                     exit(1);
@@ -1233,14 +1272,56 @@ static void model_load(Model *m, const char *snap) {
         }
 
         if (m->xq) {
+            char nm_gu[512], nm_gus[512], nm_dn[512], nm_dns[512];
             snprintf(base, sizeof(base), "layers.%d.mlp.experts.gate_up_proj", i);
-            L->gu_q = load_u8(m, NM(nm, "%s", base));
+            NM(nm_gu, "%s", base);
             snprintf(base, sizeof(base), "layers.%d.mlp.experts.gate_up_proj.qs", i);
-            L->gu_s = load_t(m, NM(nm, "%s", base));
+            NM(nm_gus, "%s", base);
             snprintf(base, sizeof(base), "layers.%d.mlp.experts.down_proj", i);
-            L->dn_q = load_u8(m, NM(nm, "%s", base));
+            NM(nm_dn, "%s", base);
             snprintf(base, sizeof(base), "layers.%d.mlp.experts.down_proj.qs", i);
-            L->dn_s = load_t(m, NM(nm, "%s", base));
+            NM(nm_dns, "%s", base);
+
+            st_tensor *t_gu = st_find(&m->S, nm_gu);
+            st_tensor *t_gus = st_find(&m->S, nm_gus);
+            st_tensor *t_dn = st_find(&m->S, nm_dn);
+            st_tensor *t_dns = st_find(&m->S, nm_dns);
+            if (!t_gu || !t_gus || !t_dn || !t_dns) {
+                fprintf(stderr, "[qwen4] missing quantized expert tensor at layer %d\n", i);
+                exit(1);
+            }
+            int64_t gu_rows = (int64_t)c->E * 2 * c->moe_I;
+            int64_t dn_rows = (int64_t)c->E * c->D;
+            if (t_gu->nbytes == gu_rows * (c->D / 2) && t_dn->nbytes == dn_rows * (c->moe_I / 2)) {
+                L->xq = 1;
+            } else if (t_gu->nbytes == gu_rows * c->D && t_dn->nbytes == dn_rows * c->moe_I) {
+                L->xq = 2;
+            } else {
+                fprintf(stderr, "[qwen4] unexpected expert tensor size at layer %d (gu=%lld dn=%lld)\n",
+                        i, (long long)t_gu->nbytes, (long long)t_dn->nbytes);
+                exit(1);
+            }
+            int64_t n_sc_gu = t_gus->numel / gu_rows;
+            int64_t n_sc_dn = t_dns->numel / dn_rows;
+            if (n_sc_gu == 1 && n_sc_dn == 1) {
+                L->xgs = 0;
+                L->xs_bf16 = 0;
+                L->gu_s = load_t(m, nm_gus);
+                L->dn_s = load_t(m, nm_dns);
+            } else if (n_sc_gu > 1 && (c->D % n_sc_gu) == 0 && (c->moe_I % n_sc_dn) == 0
+                       && (c->D / n_sc_gu) == (c->moe_I / n_sc_dn)
+                       && ((c->D / n_sc_gu) == 32 || (c->D / n_sc_gu) == 64)) {
+                L->xgs = (int)(c->D / n_sc_gu);
+                L->xs_bf16 = 1;
+                L->gu_s = load_bf16_scales(m, nm_gus);
+                L->dn_s = load_bf16_scales(m, nm_dns);
+            } else {
+                fprintf(stderr, "[qwen4] unsupported expert scale layout at layer %d (gu_sc=%lld dn_sc=%lld)\n",
+                        i, (long long)n_sc_gu, (long long)n_sc_dn);
+                exit(1);
+            }
+            L->gu_q = load_u8(m, nm_gu);
+            L->dn_q = load_u8(m, nm_dn);
         } else {
             L->eg = malloc(sizeof(float *) * c->E);
             L->eu = malloc(sizeof(float *) * c->E);
@@ -1282,12 +1363,34 @@ static void model_load(Model *m, const char *snap) {
     else
 #endif
     if (m->res_dt == 1 && !g_exact && g_q8) res_tag = g_dense_q4 ? " (CPU Q4_0)" : " (CPU Q8_0)";
+    char exp_tag[64];
+    if (!m->xq) {
+        snprintf(exp_tag, sizeof(exp_tag), "f32");
+    } else {
+        int n_q4 = 0, n_q8 = 0, gs0 = m->L[0].xgs, same_gs = 1;
+        for (int i = 0; i < c->n_layers; i++) {
+            if (m->L[i].xq == 1) n_q4++;
+            else if (m->L[i].xq == 2) n_q8++;
+            if (m->L[i].xgs != gs0) same_gs = 0;
+        }
+        if (n_q8 == 0) {
+            if (same_gs && gs0 > 0) snprintf(exp_tag, sizeof(exp_tag), "int4-g%d", gs0);
+            else if (same_gs)       snprintf(exp_tag, sizeof(exp_tag), "int4");
+            else                    snprintf(exp_tag, sizeof(exp_tag), "int4-mixed");
+        } else if (n_q4 == 0) {
+            if (same_gs && gs0 > 0) snprintf(exp_tag, sizeof(exp_tag), "int8-g%d", gs0);
+            else if (same_gs)       snprintf(exp_tag, sizeof(exp_tag), "int8");
+            else                    snprintf(exp_tag, sizeof(exp_tag), "int8-mixed");
+        } else {
+            snprintf(exp_tag, sizeof(exp_tag), "mixed(int8=%d,int4=%d)", n_q8, n_q4);
+        }
+    }
     fprintf(stderr, "[qwen4] %d layers (%d linear, %d full, %d PLE), hc=%d D=%d V=%d E=%d top-%d, "
             "qsa_budget=%d/%d, gate=%s, experts=%s residents=%s%s\n",
             c->n_layers, n_lin, c->n_layers - n_lin, n_ple, c->hc_count, c->D, c->V,
             c->E, c->K, c->idx_budget, c->idx_ratio,
             c->lin_gate_sigmoid ? "sigmoid" : "silu",
-            m->xq ? "int4" : "f32", m->res_dt ? "bf16" : "f32", res_tag);
+            exp_tag, m->res_dt ? "bf16" : "f32", res_tag);
 }
 
 /* ---------- state ---------- */
@@ -1345,14 +1448,18 @@ static void state_init(Model *m, State *s, int ctx) {
 
 static double state_bytes(Model *m, int ctx) {
     Cfg *c = &m->c;
+    size_t kv_elem = sizeof(float);
+#ifdef COLI_CUDA
+    if (m->gm.active && !g_exact) kv_elem = sizeof(uint16_t);
+#endif
     double bytes = 0;
     for (int i = 0; i < c->n_layers; i++) {
         if (c->is_linear[i])
             bytes += (double)linattn_state_bytes(c->lin_vh, c->lin_kd, c->lin_vd,
                                                  c->conv_dim, c->conv_k);
         else {
-            bytes += 2.0 * ctx * c->n_kv * c->head_dim * sizeof(float);
-            bytes += (double)(ctx / c->idx_ratio + 2) * c->idx_hd * sizeof(float);
+            bytes += 2.0 * ctx * c->n_kv * c->head_dim * kv_elem;
+            bytes += (double)(ctx / c->idx_ratio + 2) * c->idx_hd * kv_elem;
         }
         if (c->ple_layer[i])
             bytes += (double)(c->ple_conv_k - 1) * c->ngram_size * c->hc_D * sizeof(float);
@@ -1366,13 +1473,17 @@ static void state_free(Model *m, State *s) {
 #endif
     for (int i = 0; i < m->c.n_layers; i++) {
         if (s->k) { free(s->k[i]); free(s->v[i]); }
-        if (s->idx_k_comp) { free(s->idx_k_comp[i]); free(s->idx_k_tail[i]); }
+        if (s->idx_k_comp) free(s->idx_k_comp[i]);
+        if (s->k_bf16) { free(s->k_bf16[i]); free(s->v_bf16[i]); }
+        if (s->idx_k_comp_bf16) free(s->idx_k_comp_bf16[i]);
+        if (s->idx_k_tail) free(s->idx_k_tail[i]);
         if (s->ls) { free(s->ls[i].state); free(s->ls[i].conv); }
         if (s->ple_tok_ctx) free(s->ple_tok_ctx[i]);
         if (s->ple_conv_buf) free(s->ple_conv_buf[i]);
     }
     free(s->k); free(s->v);
-    free(s->idx_k_comp); free(s->idx_k_tail);
+    free(s->k_bf16); free(s->v_bf16);
+    free(s->idx_k_comp); free(s->idx_k_comp_bf16); free(s->idx_k_tail);
     free(s->idx_n_comp); free(s->idx_tail_len);
     free(s->ls);
     free(s->ple_tok_ctx); free(s->ple_conv_buf);
@@ -1387,10 +1498,21 @@ static void state_snapshot_to_host(Model *m, State *dst, const State *src) {
     int max_groups = len / c->idx_ratio + 2;
     int ple_slen = (c->ple_conv_k - 1) * c->ngram_size;
     int ple_ctx_len = c->ngram_size - 1;
+    int use_bf16 = 0;
+#ifdef COLI_CUDA
+    if (src->use_gpu) use_bf16 = 1;
+#endif
+    dst->kv_bf16 = use_bf16;
 
-    dst->k = calloc(c->n_layers, sizeof(float *));
-    dst->v = calloc(c->n_layers, sizeof(float *));
-    dst->idx_k_comp = calloc(c->n_layers, sizeof(float *));
+    if (use_bf16) {
+        dst->k_bf16 = calloc(c->n_layers, sizeof(uint16_t *));
+        dst->v_bf16 = calloc(c->n_layers, sizeof(uint16_t *));
+        dst->idx_k_comp_bf16 = calloc(c->n_layers, sizeof(uint16_t *));
+    } else {
+        dst->k = calloc(c->n_layers, sizeof(float *));
+        dst->v = calloc(c->n_layers, sizeof(float *));
+        dst->idx_k_comp = calloc(c->n_layers, sizeof(float *));
+    }
     dst->idx_k_tail = calloc(c->n_layers, sizeof(float *));
     dst->idx_n_comp = calloc(c->n_layers, sizeof(int));
     dst->idx_tail_len = calloc(c->n_layers, sizeof(int));
@@ -1409,11 +1531,22 @@ static void state_snapshot_to_host(Model *m, State *dst, const State *src) {
             dst->ls[i].state = falloc((int64_t)c->lin_vh * c->lin_kd * c->lin_vd);
             dst->ls[i].conv = falloc((int64_t)c->conv_dim * c->conv_k);
         } else {
-            if (len > 0) {
-                dst->k[i] = falloc((int64_t)len * c->n_kv * c->head_dim);
-                dst->v[i] = falloc((int64_t)len * c->n_kv * c->head_dim);
+            if (use_bf16) {
+                if (len > 0) {
+                    size_t kvn = (size_t)len * c->n_kv * c->head_dim * sizeof(uint16_t);
+                    dst->k_bf16[i] = malloc(kvn);
+                    dst->v_bf16[i] = malloc(kvn);
+                    if (!dst->k_bf16[i] || !dst->v_bf16[i]) { fprintf(stderr, "OOM bf16 kv\n"); exit(1); }
+                }
+                dst->idx_k_comp_bf16[i] = calloc((size_t)max_groups * c->idx_hd, sizeof(uint16_t));
+                if (!dst->idx_k_comp_bf16[i]) { fprintf(stderr, "OOM bf16 idx\n"); exit(1); }
+            } else {
+                if (len > 0) {
+                    dst->k[i] = falloc((int64_t)len * c->n_kv * c->head_dim);
+                    dst->v[i] = falloc((int64_t)len * c->n_kv * c->head_dim);
+                }
+                dst->idx_k_comp[i] = falloc((int64_t)max_groups * c->idx_hd);
             }
-            dst->idx_k_comp[i] = falloc((int64_t)max_groups * c->idx_hd);
             dst->idx_k_tail[i] = falloc((int64_t)c->idx_ratio * c->idx_hd);
         }
     }
@@ -1425,8 +1558,8 @@ static void state_snapshot_to_host(Model *m, State *dst, const State *src) {
             if (c->is_linear[i]) { ls_st[i] = dst->ls[i].state; ls_cv[i] = dst->ls[i].conv; }
         }
         if (q4_cuda_state_download(&m->gm, &src->gs,
-                                   dst->k, dst->v,
-                                   dst->idx_k_comp, dst->idx_k_tail,
+                                   dst->k_bf16, dst->v_bf16,
+                                   dst->idx_k_comp_bf16, dst->idx_k_tail,
                                    dst->idx_n_comp, dst->idx_tail_len,
                                    ls_st, ls_cv, dst->ple_conv_buf) != 0) {
             fprintf(stderr, "[qwen4] CUDA state snapshot failed\n"); exit(1);
@@ -1506,8 +1639,8 @@ static void state_restore_into_existing(Model *m, State *dst, const State *src_h
             if (c->is_linear[i]) { ls_st[i] = src_host->ls[i].state; ls_cv[i] = src_host->ls[i].conv; }
         }
         if (q4_cuda_state_upload(&m->gm, &dst->gs, len,
-                                 src_host->k, src_host->v,
-                                 src_host->idx_k_comp, src_host->idx_k_tail,
+                                 src_host->k_bf16, src_host->v_bf16,
+                                 src_host->idx_k_comp_bf16, src_host->idx_k_tail,
                                  src_host->idx_n_comp, src_host->idx_tail_len,
                                  ls_st, ls_cv, src_host->ple_conv_buf) != 0) {
             fprintf(stderr, "[qwen4] CUDA state restore failed\n"); exit(1);
@@ -1606,8 +1739,15 @@ static void hc_inject(float *hyper, const float *sub_out, const float *inj, int 
 }
 
 /* ---------- PLE (Per-Layer N-gram Embedding) ---------- */
-static void ple_lookup_row(const PLE *p, int64_t row, int head_dim, float *dst) {
-    /* binary search shard */
+typedef struct {
+    int fd;
+    int dtype;
+    int64_t off;
+    size_t nbytes;
+    float *dst;
+} PleReadReq;
+
+static void ple_resolve_row(const PLE *p, int64_t row, int head_dim, float *dst, PleReadReq *out) {
     int lo = 0, hi = p->n_shards - 1;
     while (lo < hi) {
         int mid = (lo + hi) >> 1;
@@ -1616,21 +1756,40 @@ static void ple_lookup_row(const PLE *p, int64_t row, int head_dim, float *dst) 
     }
     const st_tensor *t = p->shards[lo];
     int64_t local_row = row - p->shard_off[lo];
-    if (t->dtype == 0) { /* BF16 */
-        uint16_t raw[256];
-        uint16_t *buf = head_dim <= 256 ? raw : malloc((size_t)head_dim * 2);
-        int64_t off = t->off + local_row * head_dim * 2;
-        ssize_t got = pread(t->fd, buf, (size_t)head_dim * 2, off);
-        if (got != (ssize_t)head_dim * 2) { fprintf(stderr, "PLE pread failed\n"); exit(1); }
-        for (int i = 0; i < head_dim; i++) dst[i] = bf16_to_f32(buf[i]);
-        if (head_dim > 256) free(buf);
-    } else if (t->dtype == 2) { /* F32 */
-        int64_t off = t->off + local_row * head_dim * 4;
-        ssize_t got = pread(t->fd, dst, (size_t)head_dim * 4, off);
-        if (got != (ssize_t)head_dim * 4) { fprintf(stderr, "PLE pread f32 failed\n"); exit(1); }
+    out->fd = t->fd;
+    out->dtype = t->dtype;
+    out->dst = dst;
+    if (t->dtype == 0) {
+        out->nbytes = (size_t)head_dim * 2;
+        out->off = t->off + local_row * (int64_t)out->nbytes;
+    } else if (t->dtype == 2) {
+        out->nbytes = (size_t)head_dim * 4;
+        out->off = t->off + local_row * (int64_t)out->nbytes;
     } else {
         fprintf(stderr, "PLE unsupported dtype %d\n", t->dtype); exit(1);
     }
+}
+
+static void ple_exec_reads(const PleReadReq *reqs, int nr, int head_dim) {
+#ifdef POSIX_FADV_WILLNEED
+    /* Queue all random 4 KB NVMe reads asynchronously in parallel (12x faster on cold PLE pages) */
+    for (int i = 0; i < nr; i++)
+        (void)posix_fadvise(reqs[i].fd, (off_t)reqs[i].off, (off_t)reqs[i].nbytes, POSIX_FADV_WILLNEED);
+#endif
+    uint16_t raw_stk[256];
+    uint16_t *buf = head_dim <= 256 ? raw_stk : malloc((size_t)head_dim * 2);
+    for (int i = 0; i < nr; i++) {
+        const PleReadReq *r = &reqs[i];
+        if (r->dtype == 0) { /* BF16 */
+            ssize_t got = pread(r->fd, buf, r->nbytes, (off_t)r->off);
+            if (got != (ssize_t)r->nbytes) { fprintf(stderr, "PLE pread failed\n"); exit(1); }
+            for (int d = 0; d < head_dim; d++) r->dst[d] = bf16_to_f32(buf[d]);
+        } else { /* F32 */
+            ssize_t got = pread(r->fd, r->dst, r->nbytes, (off_t)r->off);
+            if (got != (ssize_t)r->nbytes) { fprintf(stderr, "PLE pread f32 failed\n"); exit(1); }
+        }
+    }
+    if (head_dim > 256) free(buf);
 }
 
 static void ple_gather_emb(Model *m, Layer *L, State *s, int li, const int *ids, int n, float *emb) {
@@ -1641,43 +1800,59 @@ static void ple_gather_emb(Model *m, Layer *L, State *s, int li, const int *ids,
     int64_t eos = c->ple_eos_id;
 
     int Lh = ctx_len + n;
-    int64_t *hist = malloc((size_t)Lh * sizeof(int64_t));
+    int64_t hist_stk[64];
+    int seg_stk[64];
+    int64_t *hist = Lh <= 64 ? hist_stk : malloc((size_t)Lh * sizeof(int64_t));
     for (int i = 0; i < ctx_len; i++) hist[i] = s->ple_tok_ctx[li][i];
     for (int i = 0; i < n; i++) hist[ctx_len + i] = (int64_t)ids[i];
     for (int i = 0; i < ctx_len; i++) s->ple_tok_ctx[li][i] = hist[Lh - ctx_len + i];
 
-    int *seg_start = malloc((size_t)Lh * sizeof(int));
+    int *seg_start = Lh <= 64 ? seg_stk : malloc((size_t)Lh * sizeof(int));
     int last_eos = -1;
     for (int t = 0; t < Lh; t++) {
         seg_start[t] = last_eos + 1;
         if (hist[t] == eos) last_eos = t;
     }
 
-    for (int t = 0; t < n; t++) {
-        int pos = ctx_len + t;
-        int pos_in_seg = pos - seg_start[pos];
-        int64_t tok[16];
-        tok[0] = hist[pos];
-        for (int sh = 1; sh < ns; sh++)
-            tok[sh] = (pos_in_seg >= sh && pos - sh >= 0) ? hist[pos - sh] : eos;
+    int nh = c->ngram_heads;
+    int batch_tok = (n <= 16) ? n : 16;
+    int max_reqs = batch_tok * nh;
+    PleReadReq reqs_stk[256];
+    PleReadReq *reqs = max_reqs <= 256 ? reqs_stk : malloc((size_t)max_reqs * sizeof(PleReadReq));
 
-        float *erow = emb + (int64_t)t * edim;
-        for (int ng = 2; ng <= ns; ng++) {
-            uint64_t mixed = (uint64_t)tok[0] * (uint64_t)p->mult[0];
-            for (int k = 1; k < ng; k++)
-                mixed ^= (uint64_t)tok[k] * (uint64_t)p->mult[k];
-            int64_t smixed = (int64_t)mixed;
-            int h0 = (ng - 2) * c->heads_per_ngram;
-            for (int h = h0; h < h0 + c->heads_per_ngram; h++) {
-                int64_t vs = p->vsizes[h];
-                int64_t rem = smixed % vs;
-                if (rem < 0) rem += vs;
-                int64_t row_id = rem + p->offsets[h];
-                ple_lookup_row(p, row_id, hd, erow + (int64_t)h * hd);
+    for (int t0 = 0; t0 < n; t0 += batch_tok) {
+        int t1 = t0 + batch_tok;
+        if (t1 > n) t1 = n;
+        int nr = 0;
+        for (int t = t0; t < t1; t++) {
+            int pos = ctx_len + t;
+            int pos_in_seg = pos - seg_start[pos];
+            int64_t tok[16];
+            tok[0] = hist[pos];
+            for (int sh = 1; sh < ns; sh++)
+                tok[sh] = (pos_in_seg >= sh && pos - sh >= 0) ? hist[pos - sh] : eos;
+
+            float *erow = emb + (int64_t)t * edim;
+            for (int ng = 2; ng <= ns; ng++) {
+                uint64_t mixed = (uint64_t)tok[0] * (uint64_t)p->mult[0];
+                for (int k = 1; k < ng; k++)
+                    mixed ^= (uint64_t)tok[k] * (uint64_t)p->mult[k];
+                int64_t smixed = (int64_t)mixed;
+                int h0 = (ng - 2) * c->heads_per_ngram;
+                for (int h = h0; h < h0 + c->heads_per_ngram; h++) {
+                    int64_t vs = p->vsizes[h];
+                    int64_t rem = smixed % vs;
+                    if (rem < 0) rem += vs;
+                    int64_t row_id = rem + p->offsets[h];
+                    ple_resolve_row(p, row_id, hd, erow + (int64_t)h * hd, &reqs[nr++]);
+                }
             }
         }
+        ple_exec_reads(reqs, nr, hd);
     }
-    free(hist); free(seg_start);
+
+    if (max_reqs > 256) free(reqs);
+    if (Lh > 64) { free(hist); free(seg_start); }
 }
 
 static void ple_forward(Model *m, Layer *L, State *s, int li, float *hyper,
@@ -1780,6 +1955,50 @@ static void moe_route(const float *logit, int E, int K, int norm_topk, int *sel,
     free(heap);
 }
 
+static void matmul_moe_xq_g(float *y, const float *x, const uint8_t *q, const void *s,
+                            int ng, int I, int O, int xq, int xgs) {
+    const int ngrp = (xgs > 0) ? (I / xgs) : 1;
+    const int rb = (xq == 1) ? (I >> 1) : I;
+    #pragma omp parallel for schedule(static) if ((int64_t)ng * O >= 256)
+    for (int t = 0; t < ng; t++) {
+        const float *xt = x + (int64_t)t * I;
+        float *yt = y + (int64_t)t * O;
+        for (int o = 0; o < O; o++) {
+            float acc = 0.f;
+            if (xq == 1) {
+                const uint8_t *wr = q + (int64_t)o * rb;
+                const uint16_t *sr = (const uint16_t *)s + (int64_t)o * ngrp;
+                for (int g = 0; g < ngrp; g++) {
+                    float sc = q4_bf16_f32(sr[g]), sub = 0.f;
+                    int base = g * xgs;
+                    for (int i = 0; i < xgs; i += 2) {
+                        uint8_t b = wr[(base + i) >> 1];
+                        sub += (float)((int)(b & 0xF) - 8) * xt[base + i];
+                        sub += (float)((int)(b >> 4) - 8) * xt[base + i + 1];
+                    }
+                    acc += sub * sc;
+                }
+            } else {
+                const int8_t *wr = (const int8_t *)q + (int64_t)o * I;
+                if (xgs == 0) {
+                    const float *sf = (const float *)s;
+                    for (int i = 0; i < I; i++) acc += (float)wr[i] * xt[i];
+                    acc *= sf[o];
+                } else {
+                    const uint16_t *sr = (const uint16_t *)s + (int64_t)o * ngrp;
+                    for (int g = 0; g < ngrp; g++) {
+                        float sc = q4_bf16_f32(sr[g]), sub = 0.f;
+                        int base = g * xgs;
+                        for (int i = 0; i < xgs; i++) sub += (float)wr[base + i] * xt[base + i];
+                        acc += sub * sc;
+                    }
+                }
+            }
+            yt[o] = acc;
+        }
+    }
+}
+
 static void moe_forward_rows(Model *m, Layer *L, const float *x, int S, float *out) {
     Cfg *c = &m->c;
     int D = c->D, I = c->moe_I, E = c->E, K = c->K, SI = c->shared_I;
@@ -1787,7 +2006,7 @@ static void moe_forward_rows(Model *m, Layer *L, const float *x, int S, float *o
 
 #if defined(MOE_USE_AVX512) || (defined(__AVX2__) && defined(__FMA__))
     /* Fast S == 1 CPU decode: single OpenMP parallel region, zero heap allocs for routed experts! */
-    if (S == 1 && m->xq && !g_exact && E <= 512 && K <= 16 && I <= 2048 && D <= 4096) {
+    if (S == 1 && L->xq == 1 && L->xgs == 0 && !g_exact && E <= 512 && K <= 16 && I <= 2048 && D <= 4096) {
         float logit[512], w[16];
         int sel[16];
         float h_all[16 * 2048 * 2];
@@ -1811,7 +2030,7 @@ static void moe_forward_rows(Model *m, Layer *L, const float *x, int S, float *o
                 int o0 = bi * blk, o1 = o0 + blk < I ? o0 + blk : I;
                 float *hk = h_all + (int64_t)k * 2 * I;
                 const uint8_t *qp = L->gu_q + (int64_t)e * gu_eb;
-                const float *sp = L->gu_s + (int64_t)e * 2 * I;
+                const float *sp = (const float *)L->gu_s + (int64_t)e * 2 * I;
                 moe_q4_gemv_range(hk, x, qp, sp, D, o0, o1);
                 moe_q4_gemv_range(hk, x, qp, sp, D, I + o0, I + o1);
                 for (int i = o0; i < o1; i++) hk[i] = siluf(hk[i]) * hk[I + i];
@@ -1826,7 +2045,7 @@ static void moe_forward_rows(Model *m, Layer *L, const float *x, int S, float *o
                     int e = sel[k];
                     const float *hk = h_all + (int64_t)k * 2 * I;
                     moe_q4_gemv_range(yt, hk, L->dn_q + (int64_t)e * dn_eb,
-                                      L->dn_s + (int64_t)e * D, I, o0, o1);
+                                      (const float *)L->dn_s + (int64_t)e * D, I, o0, o1);
                     float wk = w[k];
                     for (int d = o0; d < o1; d++) out[d] += wk * yt[d];
                 }
@@ -1875,7 +2094,7 @@ static void moe_forward_rows(Model *m, Layer *L, const float *x, int S, float *o
     int done = 0;
 #if defined(MOE_HAS_VNNI)
     /* Expert-parallel AVX-512 VNNI prefill (1 expert/thread, sorted by descending ng, zero inner barriers!) */
-    if (!done && m->xq && !g_exact && S > 1 && G >= 8 && (D % MOE_VNNI_KALIGN) == 0 && (I % MOE_VNNI_KALIGN) == 0) {
+    if (!done && L->xq == 1 && L->xgs == 0 && !g_exact && S > 1 && G >= 8 && (D % MOE_VNNI_KALIGN) == 0 && (I % MOE_VNNI_KALIGN) == 0) {
         int *ord = malloc((size_t)G * sizeof(int));
         for (int g = 0; g < G; g++) ord[g] = g;
         for (int a = 1; a < G; a++) {
@@ -1913,7 +2132,7 @@ static void moe_forward_rows(Model *m, Layer *L, const float *x, int S, float *o
                 }
                 moe_gemm_vnni_q4_tiled_st(gu_buf, xg_i, xg_sc, xg_sum, ng, D, 2 * I,
                                           L->gu_q + (int64_t)(e * 2 * I) * (D / 2),
-                                          L->gu_s + (int64_t)e * 2 * I, wu);
+                                          (const float *)L->gu_s + (int64_t)e * 2 * I, wu);
                 for (int j = 0; j < ng; j++) {
                     float *gr = gu_buf + (int64_t)j * 2 * I;
                     for (int i = 0; i < I; i++) gr[i] = siluf(gr[i]) * gr[I + i];
@@ -1921,7 +2140,7 @@ static void moe_forward_rows(Model *m, Layer *L, const float *x, int S, float *o
                 }
                 moe_gemm_vnni_q4_tiled_st(slots + (int64_t)beg * D, hi_i, hi_sc, hi_sum, ng, I, D,
                                           L->dn_q + (int64_t)(e * D) * (I / 2),
-                                          L->dn_s + (int64_t)e * D, wu);
+                                          (const float *)L->dn_s + (int64_t)e * D, wu);
             }
             if (max_di > 4096) free(wu);
             free(xg_i); free(hi_i); free(xg_sc); free(hi_sc); free(xg_sum); free(hi_sum); free(gu_buf);
@@ -1949,17 +2168,34 @@ static void moe_forward_rows(Model *m, Layer *L, const float *x, int S, float *o
             for (int j = 0; j < ng; j++)
                 memcpy(xg + (int64_t)j * D, x + (int64_t)grow[beg + j] * D,
                        (size_t)D * sizeof(float));
-            if (m->xq) {
+            if (L->xq == 1 && L->xgs == 0) {
                 matmul_q4_kb(gu, xg, L->gu_q + (int64_t)(e * 2 * I) * (D / 2),
-                             L->gu_s + (int64_t)e * 2 * I, ng, D, 2 * I, MOE_Q4_F32, g_exact);
+                             (const float *)L->gu_s + (int64_t)e * 2 * I, ng, D, 2 * I, MOE_Q4_F32, g_exact);
                 for (int j = 0; j < ng; j++) {
                     const float *gr = gu + (int64_t)j * 2 * I;
                     float *o = glu + (int64_t)j * I;
                     for (int i = 0; i < I; i++) o[i] = siluf(gr[i]) * gr[I + i];
                 }
                 matmul_q4_kb(slots + (int64_t)beg * D, glu,
-                             L->dn_q + (int64_t)(e * D) * (I / 2), L->dn_s + (int64_t)e * D,
+                             L->dn_q + (int64_t)(e * D) * (I / 2), (const float *)L->dn_s + (int64_t)e * D,
                              ng, I, D, MOE_Q4_F32, g_exact);
+            } else if (L->xq > 0) {
+                int64_t gu_eb = (int64_t)2 * I * (L->xq == 1 ? (D / 2) : D);
+                int64_t dn_eb = (int64_t)D * (L->xq == 1 ? (I / 2) : I);
+                int64_t gu_sb = (L->xgs > 0) ? ((int64_t)2 * I * (D / L->xgs) * 2) : ((int64_t)2 * I * 4);
+                int64_t dn_sb = (L->xgs > 0) ? ((int64_t)D * (I / L->xgs) * 2) : ((int64_t)D * 4);
+                matmul_moe_xq_g(gu, xg, L->gu_q + (int64_t)e * gu_eb,
+                                (const uint8_t *)L->gu_s + (int64_t)e * gu_sb,
+                                ng, D, 2 * I, L->xq, L->xgs);
+                for (int j = 0; j < ng; j++) {
+                    const float *gr = gu + (int64_t)j * 2 * I;
+                    float *o = glu + (int64_t)j * I;
+                    for (int i = 0; i < I; i++) o[i] = siluf(gr[i]) * gr[I + i];
+                }
+                matmul_moe_xq_g(slots + (int64_t)beg * D, glu,
+                                L->dn_q + (int64_t)e * dn_eb,
+                                (const uint8_t *)L->dn_s + (int64_t)e * dn_sb,
+                                ng, I, D, L->xq, L->xgs);
             } else {
                 float *gg = gu, *uu = gu + (int64_t)ng * I;
                 matmul_f32(gg, xg, L->eg[e], ng, D, I, g_exact);
@@ -2355,11 +2591,88 @@ static int run_oracle(Model *m, const char *ref_path) {
 }
 
 /* ---------- serve mode + 3-slot host-RAM prefix cache ---------- */
+/* Fast S=1 forward + sampling: on CUDA, keeps logits on GPU and runs exact GPU
+ * argmax / threshold-filtered top-p sampling, avoiding 1 MB D2H + 248k-vocab CPU scan.
+ * Sets *out_tok to the sampled next token and *gpu_logits_dirty = 1 if host `lg` was
+ * not updated (caller must call q4_cuda_fetch_logits before saving `lg` to prefix cache). */
+static void forward_s1_sample(Model *m, State *s, int tok_id, int pos0,
+                              float temp, float top_p, float *lg,
+                              int *out_tok, int *gpu_logits_dirty) {
+#ifdef COLI_CUDA
+    static int gpu_smp_mode = -1;
+    if (gpu_smp_mode < 0) {
+        const char *e = getenv("Q4_NO_GPU_SAMPLE");
+        gpu_smp_mode = (e && e[0] && e[0] != '0') ? 0 : 1;
+    }
+    if (s->use_gpu && gpu_smp_mode) {
+        Cfg *c = &m->c;
+        int D = c->D;
+        float emb_stk[4096];
+        float *emb = (D <= 4096) ? emb_stk : falloc((int64_t)D);
+        if (m->res_dt == 1) {
+            const uint16_t *e = (const uint16_t *)m->embed + (int64_t)tok_id * D;
+            for (int i = 0; i < D; i++) emb[i] = bf16_f32(e[i]);
+        } else {
+            memcpy(emb, (const float *)m->embed + (int64_t)tok_id * D, (size_t)D * sizeof(float));
+        }
+        float ple_stk[1024];
+        float *ple_emb = NULL;
+        int ple_heap = 0;
+        for (int li = 0; li < c->n_layers; li++) {
+            if (m->L[li].has_ple) {
+                if (c->ple_embed_dim <= 1024) {
+                    ple_emb = ple_stk;
+                } else {
+                    ple_emb = falloc((int64_t)c->ple_embed_dim);
+                    ple_heap = 1;
+                }
+                ple_gather_emb(m, &m->L[li], s, li, &tok_id, 1, ple_emb);
+                break;
+            }
+        }
+        double r_draw = (temp > 0.f) ? rng_next() : 0.0;
+        int rc = q4_cuda_forward_sample(&m->gm, &s->gs, emb, ple_emb, pos0,
+                                        temp, top_p, r_draw, out_tok, lg);
+        if (D > 4096) free(emb);
+        if (ple_heap) free(ple_emb);
+        if (rc < 0) { fprintf(stderr, "[qwen4] CUDA forward_sample failed\n"); exit(1); }
+        s->len = pos0 + 1;
+        if (rc == 0) {
+            *gpu_logits_dirty = 1;
+            return;
+        }
+        /* Rare fallback: lg was populated on host; sample on CPU. */
+        *out_tok = sample_logits(lg, c->V, temp, top_p);
+        *gpu_logits_dirty = 0;
+        return;
+    }
+#endif
+    forward(m, s, &tok_id, 1, pos0, lg, 0);
+    *out_tok = sample_logits(lg, m->c.V, temp, top_p);
+    *gpu_logits_dirty = 0;
+}
+
 /* Chunked prefill keeps scratch bounded, skips intermediate lm_head work, and
  * polls CANCEL between chunks. Returns 0 on completion, 1 if cancelled, -1 on EOF. */
 static int forward_chunked(Model *m, State *s, const int *ids, int S, int pos0,
                            float *logits, const char *cancel_id) {
-    int pf_chunk = getenv("Q4_PREFILL_CHUNK") ? atoi(getenv("Q4_PREFILL_CHUNK")) : 512;
+    int pf_chunk = 512;
+    const char *env_ch = getenv("Q4_PREFILL_CHUNK");
+    if (env_ch && env_ch[0]) {
+        pf_chunk = atoi(env_ch);
+    } else {
+#ifdef COLI_CUDA
+        if (s->use_gpu) {
+            static int auto_ch = 0;
+            if (auto_ch == 0) {
+                size_t fb = q4_cuda_free_bytes();
+                auto_ch = (fb >= (size_t)6ULL << 30) ? 2048
+                        : (fb >= (size_t)3ULL << 30) ? 1024 : 512;
+            }
+            pf_chunk = auto_ch;
+        }
+#endif
+    }
     if (pf_chunk < 32) pf_chunk = 32;
     for (int off = 0; off < S; ) {
         int rem = S - off;
@@ -2668,8 +2981,10 @@ static void serve_one(Model *m, Tok *T, Q4PrefixCache *pc, SReq *q) {
     double t1 = now_s(), t_pf = t1 - t0;
     char buf[512];
     int gen = 0, limited = cancelled ? 0 : 1, pos = np, hist_len = np;
+    int have_next = 0, next_tk = 0, gpu_lg_dirty = 0;
     for (int i = 0; i < q->max_tok && !cancelled; i++) {
-        int tk = sample_logits(lg, c->V, q->temp, q->top_p);
+        int tk = have_next ? next_tk : sample_logits(lg, c->V, q->temp, q->top_p);
+        have_next = 0;
         if (moe_is_eos(c->eos, c->n_eos, tk)) { limited = 0; break; }
         int nb = tok_decode(T, &tk, 1, buf, sizeof(buf) - 1);
         moe_serve_emit_data(q->id, buf, nb);
@@ -2680,7 +2995,8 @@ static void serve_one(Model *m, Tok *T, Q4PrefixCache *pc, SReq *q) {
             if (r > 0) { cancelled = 1; limited = 0; }
         }
         if (i + 1 < q->max_tok && !cancelled) {
-            forward(m, &pc->live_st, &tk, 1, pos, lg, 0);
+            forward_s1_sample(m, &pc->live_st, tk, pos, q->temp, q->top_p, lg, &next_tk, &gpu_lg_dirty);
+            have_next = 1;
             pos++;
             hist[hist_len++] = tk;
         }
@@ -2694,6 +3010,12 @@ static void serve_one(Model *m, Tok *T, Q4PrefixCache *pc, SReq *q) {
             gen > 0 && t_dec > 0 ? gen / t_dec : 0.0, rss_gb());
 
     if (pc->enabled && !pf_cancelled && hist_len > 0) {
+#ifdef COLI_CUDA
+        if (gpu_lg_dirty && pc->live_st.use_gpu)
+            q4_cuda_fetch_logits(&m->gm, lg);
+#else
+        (void)gpu_lg_dirty;
+#endif
         q4_pc_set_live_meta(pc, m, hist, hist_len, lg);
         if (pc->rw_len > hist_len) pc->rw_len = 0;
     } else {
@@ -2757,13 +3079,14 @@ int main(int argc, char **argv) {
     if (getenv("EXACT")) g_exact = 1;
 
     const char *ref = NULL, *pfile = NULL, *prompt = NULL;
-    int n_gen = 64;
+    int n_gen = 64, do_ppl = 0;
     float temp = 0.f, top_p = 0.95f;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-f") && i + 1 < argc) pfile = argv[++i];
         else if (!strcmp(argv[i], "-p") && i + 1 < argc) prompt = argv[++i];
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) n_gen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) temp = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "-P")) do_ppl = 1;
         else if (strstr(argv[i], ".json")) ref = argv[i];
     }
 
@@ -2777,6 +3100,17 @@ int main(int argc, char **argv) {
     model_load(&m, snap);
     fprintf(stderr, "[qwen4] loaded in %.1fs (rss %.1f GB, VRAM %.1f GB)\n",
             now_s() - t0, rss_gb(), g_vram_gb);
+
+#ifdef COLI_CUDA
+    const char *cal_out = getenv("Q4_CAL_OUT");
+    if (cal_out && cal_out[0] && g_cuda) {
+        if (q4_cuda_cal_start(&m.gm) != 0) {
+            fprintf(stderr, "[qwen4] failed to initialize calibration buffers\n");
+            return 1;
+        }
+        fprintf(stderr, "[qwen4] calibration active -> %s\n", cal_out);
+    }
+#endif
 
     if (ref) {
         g_exact = getenv("Q4_CUDA_ORACLE") ? 0 : 1;
@@ -2792,6 +3126,9 @@ int main(int argc, char **argv) {
         printf("serve: serial (KV_SLOTS=1)\n");
         fflush(stdout);
         serve_loop(&m, &Ts);
+#ifdef COLI_CUDA
+        if (cal_out && cal_out[0] && g_cuda) q4_cuda_cal_save(&m.gm, cal_out);
+#endif
         return 0;
     }
 
@@ -2805,6 +3142,85 @@ int main(int argc, char **argv) {
     else if (prompt) { text = strdup(prompt); tn = (long)strlen(text); }
     else { fprintf(stderr, "give -f <file> or -p <prompt>, or a ref .json for the oracle\n"); return 1; }
 
+    if (do_ppl) {
+        /* Perplexity mode: records split by '\x1e'; optional '\x1f' splits prompt vs scored target */
+        Cfg *c = &m.c;
+        const int ch_sz = 256;
+        float *lg_all = falloc((int64_t)ch_sz * c->V);
+        State s;
+        int cur_cap = 0;
+        memset(&s, 0, sizeof(s));
+        double tot_nll = 0.0, tp0 = now_s();
+        int64_t tot_toks = 0, tot_top1 = 0, n_docs = 0;
+        char *cur = text, *end = text + tn;
+        while (cur < end) {
+            char *rec_end = memchr(cur, '\x1e', (size_t)(end - cur));
+            if (!rec_end) rec_end = end;
+            size_t rlen = (size_t)(rec_end - cur);
+            if (rlen > 0) {
+                char *sep = memchr(cur, '\x1f', rlen);
+                int max_ids = (int)rlen + 32;
+                int *dids = malloc((size_t)max_ids * sizeof(int));
+                int n_prompt = 0, n_tot = 0;
+                if (sep) {
+                    n_prompt = tok_encode(&T, cur, (int)(sep - cur), dids, max_ids);
+                    int n_tgt = tok_encode(&T, sep + 1, (int)(rec_end - (sep + 1)),
+                                           dids + n_prompt, max_ids - n_prompt);
+                    n_tot = n_prompt + n_tgt;
+                } else {
+                    n_tot = tok_encode(&T, cur, (int)rlen, dids, max_ids);
+                }
+                if (n_tot >= 2) {
+                    if (n_tot + 8 > cur_cap) {
+                        if (cur_cap > 0) state_free(&m, &s);
+                        cur_cap = n_tot + 256;
+                        state_init(&m, &s, cur_cap);
+                    } else {
+                        state_reset_in_place(&m, &s);
+                    }
+                    int score_from = (sep && n_prompt > 0) ? (n_prompt - 1) : 0;
+                    /* Prefill unscored prefix in big chunks without allocating logits_all */
+                    int off = 0;
+                    if (score_from > 0) {
+                        forward_chunked(&m, &s, dids, score_from, 0, NULL, NULL);
+                        off = score_from;
+                    }
+                    while (off < n_tot - 1) {
+                        int rem = (n_tot - 1) - off;
+                        int len = rem < ch_sz ? rem : ch_sz;
+                        forward(&m, &s, dids + off, len, off, lg_all, 1);
+                        for (int k = 0; k < len; k++) {
+                            const float *row = lg_all + (int64_t)k * c->V;
+                            int tgt = dids[off + k + 1];
+                            float mx = row[0];
+                            int best = 0;
+                            for (int v = 1; v < c->V; v++) {
+                                if (row[v] > mx) { mx = row[v]; best = v; }
+                            }
+                            double se = 0.0;
+                            for (int v = 0; v < c->V; v++) se += exp((double)(row[v] - mx));
+                            tot_nll += (double)mx + log(se) - (double)row[tgt];
+                            if (best == tgt) tot_top1++;
+                            tot_toks++;
+                        }
+                        off += len;
+                    }
+                    n_docs++;
+                }
+                free(dids);
+            }
+            cur = (rec_end < end) ? rec_end + 1 : end;
+        }
+        double dt = now_s() - tp0;
+        double mean_nll = tot_toks > 0 ? tot_nll / (double)tot_toks : 0.0;
+        fprintf(stderr, "[qwen4] ppl docs=%lld scored_toks=%lld nll=%.6f ppl=%.6f top1=%.4f%% (%.1fs)\n",
+                (long long)n_docs, (long long)tot_toks, mean_nll, exp(mean_nll),
+                tot_toks > 0 ? 100.0 * (double)tot_top1 / (double)tot_toks : 0.0, dt);
+        if (cur_cap > 0) state_free(&m, &s);
+        free(lg_all); free(text);
+        return 0;
+    }
+
     int cap = (int)tn + 16;
     int *ids = malloc((size_t)cap * sizeof(int));
     int np = tok_encode(&T, text, (int)tn, ids, cap);
@@ -2816,27 +3232,34 @@ int main(int argc, char **argv) {
     float *lg = falloc(c->V);
 
     double tp0 = now_s();
-    forward(&m, &s, ids, np, 0, lg, 0);
+    forward_chunked(&m, &s, ids, np, 0, lg, NULL);
     double pre = now_s() - tp0;
     fprintf(stderr, "[qwen4] prefill %.2fs (%.1f tok/s)\n", pre, np / pre);
 
     double td0 = now_s();
     char buf[512];
-    int n_out = 0;
+    int n_out = 0, have_next = 0, next_tk = 0, gpu_lg_dirty = 0;
     for (int i = 0; i < n_gen; i++) {
-        int nxt = temp > 0 ? sample_logits(lg, c->V, temp, top_p)
-                           : ({ int a = 0; for (int v = 1; v < c->V; v++) if (lg[v] > lg[a]) a = v; a; });
+        int nxt = have_next ? next_tk : sample_logits(lg, c->V, temp, top_p);
+        have_next = 0;
         int stop = 0;
         for (int e = 0; e < c->n_eos; e++) if (nxt == c->eos[e]) stop = 1;
         if (stop) break;
         int one = nxt;
         if (tok_decode(&T, &one, 1, buf, sizeof(buf)) > 0) { fputs(buf, stdout); fflush(stdout); }
         n_out++;
-        if (i + 1 < n_gen) forward(&m, &s, &nxt, 1, np + i, lg, 0);
+        if (i + 1 < n_gen) {
+            forward_s1_sample(&m, &s, nxt, np + i, temp, top_p, lg, &next_tk, &gpu_lg_dirty);
+            have_next = 1;
+        }
     }
+    (void)gpu_lg_dirty;
     double dec = now_s() - td0;
     printf("\n");
     fprintf(stderr, "[qwen4] decode %d tok in %.2fs (%.2f tok/s)\n", n_out, dec, dec > 0 ? n_out / dec : 0.0);
+#ifdef COLI_CUDA
+    if (cal_out && cal_out[0] && g_cuda) q4_cuda_cal_save(&m.gm, cal_out);
+#endif
     state_free(&m, &s);
     free(ids); free(lg); free(text);
     return 0;

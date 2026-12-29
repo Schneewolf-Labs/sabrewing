@@ -64,9 +64,11 @@ typedef struct {
     Q4CudaWt router;
     float *sgate;              /* [D] f32 */
     Q4CudaWt sg, su, sd;
-    int xq;                    /* 1 = int4 fused, 0 = f32 fused */
-    void *d_gu_q, *d_dn_q;     /* u8* (xq=1) or float* (xq=0) */
-    float *d_gu_s, *d_dn_s;    /* f32 row scales (xq=1), NULL (xq=0) */
+    int xq;                    /* 0 = f32 fused, 1 = int4 fused, 2 = int8 fused */
+    int xgs;                   /* 0 = per-row f32 scales, 32 or 64 = group-xgs scales */
+    int xs_bf16;               /* 1 = d_gu_s/d_dn_s are __nv_bfloat16*, 0 = float* */
+    void *d_gu_q, *d_dn_q;     /* u8* (xq=1), int8_t* (xq=2), or float* (xq=0) */
+    void *d_gu_s, *d_dn_s;     /* scales (f32 or bf16 per xs_bf16), NULL when xq=0 */
     int stage;                 /* pipeline stage owning this layer (0..n_stages-1) */
 } Q4CudaLayer;
 
@@ -83,8 +85,8 @@ typedef struct {
 } Q4CudaModel;
 
 typedef struct {
-    float **d_K, **d_V;            /* [layer], [cap, n_kv * head_dim] */
-    float **d_idx_k_comp;          /* [layer], [max_groups, idx_hd] */
+    uint16_t **d_K, **d_V;         /* [layer], [cap, n_kv * head_dim] BF16 */
+    uint16_t **d_idx_k_comp;       /* [layer], [max_groups, idx_hd] BF16 */
     float **d_idx_k_tail;          /* [layer], [idx_ratio, idx_hd] */
     int *idx_n_comp, *idx_tail_len;
     float **d_lin_state;           /* [layer], [lin_vh, lin_kd, lin_vd] */
@@ -148,14 +150,14 @@ int  q4_cuda_rewind_restore(const Q4CudaModel *gm, Q4CudaState *gs, const Q4Cuda
 /* Snapshot live GPU state [0..gs->len) into host arrays / restore from host arrays
  * (used by host-RAM prefix cache so cached slots pin 0 bytes of VRAM). */
 int  q4_cuda_state_download(const Q4CudaModel *gm, const Q4CudaState *gs,
-                            float **h_K, float **h_V,
-                            float **h_idx_comp, float **h_idx_tail,
+                            uint16_t **h_K, uint16_t **h_V,
+                            uint16_t **h_idx_comp, float **h_idx_tail,
                             int *h_idx_n_comp, int *h_idx_tail_len,
                             float **h_lin_state, float **h_lin_conv,
                             float **h_ple_conv);
 int  q4_cuda_state_upload(const Q4CudaModel *gm, Q4CudaState *gs, int len,
-                          float *const *h_K, float *const *h_V,
-                          float *const *h_idx_comp, float *const *h_idx_tail,
+                          uint16_t *const *h_K, uint16_t *const *h_V,
+                          uint16_t *const *h_idx_comp, float *const *h_idx_tail,
                           const int *h_idx_n_comp, const int *h_idx_tail_len,
                           float *const *h_lin_state, float *const *h_lin_conv,
                           float *const *h_ple_conv);
@@ -168,6 +170,21 @@ int  q4_cuda_state_upload(const Q4CudaModel *gm, Q4CudaState *gs, int len,
 int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
                     const float *x_emb_host, const float *ple_emb_host,
                     int S, int pos0, float *logits_host, int logits_all);
+
+/* Fast S=1 decode step keeping logits on GPU + exact GPU argmax / threshold-filtered top-p sampling.
+ * Avoids 1 MB D2H logits transfer and 248k-vocab CPU scan every token.
+ * Returns 0 if *out_tok was sampled on GPU, 1 if fallback_logits was populated for CPU sampling, -1 on error. */
+int q4_cuda_forward_sample(const Q4CudaModel *gm, Q4CudaState *gs,
+                           const float *x_emb_host, const float *ple_emb_host,
+                           int pos0, float temp, float top_p,
+                           double r_draw, int *out_tok, float *fallback_logits);
+
+/* Copy the last-computed GPU logits [V] to host (e.g. once at end of a serve request for prefix cache). */
+int q4_cuda_fetch_logits(const Q4CudaModel *gm, float *logits_host);
+
+/* Optional activation & routing calibration collector for workload-calibrated quantization (Q4_CAL_OUT). */
+int q4_cuda_cal_start(const Q4CudaModel *gm);
+int q4_cuda_cal_save(const Q4CudaModel *gm, const char *path);
 
 #ifdef __cplusplus
 }
