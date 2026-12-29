@@ -2052,7 +2052,13 @@ class APIHandler(BaseHTTPRequestHandler):
         name = name.strip().lower()
         allowed = set(self.LOOPBACK_HOSTS)
         try:
-            allowed.add(str(self.server.server_address[0]).strip("[]").lower())
+            bind_addr = str(self.server.server_address[0]).strip("[]").lower()
+            allowed.add(bind_addr)
+            if bind_addr in ("0.0.0.0", "::", ""):
+                local_addr = str(self.connection.getsockname()[0]).strip("[]").lower()
+                allowed.add(local_addr)
+                if local_addr.startswith("::ffff:"):
+                    allowed.add(local_addr[7:])
         except Exception:
             pass
         if name not in allowed:
