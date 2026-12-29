@@ -23,12 +23,11 @@ struct Q4Ws {
     __nv_bfloat16 *xh;
     int *sel, *cnt, *beg, *cur, *grow, *rowof, *sel_toks, *sel_cnt;
     float *rw, *gsc;
-    unsigned char *used;
     __nv_bfloat16 *gdn_qdec, *gdn_kdec, *gdn_kcum, *gdn_intra;
     float *gdn_newv, *gdn_cdec;
     size_t cap_emb, cap_ple, cap_hyper, cap_dn, cap_xn, cap_inj, cap_logits;
     size_t cap_a1, cap_a2, cap_a3, cap_a4, cap_a5, cap_a6, cap_a7, cap_xh;
-    size_t cap_sel, cap_cnt, cap_sel_toks, cap_gsc, cap_used;
+    size_t cap_sel, cap_cnt, cap_sel_toks, cap_gsc;
     size_t cap_gdn_bf, cap_gdn_nv, cap_gdn_in, cap_gdn_cd;
 };
 
@@ -2090,19 +2089,21 @@ __global__ void q4_attn_q_prep_kernel(float * __restrict__ q_prep, const float *
     dev_rope_apply(qdst, pos, inv, rdim, tid, blockDim.x);
 }
 
-/* GQA-grouped Split-K S=1 dense SDPA: reads each KV head ONCE for all grp=H/nkv query heads!
+/* GQA-grouped Split-K S=1 dense or sparse SDPA: reads each KV head ONCE for all grp=H/nkv query heads!
  * Grid = (nkv, SPLIT), Block = 256 (8 warps = 1 warp per query head when grp <= 8).
+ * When sel_toks != nullptr, attends to sel_toks[0..sel_cnt[0]-1]; otherwise dense [0..pos].
  * Writes partial (m, l, out[hd]) per (h, sp) into part_buf. */
 __global__ void q4_attn_sdpa_s1_gqa_splitk_kernel(float * __restrict__ part_buf,
                                                   const float * __restrict__ q_prep,
                                                   const float * __restrict__ K_cache,
                                                   const float * __restrict__ V_cache,
                                                   int pos0, const int * __restrict__ d_pos,
+                                                  const int * __restrict__ sel_toks,
+                                                  const int * __restrict__ sel_cnt,
                                                   int H, int nkv, int hd, int SPLIT, float scale) {
     int kh = blockIdx.x, sp = blockIdx.y;
     int grp = H / nkv;
-    int pos = d_pos ? *d_pos : pos0;
-    int n_tok = pos + 1;
+    int n_tok = sel_toks ? sel_cnt[0] : ((d_pos ? *d_pos : pos0) + 1);
     int chunk = (n_tok + SPLIT - 1) / SPLIT;
     int p0 = sp * chunk;
     int p1 = min(n_tok, p0 + chunk);
@@ -2130,7 +2131,8 @@ __global__ void q4_attn_sdpa_s1_gqa_splitk_kernel(float * __restrict__ part_buf,
     }
     float m = -1e30f, l = 0.f;
 
-    for (int p = p0; p < p1; p++) {
+    for (int idx = p0; idx < p1; idx++) {
+        int p = sel_toks ? sel_toks[idx] : idx;
         const float4 *kp4 = reinterpret_cast<const float4 *>(Kb + (size_t)p * kvw);
         const float4 *vp4 = reinterpret_cast<const float4 *>(Vb + (size_t)p * kvw);
         for (int i = tid; i < n4; i += blockDim.x) {
@@ -2504,22 +2506,34 @@ __global__ void q4_attn_sdpa_dense_kernel(float * __restrict__ ao,
     }
 }
 
-/* QSA sparse selection kernel (only launched when pos0+S-1 exceeds indexer_budget).
- * 1 block per token t: scores complete groups and writes top group_budget*iratio + tail into sel_toks. */
+static __device__ __forceinline__ uint32_t q4_f32_to_ordered_u32(float f) {
+    if (!(f == f) || f == 0.f) f = 0.f; /* canonicalize NaN and -0.0f -> +0.0f */
+    uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
+/* QSA sparse selection kernel (launched when pos0+S-1 exceeds indexer_budget).
+ * 1 block of 256 threads (8 warps) per token t:
+ *   1. Prep indexer Q (RMSNorm + RoPE) in shared memory.
+ *   2. Score all complete_groups with 1 warp/group coalesced float4 loads.
+ *   3. 4-pass 8-bit parallel radix-select for exact top group_budget threshold + tie quota.
+ *   4. Chunked ascending ballot-emit of top group_budget*iratio + tail into sel_toks.
+ * Matches CPU qwen4.c selection + tie-breaking (lowest group index) and ascending order. */
 __global__ void q4_qsa_select_kernel(int * __restrict__ sel_toks, int * __restrict__ sel_cnt,
                                      const float * __restrict__ iqk,
                                      const float * __restrict__ k_comp,
                                      const float * __restrict__ idx_qn,
                                      const float * __restrict__ inv,
                                      float * __restrict__ gsc_buf,
-                                     unsigned char * __restrict__ used_buf,
-                                     int S, int pos0, int inh, int ihd, int iratio, int ibudget,
+                                     int S, int pos0, const int * __restrict__ d_pos,
+                                     int inh, int ihd, int iratio, int ibudget,
                                      int rdim, float eps, int max_groups, int max_sel) {
     int t = blockIdx.x;
-    int pos = pos0 + t;
+    int pos = (d_pos ? *d_pos : pos0) + t;
     int complete_groups = (pos + 1) / iratio;
     int group_budget = ibudget / iratio;
     int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nwarps = blockDim.x >> 5;
     int *dst = sel_toks + (size_t)t * max_sel;
 
     if (complete_groups <= group_budget) {
@@ -2527,10 +2541,23 @@ __global__ void q4_qsa_select_kernel(int * __restrict__ sel_toks, int * __restri
         if (!tid) sel_cnt[t] = pos + 1;
         return;
     }
+    if (group_budget <= 0) {
+        if (!tid) {
+            int tail_cnt = (pos + 1) - complete_groups * iratio;
+            for (int r = 0; r < tail_cnt; r++) dst[r] = complete_groups * iratio + r;
+            sel_cnt[t] = tail_cnt;
+        }
+        return;
+    }
 
     int idx_w = (inh + 1) * ihd;
-    __shared__ float iq[16 * 128];
+    __shared__ __align__(16) float iq[16 * 128];
     __shared__ float sm[8];
+    __shared__ int hist[256];
+    __shared__ int s_warp_cnt[8];
+    __shared__ uint32_t s_prefix;
+    __shared__ int s_rem, s_out, s_eq_rem;
+
     for (int h = 0; h < inh; h++) {
         const float *qsrc = iqk + (size_t)t * idx_w + (size_t)h * ihd;
         float *qdst = iq + h * ihd;
@@ -2540,7 +2567,7 @@ __global__ void q4_qsa_select_kernel(int * __restrict__ sel_toks, int * __restri
         if (!lane) sm[wid] = ss;
         __syncthreads();
         if (wid == 0) {
-            float tot = warp_sum((lane < (blockDim.x >> 5)) ? sm[lane] : 0.f);
+            float tot = warp_sum((lane < nwarps) ? sm[lane] : 0.f);
             if (!lane) sm[0] = rsqrtf(tot / (float)ihd + eps);
         }
         __syncthreads();
@@ -2551,37 +2578,351 @@ __global__ void q4_qsa_select_kernel(int * __restrict__ sel_toks, int * __restri
         __syncthreads();
     }
 
-    float *gsc = gsc_buf + (size_t)t * max_groups;
-    unsigned char *used = used_buf + (size_t)t * max_groups;
+    uint32_t *gkey = reinterpret_cast<uint32_t *>(gsc_buf + (size_t)t * max_groups);
     float inv_sqrt = rsqrtf((float)ihd);
-    for (int g = tid; g < complete_groups; g += blockDim.x) {
-        const float *kc = k_comp + (size_t)g * ihd;
-        float tot = 0.f;
-        for (int h = 0; h < inh; h++) {
-            const float *qh = iq + h * ihd;
-            float dot = 0.f;
-            for (int d = 0; d < ihd; d++) dot += qh[d] * kc[d];
-            if (dot > 0.f) tot += dot;
+    if ((ihd & 3) == 0 && ihd <= 128) {
+        int n4 = ihd >> 2;
+        for (int g = wid; g < complete_groups; g += nwarps) {
+            const float4 *kc4 = reinterpret_cast<const float4 *>(k_comp + (size_t)g * ihd);
+            float4 kv = (lane < n4) ? kc4[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+            float tot = 0.f;
+            for (int h = 0; h < inh; h++) {
+                const float4 *qh4 = reinterpret_cast<const float4 *>(iq + h * ihd);
+                float4 qv = (lane < n4) ? qh4[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+                float dot = warp_sum(qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w);
+                if (!lane && dot > 0.f) tot += dot;
+            }
+            if (!lane) gkey[g] = q4_f32_to_ordered_u32(tot * inv_sqrt);
         }
-        gsc[g] = tot * inv_sqrt;
-        used[g] = 0;
+    } else {
+        for (int g = wid; g < complete_groups; g += nwarps) {
+            const float *kc = k_comp + (size_t)g * ihd;
+            float tot = 0.f;
+            for (int h = 0; h < inh; h++) {
+                const float *qh = iq + h * ihd;
+                float dot = 0.f;
+                for (int d = lane; d < ihd; d += 32) dot += qh[d] * kc[d];
+                dot = warp_sum(dot);
+                if (!lane && dot > 0.f) tot += dot;
+            }
+            if (!lane) gkey[g] = q4_f32_to_ordered_u32(tot * inv_sqrt);
+        }
+    }
+    if (!tid) {
+        s_prefix = 0u;
+        s_rem = group_budget;
     }
     __syncthreads();
 
-    if (tid == 0) {
-        int n_sel = 0;
-        for (int k = 0; k < group_budget; k++) {
-            int best = -1;
-            for (int g = 0; g < complete_groups; g++) {
-                if (used[g]) continue;
-                if (best < 0 || gsc[g] > gsc[best]) best = g;
-            }
-            used[best] = 1;
-            for (int r = 0; r < iratio; r++) dst[n_sel++] = best * iratio + r;
+    /* 4-pass 8-bit parallel radix-select for the group_budget-th largest key */
+    for (int pass = 0; pass < 4; pass++) {
+        int shift = 24 - pass * 8;
+        uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8));
+        uint32_t pref = s_prefix;
+        hist[tid] = 0;
+        __syncthreads();
+
+        for (int g = tid; g < complete_groups; g += blockDim.x) {
+            uint32_t k = gkey[g];
+            if ((k & mask) == pref) atomicAdd(&hist[(k >> shift) & 0xffu], 1);
         }
+        __syncthreads();
+
+        if (!tid) {
+            int rem = s_rem;
+            for (int b = 255; b >= 0; b--) {
+                int c = hist[b];
+                if (c >= rem) {
+                    s_prefix = pref | ((uint32_t)b << shift);
+                    s_rem = rem;
+                    break;
+                }
+                rem -= c;
+            }
+        }
+        __syncthreads();
+    }
+
+    /* Chunked ascending emit: take all key > thresh, and first s_rem occurrences of key == thresh */
+    if (!tid) {
+        s_out = 0;
+        s_eq_rem = s_rem;
+    }
+    __syncthreads();
+    uint32_t thresh = s_prefix;
+    uint32_t lane_mask_lt = (1u << lane) - 1u;
+
+    for (int base = 0; base < complete_groups; base += blockDim.x) {
+        int eq_rem_now = s_eq_rem;
+        int out_base = s_out;
+        int g = base + tid;
+        int valid = (g < complete_groups);
+        uint32_t k = valid ? gkey[g] : 0u;
+        int is_gt = valid && (k > thresh);
+        int is_eq = valid && (k == thresh);
+
+        unsigned eq_ballot = __ballot_sync(0xffffffffu, is_eq);
+        int eq_rank_in_warp = __popc(eq_ballot & lane_mask_lt);
+        if (!lane) s_warp_cnt[wid] = __popc(eq_ballot);
+        __syncthreads();
+
+        int take_eq = 0;
+        if (is_eq && eq_rem_now > 0) {
+            int eq_before = 0;
+            for (int w = 0; w < wid; w++) eq_before += s_warp_cnt[w];
+            if (eq_before + eq_rank_in_warp < eq_rem_now) take_eq = 1;
+        }
+        if (!tid && eq_rem_now > 0) {
+            int chunk_eq = 0;
+            for (int w = 0; w < nwarps; w++) chunk_eq += s_warp_cnt[w];
+            s_eq_rem = (chunk_eq >= eq_rem_now) ? 0 : (eq_rem_now - chunk_eq);
+        }
+        __syncthreads();
+
+        int take = is_gt || take_eq;
+        unsigned tk_ballot = __ballot_sync(0xffffffffu, take);
+        int tk_rank_in_warp = __popc(tk_ballot & lane_mask_lt);
+        if (!lane) s_warp_cnt[wid] = __popc(tk_ballot);
+        __syncthreads();
+
+        if (take) {
+            int tk_before = 0;
+            for (int w = 0; w < wid; w++) tk_before += s_warp_cnt[w];
+            int slot = out_base + tk_before + tk_rank_in_warp;
+            int tok0 = g * iratio;
+            int dst0 = slot * iratio;
+            for (int r = 0; r < iratio; r++) dst[dst0 + r] = tok0 + r;
+        }
+        if (!tid) {
+            int chunk_tk = 0;
+            for (int w = 0; w < nwarps; w++) chunk_tk += s_warp_cnt[w];
+            s_out = out_base + chunk_tk;
+        }
+        __syncthreads();
+    }
+
+    if (!tid) {
+        int n_sel = s_out * iratio;
         int tail_cnt = (pos + 1) - complete_groups * iratio;
         for (int r = 0; r < tail_cnt; r++) dst[n_sel++] = complete_groups * iratio + r;
         sel_cnt[t] = n_sel;
+    }
+}
+
+/* S=1 multi-block QSA group scorer: saturates all SMs reading k_comp[complete_groups, ihd] at full HBM BW.
+ * Grid = (64), Block = 256 (8 warps/block = 512 warps total, 1 warp/group coalesced float4 loads). */
+__global__ void q4_qsa_score_s1_kernel(const float * __restrict__ iqk,
+                                       const float * __restrict__ k_comp,
+                                       const float * __restrict__ idx_qn,
+                                       const float * __restrict__ inv,
+                                       float * __restrict__ gsc_buf,
+                                       int pos0, const int * __restrict__ d_pos,
+                                       int inh, int ihd, int iratio, int ibudget,
+                                       int rdim, float eps) {
+    int pos = d_pos ? *d_pos : pos0;
+    int complete_groups = (pos + 1) / iratio;
+    int group_budget = ibudget / iratio;
+    if (complete_groups <= group_budget || group_budget <= 0) return;
+
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int nwarps = blockDim.x >> 5;
+    int gwid = blockIdx.x * nwarps + wid;
+    int gstride = gridDim.x * nwarps;
+
+    __shared__ __align__(16) float iq[16 * 128];
+    __shared__ float sm[8];
+    for (int h = 0; h < inh; h++) {
+        const float *qsrc = iqk + (size_t)h * ihd;
+        float *qdst = iq + h * ihd;
+        float ss = 0.f;
+        for (int d = tid; d < ihd; d += blockDim.x) { float v = qsrc[d]; ss += v * v; }
+        ss = warp_sum(ss);
+        if (!lane) sm[wid] = ss;
+        __syncthreads();
+        if (wid == 0) {
+            float tot = warp_sum((lane < nwarps) ? sm[lane] : 0.f);
+            if (!lane) sm[0] = rsqrtf(tot / (float)ihd + eps);
+        }
+        __syncthreads();
+        float invn = sm[0];
+        for (int d = tid; d < ihd; d += blockDim.x) qdst[d] = qsrc[d] * invn * idx_qn[d];
+        __syncthreads();
+        dev_rope_apply(qdst, pos, inv, rdim, tid, blockDim.x);
+        __syncthreads();
+    }
+
+    uint32_t *gkey = reinterpret_cast<uint32_t *>(gsc_buf);
+    float inv_sqrt = rsqrtf((float)ihd);
+    if ((ihd & 3) == 0 && ihd <= 128) {
+        int n4 = ihd >> 2;
+        for (int g = gwid; g < complete_groups; g += gstride) {
+            const float4 *kc4 = reinterpret_cast<const float4 *>(k_comp + (size_t)g * ihd);
+            float4 kv = (lane < n4) ? kc4[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+            float tot = 0.f;
+            for (int h = 0; h < inh; h++) {
+                const float4 *qh4 = reinterpret_cast<const float4 *>(iq + h * ihd);
+                float4 qv = (lane < n4) ? qh4[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
+                float dot = warp_sum(qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w);
+                if (!lane && dot > 0.f) tot += dot;
+            }
+            if (!lane) gkey[g] = q4_f32_to_ordered_u32(tot * inv_sqrt);
+        }
+    } else {
+        for (int g = gwid; g < complete_groups; g += gstride) {
+            const float *kc = k_comp + (size_t)g * ihd;
+            float tot = 0.f;
+            for (int h = 0; h < inh; h++) {
+                const float *qh = iq + h * ihd;
+                float dot = 0.f;
+                for (int d = lane; d < ihd; d += 32) dot += qh[d] * kc[d];
+                dot = warp_sum(dot);
+                if (!lane && dot > 0.f) tot += dot;
+            }
+            if (!lane) gkey[g] = q4_f32_to_ordered_u32(tot * inv_sqrt);
+        }
+    }
+}
+
+/* S=1 1024-thread (32-warp) parallel radix-select + ascending ballot-emit over pre-scored gkey[]. */
+__global__ void q4_qsa_topk_s1_kernel(int * __restrict__ sel_toks, int * __restrict__ sel_cnt,
+                                      const float * __restrict__ gsc_buf,
+                                      int pos0, const int * __restrict__ d_pos,
+                                      int iratio, int ibudget) {
+    int pos = d_pos ? *d_pos : pos0;
+    int complete_groups = (pos + 1) / iratio;
+    int group_budget = ibudget / iratio;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+
+    if (complete_groups <= group_budget) {
+        for (int p = tid; p <= pos; p += blockDim.x) sel_toks[p] = p;
+        if (!tid) sel_cnt[0] = pos + 1;
+        return;
+    }
+    if (group_budget <= 0) {
+        if (!tid) {
+            int tail_cnt = (pos + 1) - complete_groups * iratio;
+            for (int r = 0; r < tail_cnt; r++) sel_toks[r] = complete_groups * iratio + r;
+            sel_cnt[0] = tail_cnt;
+        }
+        return;
+    }
+
+    const uint32_t *gkey = reinterpret_cast<const uint32_t *>(gsc_buf);
+    __shared__ int hist[256];
+    __shared__ int s_warp_cnt[32];
+    __shared__ uint32_t s_prefix;
+    __shared__ int s_rem, s_out, s_eq_rem, s_chunk_tot;
+
+    if (!tid) {
+        s_prefix = 0u;
+        s_rem = group_budget;
+    }
+    __syncthreads();
+
+    for (int pass = 0; pass < 4; pass++) {
+        int shift = 24 - pass * 8;
+        uint32_t mask = (pass == 0) ? 0u : (~0u << (shift + 8));
+        uint32_t pref = s_prefix;
+        if (tid < 256) hist[tid] = 0;
+        __syncthreads();
+
+        for (int g = tid; g < complete_groups; g += blockDim.x) {
+            uint32_t k = gkey[g];
+            if ((k & mask) == pref) atomicAdd(&hist[(k >> shift) & 0xffu], 1);
+        }
+        __syncthreads();
+
+        if (!tid) {
+            int rem = s_rem;
+            for (int b = 255; b >= 0; b--) {
+                int c = hist[b];
+                if (c >= rem) {
+                    s_prefix = pref | ((uint32_t)b << shift);
+                    s_rem = rem;
+                    break;
+                }
+                rem -= c;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (!tid) {
+        s_out = 0;
+        s_eq_rem = s_rem;
+    }
+    __syncthreads();
+    uint32_t thresh = s_prefix;
+    uint32_t lane_mask_lt = (1u << lane) - 1u;
+
+    for (int base = 0; base < complete_groups; base += blockDim.x) {
+        int eq_rem_now = s_eq_rem;
+        int out_base = s_out;
+        int g = base + tid;
+        int valid = (g < complete_groups);
+        uint32_t k = valid ? gkey[g] : 0u;
+        int is_gt = valid && (k > thresh);
+        int is_eq = valid && (k == thresh);
+
+        unsigned eq_ballot = __ballot_sync(0xffffffffu, is_eq);
+        int eq_rank_in_warp = __popc(eq_ballot & lane_mask_lt);
+        if (!lane) s_warp_cnt[wid] = __popc(eq_ballot);
+        __syncthreads();
+
+        if (wid == 0) {
+            int v = s_warp_cnt[lane];
+            int x = v;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                int n = __shfl_up_sync(0xffffffffu, x, off);
+                if (lane >= off) x += n;
+            }
+            s_warp_cnt[lane] = x - v;
+            if (lane == 31) s_chunk_tot = x;
+        }
+        __syncthreads();
+
+        int take_eq = (is_eq && eq_rem_now > 0 && (s_warp_cnt[wid] + eq_rank_in_warp < eq_rem_now));
+        if (!tid && eq_rem_now > 0) {
+            int chunk_eq = s_chunk_tot;
+            s_eq_rem = (chunk_eq >= eq_rem_now) ? 0 : (eq_rem_now - chunk_eq);
+        }
+        __syncthreads();
+
+        int take = is_gt || take_eq;
+        unsigned tk_ballot = __ballot_sync(0xffffffffu, take);
+        int tk_rank_in_warp = __popc(tk_ballot & lane_mask_lt);
+        if (!lane) s_warp_cnt[wid] = __popc(tk_ballot);
+        __syncthreads();
+
+        if (wid == 0) {
+            int v = s_warp_cnt[lane];
+            int x = v;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+                int n = __shfl_up_sync(0xffffffffu, x, off);
+                if (lane >= off) x += n;
+            }
+            s_warp_cnt[lane] = x - v;
+            if (lane == 31) s_chunk_tot = x;
+        }
+        __syncthreads();
+
+        if (take) {
+            int slot = out_base + s_warp_cnt[wid] + tk_rank_in_warp;
+            int tok0 = g * iratio;
+            int dst0 = slot * iratio;
+            for (int r = 0; r < iratio; r++) sel_toks[dst0 + r] = tok0 + r;
+        }
+        if (!tid) s_out = out_base + s_chunk_tot;
+        __syncthreads();
+    }
+
+    if (!tid) {
+        int n_sel = s_out * iratio;
+        int tail_cnt = (pos + 1) - complete_groups * iratio;
+        for (int r = 0; r < tail_cnt; r++) sel_toks[n_sel++] = complete_groups * iratio + r;
+        sel_cnt[0] = n_sel;
     }
 }
 
@@ -3176,6 +3517,7 @@ static void launch_mm(float *y, const float *x, Q4CudaWt W, int S, int I, int O)
 static const Q4CudaModel *g_dec_gm = nullptr;
 static const Q4CudaState *g_dec_gs = nullptr;
 static int g_dec_has_ple = 0;
+static int g_dec_sparse = 0;
 
 static void invalidate_dec_graph(void) {
     for (int s = 0; s < g_n_devs; s++) {
@@ -3185,7 +3527,7 @@ static void invalidate_dec_graph(void) {
             g_devs[s].dec_exec = nullptr;
         }
     }
-    g_dec_gm = nullptr; g_dec_gs = nullptr; g_dec_has_ple = 0;
+    g_dec_gm = nullptr; g_dec_gs = nullptr; g_dec_has_ple = 0; g_dec_sparse = 0;
 }
 
 /* ---------------- state lifecycle ---------------- */
@@ -3477,7 +3819,8 @@ static void launch_hc(const Q4CudaCfg *c, const Q4CudaHC *h, const float *hyper,
 
 static void enqueue_forward_stage(const Q4CudaModel *gm, Q4CudaState *gs, int stage,
                                   int has_ple, int S, int pos0, const int *d_pos,
-                                  int want_logits, int logits_all, int prof_on) {
+                                  int want_logits, int logits_all, int prof_on,
+                                  int is_sparse, int max_g) {
     const Q4CudaCfg *c = &gm->c;
     int D = c->D, V = c->V, hc = c->hc_count, hcD = c->hc_D;
     int T = S * c->K;
@@ -3634,16 +3977,13 @@ static void enqueue_forward_stage(const Q4CudaModel *gm, Q4CudaState *gs, int st
             q4_attn_q_prep_kernel<<<dim3(S, H), nt_hd, 0, g_st>>>(
                 q_prep, qp, L->qn, gm->d_inv[stage], S, pos0, d_pos, H, hd, c->rdim, c->eps);
 
-            int max_pos = pos0 + S - 1;
-            int complete_groups = (max_pos + 1) / c->idx_ratio;
-            int group_budget = c->idx_budget / c->idx_ratio;
             size_t sm_bytes = (size_t)(4 * hd + 8) * sizeof(float);
 
-            if (d_pos != nullptr || complete_groups <= group_budget) {
+            if (!is_sparse) {
                 if (S == 1 && (hd & 3) == 0 && hd <= 256 && (H / nkv) <= 8) {
                     const int SPLIT = 32;
                     q4_attn_sdpa_s1_gqa_splitk_kernel<<<dim3(nkv, SPLIT), 256, (size_t)(2 * hd) * sizeof(float), g_st>>>(
-                        g_ws.a4, q_prep, gs->d_K[li], gs->d_V[li], pos0, d_pos, H, nkv, hd, SPLIT, scale);
+                        g_ws.a4, q_prep, gs->d_K[li], gs->d_V[li], pos0, d_pos, nullptr, nullptr, H, nkv, hd, SPLIT, scale);
                     q4_attn_sdpa_s1_reduce_kernel<<<H, hd, 0, g_st>>>(ao, g_ws.a4, qp, H, hd, SPLIT);
                 } else if (S >= 16 && hd == 256 && g_sm_major >= 8 && !getenv("Q4_NO_TC_SDPA")) {
                     q4_attn_sdpa_prefill_tc256_kernel<<<dim3(H, (S + 15) / 16), 128, 0, g_st>>>(
@@ -3657,18 +3997,30 @@ static void enqueue_forward_stage(const Q4CudaModel *gm, Q4CudaState *gs, int st
                 }
             } else {
                 int max_sel = c->idx_budget + c->idx_ratio;
-                int max_g = complete_groups + 1;
-                grow((void **)&g_ws.sel_toks, &g_ws.cap_sel_toks, (size_t)S * (max_sel + 1) * sizeof(int));
-                grow((void **)&g_ws.gsc, &g_ws.cap_gsc, (size_t)S * max_g * sizeof(float));
-                grow((void **)&g_ws.used, &g_ws.cap_used, (size_t)S * max_g);
-                g_ws.sel_cnt = g_ws.sel_toks + (size_t)S * max_sel;
-                q4_qsa_select_kernel<<<S, 128, 0, g_st>>>(
-                    g_ws.sel_toks, g_ws.sel_cnt, iqk, gs->d_idx_k_comp[li], L->idx_qn, gm->d_inv[stage],
-                    g_ws.gsc, g_ws.used, S, pos0, c->idx_nh, c->idx_hd, c->idx_ratio, c->idx_budget,
-                    c->rdim, c->eps, max_g, max_sel);
-                q4_attn_sdpa_sparse_kernel<<<dim3(H, S), 128, sm_bytes, g_st>>>(
-                    ao, q_prep, qp, gs->d_K[li], gs->d_V[li], g_ws.sel_toks, g_ws.sel_cnt,
-                    S, H, nkv, hd, scale, max_sel);
+                if (S == 1) {
+                    q4_qsa_score_s1_kernel<<<64, 256, 0, g_st>>>(
+                        iqk, gs->d_idx_k_comp[li], L->idx_qn, gm->d_inv[stage],
+                        g_ws.gsc, pos0, d_pos, c->idx_nh, c->idx_hd, c->idx_ratio, c->idx_budget,
+                        c->rdim, c->eps);
+                    q4_qsa_topk_s1_kernel<<<1, 1024, 0, g_st>>>(
+                        g_ws.sel_toks, g_ws.sel_cnt, g_ws.gsc, pos0, d_pos, c->idx_ratio, c->idx_budget);
+                } else {
+                    q4_qsa_select_kernel<<<S, 256, 0, g_st>>>(
+                        g_ws.sel_toks, g_ws.sel_cnt, iqk, gs->d_idx_k_comp[li], L->idx_qn, gm->d_inv[stage],
+                        g_ws.gsc, S, pos0, d_pos, c->idx_nh, c->idx_hd, c->idx_ratio, c->idx_budget,
+                        c->rdim, c->eps, max_g, max_sel);
+                }
+                if (S == 1 && (hd & 3) == 0 && hd <= 256 && (H / nkv) <= 8) {
+                    const int SPLIT = 32;
+                    q4_attn_sdpa_s1_gqa_splitk_kernel<<<dim3(nkv, SPLIT), 256, (size_t)(2 * hd) * sizeof(float), g_st>>>(
+                        g_ws.a4, q_prep, gs->d_K[li], gs->d_V[li], pos0, d_pos, g_ws.sel_toks, g_ws.sel_cnt,
+                        H, nkv, hd, SPLIT, scale);
+                    q4_attn_sdpa_s1_reduce_kernel<<<H, hd, 0, g_st>>>(ao, g_ws.a4, qp, H, hd, SPLIT);
+                } else {
+                    q4_attn_sdpa_sparse_kernel<<<dim3(H, S), 128, sm_bytes, g_st>>>(
+                        ao, q_prep, qp, gs->d_K[li], gs->d_V[li], g_ws.sel_toks, g_ws.sel_cnt,
+                        S, H, nkv, hd, scale, max_sel);
+                }
             }
             launch_mm(g_ws.mo, ao, L->wo, S, H * hd, D);
             padd(p_attn, t0);
@@ -3830,6 +4182,14 @@ extern "C" int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
     }
 
     /* Ensure scratch buffers on every stage BEFORE any CUDA Graph capture */
+    int max_pos = pos0 + S - 1;
+    int complete_groups = (max_pos + 1) / c->idx_ratio;
+    int group_budget = c->idx_budget / c->idx_ratio;
+    int is_sparse = (complete_groups > group_budget);
+    int max_sel = c->idx_budget + c->idx_ratio;
+    int max_g = (S == 1) ? (gs->cap / c->idx_ratio + 2) : (complete_groups + 1);
+    if (complete_groups + 1 > max_g) max_g = complete_groups + 1;
+
     size_t a4_need = (size_t)T * (c->moe_I * 2 > D ? c->moe_I * 2 : D) * 4;
     size_t sdpa_part_need = (size_t)c->n_heads * 32 * (c->head_dim + 2) * 4;
     if (sdpa_part_need > a4_need) a4_need = sdpa_part_need;
@@ -3838,7 +4198,8 @@ extern "C" int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
         select_stage(s);
         size_t old_caps = g_ws.cap_emb + g_ws.cap_hyper + g_ws.cap_a1 + g_ws.cap_a2 + g_ws.cap_dn
                         + g_ws.cap_xn + g_ws.cap_a3 + g_ws.cap_inj + g_ws.cap_a4 + g_ws.cap_a5
-                        + g_ws.cap_a6 + g_ws.cap_a7 + g_ws.cap_logits + g_ws.cap_sel + g_ws.cap_cnt + g_ws.cap_ple;
+                        + g_ws.cap_a6 + g_ws.cap_a7 + g_ws.cap_logits + g_ws.cap_sel + g_ws.cap_cnt + g_ws.cap_ple
+                        + g_ws.cap_sel_toks + g_ws.cap_gsc;
         if ((s == 0 && grow((void **)&g_ws.emb, &g_ws.cap_emb, (size_t)S * D * 4)) ||
             grow((void **)&g_ws.hyper, &g_ws.cap_hyper, (size_t)S * hcD * 4) ||
             grow((void **)&g_ws.hn, &g_ws.cap_a1, (size_t)S * max_w * 4) ||
@@ -3855,6 +4216,12 @@ extern "C" int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
             grow((void **)&g_ws.sel, &g_ws.cap_sel, (size_t)T * 4 * 4) ||
             grow((void **)&g_ws.cnt, &g_ws.cap_cnt, (size_t)(c->E + 2) * 3 * 4))
             return -1;
+        if (is_sparse) {
+            if (grow((void **)&g_ws.sel_toks, &g_ws.cap_sel_toks, (size_t)S * (max_sel + 1) * sizeof(int)) ||
+                grow((void **)&g_ws.gsc, &g_ws.cap_gsc, (size_t)S * max_g * sizeof(float)))
+                return -1;
+            g_ws.sel_cnt = g_ws.sel_toks + (size_t)S * max_sel;
+        }
         g_ws.rw = (float *)(g_ws.sel + T);
         g_ws.grow = g_ws.sel + 2 * T;
         g_ws.rowof = g_ws.sel + 3 * T;
@@ -3865,7 +4232,8 @@ extern "C" int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
         }
         size_t new_caps = g_ws.cap_emb + g_ws.cap_hyper + g_ws.cap_a1 + g_ws.cap_a2 + g_ws.cap_dn
                         + g_ws.cap_xn + g_ws.cap_a3 + g_ws.cap_inj + g_ws.cap_a4 + g_ws.cap_a5
-                        + g_ws.cap_a6 + g_ws.cap_a7 + g_ws.cap_logits + g_ws.cap_sel + g_ws.cap_cnt + g_ws.cap_ple;
+                        + g_ws.cap_a6 + g_ws.cap_a7 + g_ws.cap_logits + g_ws.cap_sel + g_ws.cap_cnt + g_ws.cap_ple
+                        + g_ws.cap_sel_toks + g_ws.cap_gsc;
         if (new_caps != old_caps) caps_changed = 1;
     }
     if (caps_changed) invalidate_dec_graph();
@@ -3888,12 +4256,12 @@ extern "C" int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
         }
     }
 
-    /* Use per-stage CUDA Graphs for S=1 dense-QSA decode (eliminates ~1,000 kernel launch overheads/tok) */
+    /* Use per-stage CUDA Graphs for S=1 decode (both dense and sparse QSA; eliminates ~1,000 launches/tok) */
     int prof_on = getenv("Q4_PROF") != nullptr;
-    int use_graph = (!prof_on && want_logits && S == 1 && !logits_all && ((pos0 + 1) / c->idx_ratio <= c->idx_budget / c->idx_ratio));
+    int use_graph = (!prof_on && want_logits && S == 1 && !logits_all);
     int need_capture = 0;
     if (use_graph) {
-        if (g_dec_gm != gm || g_dec_gs != gs || g_dec_has_ple != has_ple) {
+        if (g_dec_gm != gm || g_dec_gs != gs || g_dec_has_ple != has_ple || g_dec_sparse != is_sparse) {
             invalidate_dec_graph();
             need_capture = 1;
         } else {
@@ -3909,7 +4277,7 @@ extern "C" int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
             if (need_capture && !g_devs[s].dec_exec) {
                 cudaGraph_t graph = nullptr;
                 if (cudaStreamBeginCapture(g_st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
-                    enqueue_forward_stage(gm, gs, s, has_ple, 1, 0, gs->d_pos[s], 1, 0, 0);
+                    enqueue_forward_stage(gm, gs, s, has_ple, 1, 0, gs->d_pos[s], 1, 0, 0, is_sparse, max_g);
                     if (cudaStreamEndCapture(g_st, &graph) == cudaSuccess && graph) {
                         cudaGraphInstantiate(&g_devs[s].dec_exec, graph, nullptr, nullptr, 0);
                         cudaGraphDestroy(graph);
@@ -3919,10 +4287,10 @@ extern "C" int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
             if (g_devs[s].dec_exec) {
                 cudaGraphLaunch(g_devs[s].dec_exec, g_st);
             } else {
-                enqueue_forward_stage(gm, gs, s, has_ple, 1, pos0, nullptr, 1, 0, 0);
+                enqueue_forward_stage(gm, gs, s, has_ple, 1, pos0, nullptr, 1, 0, 0, is_sparse, max_g);
             }
         } else {
-            enqueue_forward_stage(gm, gs, s, has_ple, S, pos0, nullptr, want_logits, logits_all, prof_on);
+            enqueue_forward_stage(gm, gs, s, has_ple, S, pos0, nullptr, want_logits, logits_all, prof_on, is_sparse, max_g);
         }
 
         /* Pipeline activation handoff: [S, hcD] f32 (32 KB for S=1) from stage s -> s+1 */
@@ -3959,7 +4327,7 @@ extern "C" int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
         int all_ok = 1;
         for (int s = 0; s < n_stages; s++)
             if (!g_devs[s].dec_exec) all_ok = 0;
-        if (all_ok) { g_dec_gm = gm; g_dec_gs = gs; g_dec_has_ple = has_ple; }
+        if (all_ok) { g_dec_gm = gm; g_dec_gs = gs; g_dec_has_ple = has_ple; g_dec_sparse = is_sparse; }
         else invalidate_dec_graph();
     }
 
