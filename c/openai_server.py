@@ -1836,7 +1836,7 @@ class APIServer(ThreadingHTTPServer):
 
     def __init__(self, address, engine, model_id, api_key=None, max_tokens=1024,
                  cors_origins=DEFAULT_CORS_ORIGINS, max_queue=8, queue_timeout=300,
-                 kv_slots=1, n_ctx=None):
+                 kv_slots=1, n_ctx=None, model_dir=None):
         super().__init__(address, APIHandler)
         self.engine = engine
         self.model_id = model_id
@@ -1847,7 +1847,11 @@ class APIServer(ThreadingHTTPServer):
         self.n_ctx = n_ctx
         self.cors_origins = tuple(cors_origins)
         self.created = int(time.time())
+        self._model_dir = model_dir
         self._tok = False          # False = not tried yet, None = unavailable
+        self._tok_lock = threading.Lock()
+        if self._model_dir or getattr(engine, "model", None):
+            threading.Thread(target=self.hf_tokenizer, name="tok-prewarm", daemon=True).start()
 
     def hf_tokenizer(self):
         """Tokenizer for /tokenize, loaded from the model's own tokenizer.json.
@@ -1858,15 +1862,20 @@ class APIServer(ThreadingHTTPServer):
         which is what those clients already fall back from."""
         if self._tok is not False:
             return self._tok
-        self._tok = None
-        try:
-            from tokenizers import Tokenizer
-            path = Path(self.engine.model) / "tokenizer.json"
-            if path.is_file():
-                self._tok = Tokenizer.from_file(str(path))
-        except Exception as exc:      # missing package, unreadable file, bad json
-            sys.stderr.write(f"[api] /tokenize unavailable: {exc}\n")
-        return self._tok
+        with self._tok_lock:
+            if self._tok is not False:
+                return self._tok
+            tok = None
+            try:
+                from tokenizers import Tokenizer
+                model_dir = self._model_dir or getattr(self.engine, "model", None)
+                path = Path(model_dir) / "tokenizer.json" if model_dir else None
+                if path is not None and path.is_file():
+                    tok = Tokenizer.from_file(str(path))
+            except Exception as exc:      # missing package, unreadable file, bad json
+                sys.stderr.write(f"[api] /tokenize unavailable: {exc}\n")
+            self._tok = tok
+            return tok
 
 
 def _content_length(value):
@@ -2900,7 +2909,7 @@ def serve(model, host="127.0.0.1", port=8000, model_id="glm-5.2-colibri", api_ke
     # milliseconds rather than loading hundreds of GB and leaking a child.
     n_ctx = detect_ctx_from_model(model, env)
     server = APIServer((host, port), None, model_id, api_key, max_tokens, origins,
-                       max_queue, queue_timeout, kv_slots, n_ctx=n_ctx)
+                       max_queue, queue_timeout, kv_slots, n_ctx=n_ctx, model_dir=model)
     runtime = None
     previous_sigterm = signal.getsignal(signal.SIGTERM)
     try:

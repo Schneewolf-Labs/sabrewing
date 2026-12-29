@@ -119,7 +119,31 @@ size_t q4_cuda_upload_wt_f32(Q4CudaWt *dst, const float *h_f32, int O, int I);
 size_t q4_cuda_upload_wt_f32_as_bf16(Q4CudaWt *dst, const float *h_f32, int O, int I);
 
 int  q4_cuda_state_init(const Q4CudaModel *gm, Q4CudaState *gs, int max_ctx);
+int  q4_cuda_state_reset(const Q4CudaModel *gm, Q4CudaState *gs);
 void q4_cuda_state_free(Q4CudaState *gs);
+
+/* Lightweight GPU-resident rewind checkpoint (~65 MB fixed, O(1) in ctx length).
+ * Snapshots only the mutable recurrent state (linear DeltaNet state/conv, QSA
+ * indexer tail/counters, PLE conv) while full KV & compressed indexer entries
+ * remain append-only in Q4CudaState. Rewinding back to a prefix boundary (e.g.
+ * the last assistant header before <think>) takes ~0.1 ms D2D with zero PCIe
+ * traffic and keeps CUDA Graphs warm. */
+typedef struct {
+    int len;
+    int n_layers;
+    int n_stages;
+    int *d_idx_st[Q4_CUDA_MAX_DEVS];
+    float **d_idx_k_tail;
+    float **d_lin_state;
+    float **d_lin_conv;
+    float **d_ple_conv;
+    int *layer_stage;
+} Q4CudaRewind;
+
+int  q4_cuda_rewind_init(const Q4CudaModel *gm, Q4CudaRewind *rw);
+void q4_cuda_rewind_free(Q4CudaRewind *rw);
+int  q4_cuda_rewind_save(const Q4CudaModel *gm, const Q4CudaState *gs, Q4CudaRewind *rw);
+int  q4_cuda_rewind_restore(const Q4CudaModel *gm, Q4CudaState *gs, const Q4CudaRewind *rw);
 
 /* Snapshot live GPU state [0..gs->len) into host arrays / restore from host arrays
  * (used by host-RAM prefix cache so cached slots pin 0 bytes of VRAM). */

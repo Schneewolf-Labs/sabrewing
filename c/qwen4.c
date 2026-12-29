@@ -157,6 +157,7 @@ typedef struct {
     LinAttnState *ls;                          /* [layer] */
     int64_t **ple_tok_ctx;                     /* [layer], [ngram_size - 1] */
     float **ple_conv_buf;                      /* [layer], [(ple_conv_k-1)*ngram_size][hc_D] */
+    int cap;
     int len;
 #ifdef COLI_CUDA
     Q4CudaState gs;
@@ -1293,6 +1294,7 @@ static void model_load(Model *m, const char *snap) {
 static void state_init(Model *m, State *s, int ctx) {
     memset(s, 0, sizeof(*s));
     Cfg *c = &m->c;
+    s->cap = ctx;
     s->ple_tok_ctx = calloc(c->n_layers, sizeof(int64_t *));
     int ple_ctx_len = c->ngram_size - 1;
     for (int i = 0; i < c->n_layers; i++) {
@@ -1453,9 +1455,41 @@ static void state_snapshot_to_host(Model *m, State *dst, const State *src) {
     }
 }
 
-/* Initialize a live State (GPU or CPU) sized for ctx and restore from a host-RAM snapshot. */
-static void state_restore_from_host(Model *m, State *dst, const State *src_host, int ctx) {
-    state_init(m, dst, ctx);
+/* Reset an already-allocated live State (GPU or CPU) to len=0 without reallocating buffers. */
+static void state_reset_in_place(Model *m, State *s) {
+    Cfg *c = &m->c;
+    int ple_ctx_len = c->ngram_size - 1;
+    int ple_slen = (c->ple_conv_k - 1) * c->ngram_size;
+    for (int i = 0; i < c->n_layers; i++) {
+        if (c->ple_layer[i]) {
+            for (int j = 0; j < ple_ctx_len; j++) s->ple_tok_ctx[i][j] = c->ple_eos_id;
+        }
+    }
+    s->len = 0;
+#ifdef COLI_CUDA
+    if (s->use_gpu) {
+        if (q4_cuda_state_reset(&m->gm, &s->gs) != 0) {
+            fprintf(stderr, "[qwen4] CUDA state reset failed\n"); exit(1);
+        }
+        return;
+    }
+#endif
+    for (int i = 0; i < c->n_layers; i++) {
+        if (c->is_linear[i]) {
+            memset(s->ls[i].state, 0, (size_t)c->lin_vh * c->lin_kd * c->lin_vd * sizeof(float));
+            memset(s->ls[i].conv,  0, (size_t)c->conv_dim * c->conv_k * sizeof(float));
+        } else {
+            s->idx_n_comp[i] = 0;
+            s->idx_tail_len[i] = 0;
+            memset(s->idx_k_tail[i], 0, (size_t)c->idx_ratio * c->idx_hd * sizeof(float));
+        }
+        if (c->ple_layer[i])
+            memset(s->ple_conv_buf[i], 0, (size_t)ple_slen * c->hc_D * sizeof(float));
+    }
+}
+
+/* Restore a host-RAM snapshot into an already-allocated live State (dst->cap >= src_host->len). */
+static void state_restore_into_existing(Model *m, State *dst, const State *src_host) {
     Cfg *c = &m->c;
     int len = src_host->len;
     int ple_slen = (c->ple_conv_k - 1) * c->ngram_size;
@@ -1500,6 +1534,12 @@ static void state_restore_from_host(Model *m, State *dst, const State *src_host,
         if (c->ple_layer[i])
             memcpy(dst->ple_conv_buf[i], src_host->ple_conv_buf[i], (size_t)ple_slen * c->hc_D * sizeof(float));
     }
+}
+
+/* Initialize a live State (GPU or CPU) sized for ctx and restore from a host-RAM snapshot. */
+static void state_restore_from_host(Model *m, State *dst, const State *src_host, int ctx) {
+    state_init(m, dst, ctx);
+    state_restore_into_existing(m, dst, src_host);
 }
 
 /* ---------- helpers ---------- */
@@ -2345,7 +2385,64 @@ typedef struct {
     int enabled;
     int user_pat[8];
     int user_pat_len;
+    int asst_pat[8];
+    int asst_pat_len;
+    /* Persistent live State kept resident between requests so continuation turns do
+     * zero cudaMalloc/cudaFree, zero H2D/D2H, and preserve captured CUDA Graphs. */
+    State live_st;
+    int live_inited;
+    int live_cap;
+    int *live_ids;
+    int live_ids_cap;
+    float *live_lg;
+    int live_len;
+#ifdef COLI_CUDA
+    /* Fixed ~65 MB GPU rewind checkpoint captured at the last assistant header
+     * (before <think>). Lets multi-turn chat rewind past stripped <think> tokens
+     * in ~0.1 ms D2D without touching KV/PCIe or breaking CUDA Graphs. */
+    Q4CudaRewind rw;
+    int rw_inited;
+    int64_t **rw_ple_tok_ctx;
+#endif
+    int rw_len;
+    float *rw_lg;
 } Q4PrefixCache;
+
+#ifdef COLI_CUDA
+static int q4_pc_rw_save(const Model *m, Q4PrefixCache *pc, int len, const float *lg) {
+    if (!pc->rw_inited || !pc->live_st.use_gpu) return -1;
+    if (q4_cuda_rewind_save(&m->gm, &pc->live_st.gs, &pc->rw) != 0) return -1;
+    const Cfg *c = &m->c;
+    int ple_ctx_len = c->ngram_size - 1;
+    if (!pc->rw_ple_tok_ctx) {
+        pc->rw_ple_tok_ctx = calloc(c->n_layers, sizeof(int64_t *));
+        for (int i = 0; i < c->n_layers; i++)
+            if (c->ple_layer[i])
+                pc->rw_ple_tok_ctx[i] = malloc((size_t)ple_ctx_len * sizeof(int64_t));
+    }
+    for (int i = 0; i < c->n_layers; i++)
+        if (c->ple_layer[i])
+            memcpy(pc->rw_ple_tok_ctx[i], pc->live_st.ple_tok_ctx[i],
+                   (size_t)ple_ctx_len * sizeof(int64_t));
+    if (!pc->rw_lg) pc->rw_lg = falloc(c->V);
+    memcpy(pc->rw_lg, lg, (size_t)c->V * sizeof(float));
+    pc->rw_len = len;
+    return 0;
+}
+
+static int q4_pc_rw_restore(const Model *m, Q4PrefixCache *pc) {
+    if (!pc->rw_inited || !pc->live_st.use_gpu || pc->rw_len <= 0) return -1;
+    if (q4_cuda_rewind_restore(&m->gm, &pc->live_st.gs, &pc->rw) != 0) return -1;
+    const Cfg *c = &m->c;
+    int ple_ctx_len = c->ngram_size - 1;
+    for (int i = 0; i < c->n_layers; i++)
+        if (c->ple_layer[i] && pc->rw_ple_tok_ctx && pc->rw_ple_tok_ctx[i])
+            memcpy(pc->live_st.ple_tok_ctx[i], pc->rw_ple_tok_ctx[i],
+                   (size_t)ple_ctx_len * sizeof(int64_t));
+    pc->live_st.len = pc->rw_len;
+    return 0;
+}
+#endif
 
 static void q4_pc_slot_free(Model *m, Q4PCSlot *p) {
     state_free(m, &p->st);
@@ -2379,6 +2476,36 @@ static int q4_pc_match(const Q4PrefixCache *pc, const int *ids, int np) {
     return best;
 }
 
+static int q4_pc_has_exact(const Q4PrefixCache *pc, const int *ids, int len) {
+    for (int k = 0; k < Q4_PC_SLOTS; k++) {
+        if (pc->s[k].len == len && memcmp(pc->s[k].ids, ids, (size_t)len * sizeof(int)) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int q4_pc_alloc_cap(int ctx_need, int ctx_max) {
+    int limit = ctx_max + 8;
+    int cap = ((ctx_need + 16383) / 16384) * 16384;
+    if (cap > limit) cap = limit;
+    if (cap < ctx_need) cap = ctx_need;
+    return cap;
+}
+
+static void q4_pc_set_live_meta(Q4PrefixCache *pc, const Model *m, const int *ids, int len, const float *lg) {
+    if (len > pc->live_ids_cap) {
+        int ncap = len + 4096;
+        int *ni = realloc(pc->live_ids, (size_t)ncap * sizeof(int));
+        if (!ni) { fprintf(stderr, "OOM live_ids\n"); exit(1); }
+        pc->live_ids = ni;
+        pc->live_ids_cap = ncap;
+    }
+    if (!pc->live_lg) pc->live_lg = falloc(m->c.V);
+    memcpy(pc->live_ids, ids, (size_t)len * sizeof(int));
+    memcpy(pc->live_lg, lg, (size_t)m->c.V * sizeof(float));
+    pc->live_len = len;
+}
+
 static void serve_one(Model *m, Tok *T, Q4PrefixCache *pc, SReq *q) {
     Cfg *c = &m->c;
     int cap = q->plen + 16;
@@ -2395,17 +2522,97 @@ static void serve_one(Model *m, Tok *T, Q4PrefixCache *pc, SReq *q) {
     free(ids);
 
     double t0 = now_s();
-    int best = q4_pc_match(pc, hist, np);
-    int reuse = best >= 0 ? pc->s[best].len : 0;
     int ctx_need = np + q->max_tok + 8;
-    State s;
     float *lg = falloc(c->V);
-    if (best >= 0) {
-        state_restore_from_host(m, &s, &pc->s[best].st, ctx_need);
-        if (reuse == np) memcpy(lg, pc->s[best].lg, (size_t)c->V * sizeof(float));
-    } else {
-        state_init(m, &s, ctx_need);
+
+    int live_match = (pc->enabled && pc->live_inited && pc->live_len > 0 && pc->live_len <= np &&
+                      memcmp(pc->live_ids, hist, (size_t)pc->live_len * sizeof(int)) == 0)
+                     ? pc->live_len : 0;
+    int rw_match = 0;
+#ifdef COLI_CUDA
+    if (pc->enabled && pc->live_inited && pc->rw_inited && pc->rw_len > 0 &&
+        pc->rw_len <= np && pc->rw_len <= pc->live_len &&
+        memcmp(pc->live_ids, hist, (size_t)pc->rw_len * sizeof(int)) == 0) {
+        rw_match = pc->rw_len;
     }
+#endif
+    int best_host = q4_pc_match(pc, hist, np);
+    int host_match = best_host >= 0 ? pc->s[best_host].len : 0;
+    int reuse = 0;
+
+    if (live_match > 0 && live_match >= host_match && live_match >= rw_match) {
+        /* Hot path: continue directly on the already-resident live GPU State. */
+        reuse = live_match;
+        if (ctx_need > pc->live_cap) {
+            q4_pc_slot_save(m, &pc->s[Q4_PC_TURN], &pc->live_st, pc->live_ids, pc->live_len, pc->live_lg);
+            state_free(m, &pc->live_st);
+            int alloc_cap = q4_pc_alloc_cap(ctx_need, ctx_max);
+            state_init(m, &pc->live_st, alloc_cap);
+            pc->live_cap = alloc_cap;
+            state_restore_into_existing(m, &pc->live_st, &pc->s[Q4_PC_TURN].st);
+            pc->rw_len = 0;
+        }
+        if (reuse == np) memcpy(lg, pc->live_lg, (size_t)c->V * sizeof(float));
+#ifdef COLI_CUDA
+    } else if (rw_match > 0 && rw_match >= host_match) {
+        /* Hot multi-turn rewind: restore ~65 MB mutable recurrent state in ~0.1 ms D2D,
+         * keeping append-only KV & compressed indexer blocks [0..rw_len) intact in VRAM. */
+        if (q4_pc_rw_restore(m, pc) != 0) {
+            fprintf(stderr, "q4_pc_rw_restore failed\n");
+            exit(1);
+        }
+        reuse = rw_match;
+        if (ctx_need > pc->live_cap) {
+            q4_pc_slot_save(m, &pc->s[Q4_PC_TURN], &pc->live_st, pc->live_ids, pc->rw_len, pc->rw_lg);
+            state_free(m, &pc->live_st);
+            int alloc_cap = q4_pc_alloc_cap(ctx_need, ctx_max);
+            state_init(m, &pc->live_st, alloc_cap);
+            pc->live_cap = alloc_cap;
+            state_restore_into_existing(m, &pc->live_st, &pc->s[Q4_PC_TURN].st);
+            if (q4_pc_rw_save(m, pc, pc->rw_len, pc->rw_lg) != 0) pc->rw_len = 0;
+        }
+        if (reuse == np) memcpy(lg, pc->rw_lg, (size_t)c->V * sizeof(float));
+#endif
+    } else {
+        /* Prefix switch or cold start: lazily snapshot live_st to host RAM before overwriting it.
+         * If a clean pre-<think> rewind checkpoint exists inside live_st, rewind to it first so
+         * the host snapshot matches future turns of this conversation instead of <think> tokens. */
+        if (pc->enabled && pc->live_inited && pc->live_len > 0) {
+            int save_len = pc->live_len;
+            const float *save_lg = pc->live_lg;
+#ifdef COLI_CUDA
+            if (pc->rw_inited && pc->rw_len > 0 && pc->rw_len <= pc->live_len &&
+                q4_pc_rw_restore(m, pc) == 0) {
+                save_len = pc->rw_len;
+                save_lg = pc->rw_lg;
+            }
+#endif
+            if (!q4_pc_has_exact(pc, pc->live_ids, save_len)) {
+                int save_slot;
+                if (best_host == Q4_PC_TURN) save_slot = Q4_PC_PROMPT;
+                else if (best_host == Q4_PC_PROMPT) save_slot = Q4_PC_TURN;
+                else save_slot = (pc->s[Q4_PC_PROMPT].len <= pc->s[Q4_PC_TURN].len) ? Q4_PC_PROMPT : Q4_PC_TURN;
+                q4_pc_slot_save(m, &pc->s[save_slot], &pc->live_st, pc->live_ids, save_len, save_lg);
+            }
+        }
+        pc->rw_len = 0;
+        if (!pc->live_inited || ctx_need > pc->live_cap) {
+            if (pc->live_inited) state_free(m, &pc->live_st);
+            int alloc_cap = q4_pc_alloc_cap(ctx_need, ctx_max);
+            state_init(m, &pc->live_st, alloc_cap);
+            pc->live_inited = 1;
+            pc->live_cap = alloc_cap;
+            if (best_host >= 0) state_restore_into_existing(m, &pc->live_st, &pc->s[best_host].st);
+        } else if (best_host >= 0) {
+            state_restore_into_existing(m, &pc->live_st, &pc->s[best_host].st);
+        } else {
+            state_reset_in_place(m, &pc->live_st);
+        }
+        reuse = host_match;
+        if (best_host >= 0 && reuse == np)
+            memcpy(lg, pc->s[best_host].lg, (size_t)c->V * sizeof(float));
+    }
+    pc->live_len = 0;
 
     int sys_end = 0;
     if (pc->enabled && pc->user_pat_len > 0 && np > pc->user_pat_len) {
@@ -2417,25 +2624,46 @@ static void serve_one(Model *m, Tok *T, Q4PrefixCache *pc, SReq *q) {
             }
         }
     }
+#ifdef COLI_CUDA
+    int asst_end = 0;
+    if (pc->enabled && pc->rw_inited && pc->asst_pat_len > 0 && np >= pc->asst_pat_len) {
+        int pl = pc->asst_pat_len;
+        for (int k = np - pl; k >= 0; k--) {
+            if (memcmp(hist + k, pc->asst_pat, (size_t)pl * sizeof(int)) == 0) {
+                asst_end = k + pl;
+                break;
+            }
+        }
+    }
+#endif
 
     int cancelled = 0, eof = 0;
     if (reuse < np) {
-        int rc = 0;
-        if (pc->enabled && sys_end >= 32 && sys_end < np && reuse < sys_end) {
-            rc = forward_chunked(m, &s, hist + reuse, sys_end - reuse, reuse, lg, q->id);
+        int cur = reuse, rc = 0;
+        if (pc->enabled && sys_end >= 32 && sys_end < np && cur < sys_end) {
+            rc = forward_chunked(m, &pc->live_st, hist + cur, sys_end - cur, cur, lg, q->id);
             if (rc == 0) {
-                q4_pc_slot_save(m, &pc->s[Q4_PC_SYS], &s, hist, sys_end, lg);
-                rc = forward_chunked(m, &s, hist + sys_end, np - sys_end, sys_end, lg, q->id);
+                q4_pc_slot_save(m, &pc->s[Q4_PC_SYS], &pc->live_st, hist, sys_end, lg);
+                cur = sys_end;
             }
-        } else {
-            rc = forward_chunked(m, &s, hist + reuse, np - reuse, reuse, lg, q->id);
+        }
+#ifdef COLI_CUDA
+        if (rc == 0 && pc->enabled && pc->rw_inited && asst_end >= 32 && asst_end <= np && cur < asst_end) {
+            rc = forward_chunked(m, &pc->live_st, hist + cur, asst_end - cur, cur, lg, q->id);
+            if (rc == 0) {
+                q4_pc_rw_save(m, pc, asst_end, lg);
+                cur = asst_end;
+            }
+        }
+#endif
+        if (rc == 0 && cur < np) {
+            rc = forward_chunked(m, &pc->live_st, hist + cur, np - cur, cur, lg, q->id);
         }
         if (rc < 0) eof = 1;
         else if (rc > 0) cancelled = 1;
     }
-    if (eof) { free(hist); free(lg); state_free(m, &s); return; }
-    if (!cancelled && pc->enabled && !(best == Q4_PC_PROMPT && reuse == np))
-        q4_pc_slot_save(m, &pc->s[Q4_PC_PROMPT], &s, hist, np, lg);
+    if (eof) { pc->live_len = 0; pc->rw_len = 0; free(hist); free(lg); return; }
+    int pf_cancelled = cancelled;
 
     double t1 = now_s(), t_pf = t1 - t0;
     char buf[512];
@@ -2448,11 +2676,11 @@ static void serve_one(Model *m, Tok *T, Q4PrefixCache *pc, SReq *q) {
         gen++;
         while (stdin_readable()) {
             int r = serve_read_cmd(q->id);
-            if (r < 0) { free(hist); free(lg); state_free(m, &s); return; }
+            if (r < 0) { pc->live_len = 0; pc->rw_len = 0; free(hist); free(lg); return; }
             if (r > 0) { cancelled = 1; limited = 0; }
         }
         if (i + 1 < q->max_tok && !cancelled) {
-            forward(m, &s, &tk, 1, pos, lg, 0);
+            forward(m, &pc->live_st, &tk, 1, pos, lg, 0);
             pos++;
             hist[hist_len++] = tk;
         }
@@ -2465,10 +2693,15 @@ static void serve_one(Model *m, Tok *T, Q4PrefixCache *pc, SReq *q) {
             q->id, reuse, np, np - reuse, t_pf, gen, t_dec,
             gen > 0 && t_dec > 0 ? gen / t_dec : 0.0, rss_gb());
 
-    if (!cancelled && pc->enabled && hist_len > np)
-        q4_pc_slot_save(m, &pc->s[Q4_PC_TURN], &s, hist, hist_len, lg);
+    if (pc->enabled && !pf_cancelled && hist_len > 0) {
+        q4_pc_set_live_meta(pc, m, hist, hist_len, lg);
+        if (pc->rw_len > hist_len) pc->rw_len = 0;
+    } else {
+        pc->live_len = 0;
+        pc->rw_len = 0;
+    }
 
-    free(hist); free(lg); state_free(m, &s);
+    free(hist); free(lg);
 }
 
 typedef struct { Model *m; Tok *T; Q4PrefixCache *pc; } Q4ServeCtx;
@@ -2486,10 +2719,33 @@ static void serve_loop(Model *m, Tok *T) {
     pc.enabled = !(pce && pce[0] == '0');
     pc.user_pat_len = tok_encode(T, "<|im_start|>user\n", 17, pc.user_pat, 8);
     if (pc.user_pat_len <= 0) pc.user_pat_len = 0;
-    fprintf(stderr, "[qwen4] prefix cache: %s (3 host-RAM slots, user_pat=%d tok)\n",
-            pc.enabled ? "on" : "off", pc.user_pat_len);
+    pc.asst_pat_len = tok_encode(T, "<|im_start|>assistant\n", 22, pc.asst_pat, 8);
+    if (pc.asst_pat_len <= 0) pc.asst_pat_len = 0;
+#ifdef COLI_CUDA
+    if (pc.enabled && m->gm.active && !g_exact && q4_cuda_rewind_init(&m->gm, &pc.rw) == 0)
+        pc.rw_inited = 1;
+#endif
+    fprintf(stderr, "[qwen4] prefix cache: %s (live GPU%s + 3 host-RAM slots, user_pat=%d asst_pat=%d tok)\n",
+            pc.enabled ? "on" : "off",
+#ifdef COLI_CUDA
+            pc.rw_inited ? "+rewind" : "",
+#else
+            "",
+#endif
+            pc.user_pat_len, pc.asst_pat_len);
     Q4ServeCtx sctx = { m, T, &pc };
     moe_serve_loop(&sctx, rss_gb(), q4_serve_req);
+#ifdef COLI_CUDA
+    if (pc.rw_inited) q4_cuda_rewind_free(&pc.rw);
+    if (pc.rw_ple_tok_ctx) {
+        for (int i = 0; i < m->c.n_layers; i++) free(pc.rw_ple_tok_ctx[i]);
+        free(pc.rw_ple_tok_ctx);
+    }
+#endif
+    free(pc.rw_lg);
+    if (pc.live_inited) state_free(m, &pc.live_st);
+    free(pc.live_ids);
+    free(pc.live_lg);
     for (int k = 0; k < Q4_PC_SLOTS; k++) q4_pc_slot_free(m, &pc.s[k]);
 }
 

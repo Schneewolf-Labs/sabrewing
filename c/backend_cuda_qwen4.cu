@@ -2983,6 +2983,233 @@ __global__ void q4_attn_sdpa_sparse_kernel(float * __restrict__ ao,
     }
 }
 
+/* GQA-grouped tiled sparse prefill SDPA + fused sigmoid gate:
+ * Grid = (nkv, S), Block = 256 (8 warps = 1 warp/query head), BKV = 4 (8 KB smem for hd=256).
+ * Reads each selected KV row ONCE across all GQA query heads (8x less KV traffic for grp=8). */
+__global__ void q4_attn_sdpa_sparse_gqa_kernel(float * __restrict__ ao,
+                                               const float * __restrict__ q_prep,
+                                               const float * __restrict__ qp,
+                                               const float * __restrict__ K_cache,
+                                               const float * __restrict__ V_cache,
+                                               const int * __restrict__ sel_toks,
+                                               const int * __restrict__ sel_cnt,
+                                               int S, int H, int nkv, int hd, float scale, int max_sel) {
+    int kh = blockIdx.x, t = blockIdx.y;
+    int n_sel = sel_cnt[t];
+    const int *stoks = sel_toks + (size_t)t * max_sel;
+    int grp = H / nkv, kvw = nkv * hd, qw = H * hd * 2;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int n4 = hd >> 2;
+    const float *Kb = K_cache + (size_t)kh * hd;
+    const float *Vb = V_cache + (size_t)kh * hd;
+
+    extern __shared__ float sm[];
+    float *sk = sm;
+    float *sv = sm + 4 * hd;
+
+    int active = (wid < grp);
+    int h = kh * grp + wid;
+    float qr[8], acc[8];
+    const float *qh = active ? (q_prep + ((size_t)t * H + h) * hd) : nullptr;
+    #pragma unroll
+    for (int u = 0; u < 8; u++) {
+        int d = lane + u * 32;
+        qr[u] = (active && d < hd) ? qh[d] : 0.f;
+        acc[u] = 0.f;
+    }
+    float m = -1e30f, l = 0.f;
+
+    for (int base = 0; base < n_sel; base += 4) {
+        int cnt = n_sel - base;
+        if (cnt > 4) cnt = 4;
+        if (hd == 256) {
+            int r = tid >> 6;
+            int c4 = tid & 63;
+            if (r < cnt) {
+                int p = stoks[base + r];
+                reinterpret_cast<float4 *>(sk + r * 256)[c4] = reinterpret_cast<const float4 *>(Kb + (size_t)p * kvw)[c4];
+                reinterpret_cast<float4 *>(sv + r * 256)[c4] = reinterpret_cast<const float4 *>(Vb + (size_t)p * kvw)[c4];
+            }
+        } else {
+            for (int idx = tid; idx < cnt * n4; idx += blockDim.x) {
+                int r = idx / n4, c4 = idx - r * n4;
+                int p = stoks[base + r];
+                reinterpret_cast<float4 *>(sk + r * hd)[c4] = reinterpret_cast<const float4 *>(Kb + (size_t)p * kvw)[c4];
+                reinterpret_cast<float4 *>(sv + r * hd)[c4] = reinterpret_cast<const float4 *>(Vb + (size_t)p * kvw)[c4];
+            }
+        }
+        __syncthreads();
+        if (active) {
+            for (int r = 0; r < cnt; r++) {
+                const float *kr = sk + r * hd;
+                const float *vr = sv + r * hd;
+                float dot = 0.f;
+                if (hd == 256) {
+                    #pragma unroll
+                    for (int u = 0; u < 8; u++) dot += qr[u] * kr[lane + u * 32];
+                } else {
+                    #pragma unroll
+                    for (int u = 0; u < 8; u++) { int d = lane + u * 32; if (d < hd) dot += qr[u] * kr[d]; }
+                }
+                dot = __shfl_sync(0xffffffffu, warp_sum(dot), 0) * scale;
+                float mn = fmaxf(m, dot);
+                float al = (m > -1e29f) ? expf(m - mn) : 0.f;
+                float bt = expf(dot - mn);
+                l = l * al + bt;
+                m = mn;
+                if (hd == 256) {
+                    #pragma unroll
+                    for (int u = 0; u < 8; u++) acc[u] = acc[u] * al + bt * vr[lane + u * 32];
+                } else {
+                    #pragma unroll
+                    for (int u = 0; u < 8; u++) { int d = lane + u * 32; if (d < hd) acc[u] = acc[u] * al + bt * vr[d]; }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (active) {
+        float inv = (l > 0.f) ? (1.f / l) : 0.f;
+        const float *gate = qp + (size_t)t * qw + (size_t)h * hd * 2 + hd;
+        float *out = ao + ((size_t)t * H + h) * hd;
+        #pragma unroll
+        for (int u = 0; u < 8; u++) {
+            int d = lane + u * 32;
+            if (d < hd) out[d] = (acc[u] * inv) * q4_sig(gate[d]);
+        }
+    }
+}
+
+/* Split-K GQA-grouped tiled sparse prefill SDPA for small S (2..48) to saturate all SMs.
+ * Grid = (nkv, S, SPLIT), Block = 256 (8 warps = 1 warp/query head), BKV = 4. */
+__global__ void q4_attn_sdpa_sparse_gqa_splitk_kernel(float * __restrict__ part_buf,
+                                                      const float * __restrict__ q_prep,
+                                                      const float * __restrict__ K_cache,
+                                                      const float * __restrict__ V_cache,
+                                                      const int * __restrict__ sel_toks,
+                                                      const int * __restrict__ sel_cnt,
+                                                      int S, int H, int nkv, int hd, int SPLIT,
+                                                      float scale, int max_sel) {
+    int kh = blockIdx.x, t = blockIdx.y, sp = blockIdx.z;
+    int n_sel = sel_cnt[t];
+    const int *stoks = sel_toks + (size_t)t * max_sel;
+    int chunk = (n_sel + SPLIT - 1) / SPLIT;
+    int beg = sp * chunk;
+    int end = beg + chunk;
+    if (end > n_sel) end = n_sel;
+
+    int grp = H / nkv, kvw = nkv * hd;
+    int tid = threadIdx.x, wid = tid >> 5, lane = tid & 31;
+    int n4 = hd >> 2;
+    const float *Kb = K_cache + (size_t)kh * hd;
+    const float *Vb = V_cache + (size_t)kh * hd;
+
+    extern __shared__ float sm[];
+    float *sk = sm;
+    float *sv = sm + 4 * hd;
+
+    int active = (wid < grp);
+    int h = kh * grp + wid;
+    float qr[8], acc[8];
+    const float *qh = active ? (q_prep + ((size_t)t * H + h) * hd) : nullptr;
+    #pragma unroll
+    for (int u = 0; u < 8; u++) {
+        int d = lane + u * 32;
+        qr[u] = (active && d < hd) ? qh[d] : 0.f;
+        acc[u] = 0.f;
+    }
+    float m = -1e30f, l = 0.f;
+
+    for (int base = beg; base < end; base += 4) {
+        int cnt = end - base;
+        if (cnt > 4) cnt = 4;
+        if (hd == 256) {
+            int r = tid >> 6;
+            int c4 = tid & 63;
+            if (r < cnt) {
+                int p = stoks[base + r];
+                reinterpret_cast<float4 *>(sk + r * 256)[c4] = reinterpret_cast<const float4 *>(Kb + (size_t)p * kvw)[c4];
+                reinterpret_cast<float4 *>(sv + r * 256)[c4] = reinterpret_cast<const float4 *>(Vb + (size_t)p * kvw)[c4];
+            }
+        } else {
+            for (int idx = tid; idx < cnt * n4; idx += blockDim.x) {
+                int r = idx / n4, c4 = idx - r * n4;
+                int p = stoks[base + r];
+                reinterpret_cast<float4 *>(sk + r * hd)[c4] = reinterpret_cast<const float4 *>(Kb + (size_t)p * kvw)[c4];
+                reinterpret_cast<float4 *>(sv + r * hd)[c4] = reinterpret_cast<const float4 *>(Vb + (size_t)p * kvw)[c4];
+            }
+        }
+        __syncthreads();
+        if (active) {
+            for (int r = 0; r < cnt; r++) {
+                const float *kr = sk + r * hd;
+                const float *vr = sv + r * hd;
+                float dot = 0.f;
+                if (hd == 256) {
+                    #pragma unroll
+                    for (int u = 0; u < 8; u++) dot += qr[u] * kr[lane + u * 32];
+                } else {
+                    #pragma unroll
+                    for (int u = 0; u < 8; u++) { int d = lane + u * 32; if (d < hd) dot += qr[u] * kr[d]; }
+                }
+                dot = __shfl_sync(0xffffffffu, warp_sum(dot), 0) * scale;
+                float mn = fmaxf(m, dot);
+                float al = (m > -1e29f) ? expf(m - mn) : 0.f;
+                float bt = expf(dot - mn);
+                l = l * al + bt;
+                m = mn;
+                if (hd == 256) {
+                    #pragma unroll
+                    for (int u = 0; u < 8; u++) acc[u] = acc[u] * al + bt * vr[lane + u * 32];
+                } else {
+                    #pragma unroll
+                    for (int u = 0; u < 8; u++) { int d = lane + u * 32; if (d < hd) acc[u] = acc[u] * al + bt * vr[d]; }
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (active) {
+        size_t stride = (size_t)(hd + 2);
+        float *dst = part_buf + ((((size_t)t * H + h) * SPLIT) + sp) * stride;
+        if (!lane) { dst[0] = m; dst[1] = l; }
+        #pragma unroll
+        for (int u = 0; u < 8; u++) {
+            int d = lane + u * 32;
+            if (d < hd) dst[2 + d] = acc[u];
+        }
+    }
+}
+
+__global__ void q4_attn_sdpa_sparse_reduce_kernel(float * __restrict__ ao,
+                                                  const float * __restrict__ part_buf,
+                                                  const float * __restrict__ qp,
+                                                  int H, int hd, int SPLIT) {
+    int h = blockIdx.x, t = blockIdx.y;
+    int d = threadIdx.x;
+    if (d >= hd) return;
+    int qw = H * hd * 2;
+    size_t stride = (size_t)(hd + 2);
+    const float *base = part_buf + ((size_t)t * H + h) * SPLIT * stride;
+    float gm = -1e30f;
+    for (int sp = 0; sp < SPLIT; sp++) {
+        float l = base[(size_t)sp * stride + 1];
+        if (l > 0.f) gm = fmaxf(gm, base[(size_t)sp * stride + 0]);
+    }
+    float sum_l = 0.f, sum_v = 0.f;
+    for (int sp = 0; sp < SPLIT; sp++) {
+        float l = base[(size_t)sp * stride + 1];
+        if (l > 0.f) {
+            float c = expf(base[(size_t)sp * stride + 0] - gm);
+            sum_l += l * c;
+            sum_v += base[(size_t)sp * stride + 2 + d] * c;
+        }
+    }
+    const float *gate = qp + (size_t)t * qw + (size_t)h * hd * 2 + hd;
+    float v = (sum_l > 0.f) ? (sum_v / sum_l) : 0.f;
+    ao[((size_t)t * H + h) * hd + d] = v * q4_sig(gate[d]);
+}
+
 /* ---------------- MoE routing & expert kernels ---------------- */
 /* Warp-parallel softmax + top-K router (256 threads/token, zero serial E-loops) */
 __global__ void q4_route_topk_kernel(const float * __restrict__ logits,
@@ -3610,6 +3837,44 @@ extern "C" int q4_cuda_state_init(const Q4CudaModel *gm, Q4CudaState *gs, int ma
     return 0;
 }
 
+extern "C" int q4_cuda_state_reset(const Q4CudaModel *gm, Q4CudaState *gs) {
+    if (!g_ok || !gm || !gs) return -1;
+    const Q4CudaCfg *c = &gm->c;
+    int ple_slen = (c->ple_conv_k - 1) * c->ngram_size;
+    int n_stages = gm->n_stages > 0 ? gm->n_stages : 1;
+
+    for (int s = 0; s < n_stages; s++) {
+        select_stage(s);
+        if (cudaMemsetAsync(gs->d_pos[s], 0, sizeof(int), g_st) != cudaSuccess ||
+            cudaMemsetAsync(gs->d_idx_st[s], 0, (size_t)c->n_layers * 2 * sizeof(int), g_st) != cudaSuccess)
+            return -1;
+        for (int i = gm->stage_beg[s]; i < gm->stage_end[s]; i++) {
+            if (c->is_linear[i]) {
+                size_t sn = (size_t)c->lin_vh * c->lin_kd * c->lin_vd * sizeof(float);
+                size_t cn = (size_t)c->conv_dim * c->conv_k * sizeof(float);
+                if (cudaMemsetAsync(gs->d_lin_state[i], 0, sn, g_st) != cudaSuccess ||
+                    cudaMemsetAsync(gs->d_lin_conv[i], 0, cn, g_st) != cudaSuccess)
+                    return -1;
+            } else {
+                gs->idx_n_comp[i] = 0;
+                gs->idx_tail_len[i] = 0;
+                size_t gtn = (size_t)c->idx_ratio * c->idx_hd * sizeof(float);
+                if (cudaMemsetAsync(gs->d_idx_k_tail[i], 0, gtn, g_st) != cudaSuccess)
+                    return -1;
+            }
+            if (c->has_ple[i]) {
+                size_t pn = (size_t)ple_slen * c->hc_D * sizeof(float);
+                if (cudaMemsetAsync(gs->d_ple_conv[i], 0, pn, g_st) != cudaSuccess)
+                    return -1;
+            }
+        }
+        if (cudaStreamSynchronize(g_st) != cudaSuccess) return -1;
+    }
+    gs->len = 0;
+    select_stage(0);
+    return 0;
+}
+
 extern "C" void q4_cuda_state_free(Q4CudaState *gs) {
     if (gs == g_dec_gs) invalidate_dec_graph();
     for (int s = 0; s < gs->n_stages && s < Q4_CUDA_MAX_DEVS; s++) {
@@ -3634,6 +3899,140 @@ extern "C" void q4_cuda_state_free(Q4CudaState *gs) {
     free(gs->layer_stage);
     memset(gs, 0, sizeof(*gs));
     if (g_ok) select_stage(0);
+}
+
+extern "C" int q4_cuda_rewind_init(const Q4CudaModel *gm, Q4CudaRewind *rw) {
+    memset(rw, 0, sizeof(*rw));
+    if (!g_ok || !gm) return -1;
+    const Q4CudaCfg *c = &gm->c;
+    int n_stages = gm->n_stages > 0 ? gm->n_stages : 1;
+    rw->n_layers = c->n_layers;
+    rw->n_stages = n_stages;
+    rw->d_idx_k_tail = (float **)calloc(c->n_layers, sizeof(float *));
+    rw->d_lin_state = (float **)calloc(c->n_layers, sizeof(float *));
+    rw->d_lin_conv = (float **)calloc(c->n_layers, sizeof(float *));
+    rw->d_ple_conv = (float **)calloc(c->n_layers, sizeof(float *));
+    rw->layer_stage = (int *)calloc(c->n_layers, sizeof(int));
+    if (!rw->d_idx_k_tail || !rw->d_lin_state || !rw->d_lin_conv ||
+        !rw->d_ple_conv || !rw->layer_stage) {
+        q4_cuda_rewind_free(rw);
+        return -1;
+    }
+    int ple_slen = (c->ple_conv_k - 1) * c->ngram_size;
+    for (int s = 0; s < n_stages; s++) {
+        select_stage(s);
+        if (cudaMalloc(&rw->d_idx_st[s], (size_t)c->n_layers * 2 * sizeof(int)) != cudaSuccess) {
+            q4_cuda_rewind_free(rw);
+            return -1;
+        }
+        for (int i = gm->stage_beg[s]; i < gm->stage_end[s]; i++) {
+            rw->layer_stage[i] = s;
+            if (c->is_linear[i]) {
+                size_t sn = (size_t)c->lin_vh * c->lin_kd * c->lin_vd * sizeof(float);
+                size_t cn = (size_t)c->conv_dim * c->conv_k * sizeof(float);
+                if (cudaMalloc(&rw->d_lin_state[i], sn) != cudaSuccess ||
+                    cudaMalloc(&rw->d_lin_conv[i], cn) != cudaSuccess) {
+                    q4_cuda_rewind_free(rw);
+                    return -1;
+                }
+            } else {
+                size_t gtn = (size_t)c->idx_ratio * c->idx_hd * sizeof(float);
+                if (cudaMalloc(&rw->d_idx_k_tail[i], gtn) != cudaSuccess) {
+                    q4_cuda_rewind_free(rw);
+                    return -1;
+                }
+            }
+            if (c->has_ple[i]) {
+                size_t pn = (size_t)ple_slen * c->hc_D * sizeof(float);
+                if (cudaMalloc(&rw->d_ple_conv[i], pn) != cudaSuccess) {
+                    q4_cuda_rewind_free(rw);
+                    return -1;
+                }
+            }
+        }
+    }
+    select_stage(0);
+    return 0;
+}
+
+extern "C" void q4_cuda_rewind_free(Q4CudaRewind *rw) {
+    if (!rw) return;
+    for (int s = 0; s < rw->n_stages && s < Q4_CUDA_MAX_DEVS; s++) {
+        select_stage(s);
+        if (rw->d_idx_st[s]) cudaFree(rw->d_idx_st[s]);
+    }
+    for (int i = 0; i < rw->n_layers; i++) {
+        if (rw->layer_stage) select_stage(rw->layer_stage[i]);
+        if (rw->d_idx_k_tail && rw->d_idx_k_tail[i]) cudaFree(rw->d_idx_k_tail[i]);
+        if (rw->d_lin_state && rw->d_lin_state[i]) cudaFree(rw->d_lin_state[i]);
+        if (rw->d_lin_conv && rw->d_lin_conv[i]) cudaFree(rw->d_lin_conv[i]);
+        if (rw->d_ple_conv && rw->d_ple_conv[i]) cudaFree(rw->d_ple_conv[i]);
+    }
+    free(rw->d_idx_k_tail);
+    free(rw->d_lin_state); free(rw->d_lin_conv); free(rw->d_ple_conv);
+    free(rw->layer_stage);
+    memset(rw, 0, sizeof(*rw));
+    if (g_ok) select_stage(0);
+}
+
+static int q4_cuda_rewind_copy(const Q4CudaModel *gm, const Q4CudaState *gs, Q4CudaRewind *rw, int to_rw) {
+    if (!g_ok || !gm || !gs || !rw) return -1;
+    const Q4CudaCfg *c = &gm->c;
+    int ple_slen = (c->ple_conv_k - 1) * c->ngram_size;
+    int n_stages = gm->n_stages > 0 ? gm->n_stages : 1;
+    for (int s = 0; s < n_stages; s++) {
+        select_stage(s);
+        size_t idx_bytes = (size_t)c->n_layers * 2 * sizeof(int);
+        void *dst_st = to_rw ? (void *)rw->d_idx_st[s] : (void *)gs->d_idx_st[s];
+        const void *src_st = to_rw ? (const void *)gs->d_idx_st[s] : (const void *)rw->d_idx_st[s];
+        if (cudaMemcpyAsync(dst_st, src_st, idx_bytes, cudaMemcpyDeviceToDevice, g_st) != cudaSuccess)
+            return -1;
+        for (int i = gm->stage_beg[s]; i < gm->stage_end[s]; i++) {
+            if (c->is_linear[i]) {
+                size_t sn = (size_t)c->lin_vh * c->lin_kd * c->lin_vd * sizeof(float);
+                size_t cn = (size_t)c->conv_dim * c->conv_k * sizeof(float);
+                if (to_rw) {
+                    if (cudaMemcpyAsync(rw->d_lin_state[i], gs->d_lin_state[i], sn, cudaMemcpyDeviceToDevice, g_st) != cudaSuccess ||
+                        cudaMemcpyAsync(rw->d_lin_conv[i], gs->d_lin_conv[i], cn, cudaMemcpyDeviceToDevice, g_st) != cudaSuccess)
+                        return -1;
+                } else {
+                    if (cudaMemcpyAsync(gs->d_lin_state[i], rw->d_lin_state[i], sn, cudaMemcpyDeviceToDevice, g_st) != cudaSuccess ||
+                        cudaMemcpyAsync(gs->d_lin_conv[i], rw->d_lin_conv[i], cn, cudaMemcpyDeviceToDevice, g_st) != cudaSuccess)
+                        return -1;
+                }
+            } else {
+                size_t gtn = (size_t)c->idx_ratio * c->idx_hd * sizeof(float);
+                void *dt = to_rw ? (void *)rw->d_idx_k_tail[i] : (void *)gs->d_idx_k_tail[i];
+                const void *st_p = to_rw ? (const void *)gs->d_idx_k_tail[i] : (const void *)rw->d_idx_k_tail[i];
+                if (cudaMemcpyAsync(dt, st_p, gtn, cudaMemcpyDeviceToDevice, g_st) != cudaSuccess)
+                    return -1;
+            }
+            if (c->has_ple[i]) {
+                size_t pn = (size_t)ple_slen * c->hc_D * sizeof(float);
+                void *dp = to_rw ? (void *)rw->d_ple_conv[i] : (void *)gs->d_ple_conv[i];
+                const void *sp = to_rw ? (const void *)gs->d_ple_conv[i] : (const void *)rw->d_ple_conv[i];
+                if (cudaMemcpyAsync(dp, sp, pn, cudaMemcpyDeviceToDevice, g_st) != cudaSuccess)
+                    return -1;
+            }
+        }
+        if (cudaStreamSynchronize(g_st) != cudaSuccess) return -1;
+    }
+    select_stage(0);
+    return 0;
+}
+
+extern "C" int q4_cuda_rewind_save(const Q4CudaModel *gm, const Q4CudaState *gs, Q4CudaRewind *rw) {
+    if (!gm || !gs || !rw) return -1;
+    if (q4_cuda_rewind_copy(gm, gs, rw, 1) != 0) return -1;
+    rw->len = gs->len;
+    return 0;
+}
+
+extern "C" int q4_cuda_rewind_restore(const Q4CudaModel *gm, Q4CudaState *gs, const Q4CudaRewind *rw) {
+    if (!gm || !gs || !rw || rw->len < 0 || rw->len > gs->len || rw->len > gs->cap) return -1;
+    if (q4_cuda_rewind_copy(gm, gs, (Q4CudaRewind *)rw, 0) != 0) return -1;
+    gs->len = rw->len;
+    return 0;
 }
 
 extern "C" int q4_cuda_state_download(const Q4CudaModel *gm, const Q4CudaState *gs,
@@ -3815,6 +4214,13 @@ static void launch_hc(const Q4CudaCfg *c, const Q4CudaHC *h, const float *hyper,
         size_t mix_n = (D & 3) == 0 ? (size_t)S * (D >> 2) : (size_t)S * D;
         q4_hc_mix_kernel<<<(mix_n + 255) / 256, 256, 0, g_st>>>(mixed, g_ws.up, g_ws.hn, S, hc, D);
     }
+}
+
+static inline int q4_sparse_prefill_split(int S) {
+    if (S <= 8) return 16;
+    if (S <= 24) return 8;
+    if (S <= 48) return 4;
+    return 1;
 }
 
 static void enqueue_forward_stage(const Q4CudaModel *gm, Q4CudaState *gs, int stage,
@@ -4016,6 +4422,20 @@ static void enqueue_forward_stage(const Q4CudaModel *gm, Q4CudaState *gs, int st
                         g_ws.a4, q_prep, gs->d_K[li], gs->d_V[li], pos0, d_pos, g_ws.sel_toks, g_ws.sel_cnt,
                         H, nkv, hd, SPLIT, scale);
                     q4_attn_sdpa_s1_reduce_kernel<<<H, hd, 0, g_st>>>(ao, g_ws.a4, qp, H, hd, SPLIT);
+                } else if (S > 1 && (hd & 3) == 0 && hd <= 256 && (H / nkv) <= 8) {
+                    int sp_split = q4_sparse_prefill_split(S);
+                    size_t gqa_sm = (size_t)(8 * hd) * sizeof(float);
+                    if (sp_split > 1) {
+                        q4_attn_sdpa_sparse_gqa_splitk_kernel<<<dim3(nkv, S, sp_split), 256, gqa_sm, g_st>>>(
+                            g_ws.a4, q_prep, gs->d_K[li], gs->d_V[li], g_ws.sel_toks, g_ws.sel_cnt,
+                            S, H, nkv, hd, sp_split, scale, max_sel);
+                        q4_attn_sdpa_sparse_reduce_kernel<<<dim3(H, S), hd, 0, g_st>>>(
+                            ao, g_ws.a4, qp, H, hd, sp_split);
+                    } else {
+                        q4_attn_sdpa_sparse_gqa_kernel<<<dim3(nkv, S), 256, gqa_sm, g_st>>>(
+                            ao, q_prep, qp, gs->d_K[li], gs->d_V[li], g_ws.sel_toks, g_ws.sel_cnt,
+                            S, H, nkv, hd, scale, max_sel);
+                    }
                 } else {
                     q4_attn_sdpa_sparse_kernel<<<dim3(H, S), 128, sm_bytes, g_st>>>(
                         ao, q_prep, qp, gs->d_K[li], gs->d_V[li], g_ws.sel_toks, g_ws.sel_cnt,
@@ -4193,6 +4613,13 @@ extern "C" int q4_cuda_forward(const Q4CudaModel *gm, Q4CudaState *gs,
     size_t a4_need = (size_t)T * (c->moe_I * 2 > D ? c->moe_I * 2 : D) * 4;
     size_t sdpa_part_need = (size_t)c->n_heads * 32 * (c->head_dim + 2) * 4;
     if (sdpa_part_need > a4_need) a4_need = sdpa_part_need;
+    if (is_sparse && S > 1) {
+        int sp_split = q4_sparse_prefill_split(S);
+        if (sp_split > 1) {
+            size_t sp_need = (size_t)S * c->n_heads * sp_split * (c->head_dim + 2) * 4;
+            if (sp_need > a4_need) a4_need = sp_need;
+        }
+    }
     int caps_changed = 0;
     for (int s = 0; s < n_stages; s++) {
         select_stage(s);
