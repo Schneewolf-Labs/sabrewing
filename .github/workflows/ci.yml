@@ -22,7 +22,7 @@ jobs:
       # ARCH=x86-64-v3: portable AVX2 baseline — hosted runners vary, and
       # `native` would make the build depend on whichever CPU we drew.
       - name: Build every engine
-        run: make -C c glm inkling inkling2 olmoe laguna qwen35 deepseek glm53 ARCH=x86-64-v3
+        run: make -C c glm inkling inkling2 olmoe laguna qwen35 qwen4 deepseek glm53 ARCH=x86-64-v3
       - name: C test suite
         run: make -C c test-c ARCH=x86-64-v3
       # Dependency-free (no torch, no weights): a pure-Python V4 reference the
@@ -36,7 +36,7 @@ jobs:
         run: make -C c kernel-check ARCH=native
 
   cuda-syntax:
-    name: CUDA syntax check (glm + inkling + laguna + inkling2 backends)
+    name: CUDA syntax check (glm + inkling + laguna + inkling2 + qwen4 backends)
     # Pinned to 24.04: ubuntu-latest moved to 26.04 (resolute), where NVIDIA's
     # network repo does not publish cuda-nvcc-12-6.
     runs-on: ubuntu-24.04
@@ -60,6 +60,7 @@ jobs:
           nvcc -O2 -std=c++17 -arch=sm_80 -c backend_cuda_ink.cu    -o /dev/null -Xcompiler=-Wall,-Wextra
           nvcc -O2 -std=c++17 -arch=sm_80 -c backend_cuda_laguna.cu -o /dev/null -Xcompiler=-Wall,-Wextra
           nvcc -O2 -std=c++17 -arch=sm_80 -c backend_cuda_ink2.cu   -o /dev/null -Xcompiler=-Wall,-Wextra
+          nvcc -O2 -std=c++17 -arch=sm_80 -c backend_cuda_qwen4.cu  -o /dev/null -Xcompiler=-Wall,-Wextra
 
   python:
     name: Python tests

@@ -1928,7 +1928,7 @@ class APIHandler(BaseHTTPRequestHandler):
     timeout = 30   # per socket operation; renewed by every byte, so READ_DEADLINE is the
                    # cumulative bound that actually stops a slowloris request read
     READ_DEADLINE = 30
-    server_version = "colibri"
+    server_version = "sabrewing"
     _committed = False    # status line already on the wire (reset per request)
     _body_read = False    # request body fully consumed, nothing left to drain
 
