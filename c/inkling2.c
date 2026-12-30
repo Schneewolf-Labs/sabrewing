@@ -3562,15 +3562,95 @@ static int run_oracle(const Model *m, const char *ref_path) {
 }
 
 /* ---------- generation & serve ---------- */
-/* Chunked prefill: keeps every chunk <= 768 (within moe_y's <= 1024 parallel-expert
- * AVX-512 vdpbf16ps path and bounded O(512) scratch RAM), skips intermediate lm_head
- * work, and polls CANCEL between chunks when cancel_id != NULL. Returns 1 if cancelled. */
+/* Chunked prefill: on CPU keeps chunks <= 768 (within moe_y's <= 1024 parallel-expert
+ * AVX-512 path and bounded scratch RAM); on CUDA uses larger chunks (up to 2048 when
+ * free VRAM allows) so grouped MoE amortizes expert weight loads across 4x more tokens,
+ * while still polling CANCEL between chunks when cancel_id != NULL. Returns 1 if cancelled. */
 #define INK2_PF_CHUNK 512
+static int ink2_prefill_chunk(const Model *m, int cpu_default) {
+    const char *env = getenv("INK2_PREFILL_CHUNK");
+    if (env && *env) {
+        int v = atoi(env);
+        return v > 0 ? v : 1;
+    }
+#ifdef COLI_CUDA
+    if (m->gm.active && !g_exact) {
+        size_t free_b = ink2_cuda_free_bytes();
+        if (free_b >= (size_t)4ULL * 1024 * 1024 * 1024) return 2048;
+        if (free_b >= (size_t)2ULL * 1024 * 1024 * 1024) return 1024;
+        return 512;
+    }
+#else
+    (void)m;
+#endif
+    return cpu_default;
+}
+
+static void forward_s1_sample(const Model *m, State *s, int tok_id, int pos0,
+                              float temp, float top_p, float *lg,
+                              int *out_tok, int *gpu_logits_dirty) {
+    const Cfg *c = &m->c;
+    const int V = c->unpad_vocab;
+#ifdef COLI_CUDA
+    static int gpu_smp_mode = -1;
+    if (gpu_smp_mode < 0) {
+        const char *e = getenv("INK2_NO_GPU_SAMPLE");
+        gpu_smp_mode = (e && e[0] && e[0] != '0') ? 0 : 1;
+    }
+    if (m->gm.active && !g_exact && s->gs.l && gpu_smp_mode) {
+        const int D = c->D, L = c->n_layers;
+        if (tok_id < 0 || tok_id >= c->vocab) {
+            fprintf(stderr, "token id %d out of range [0, %d)\n", tok_id, c->vocab);
+            exit(1);
+        }
+        state_reserve(m, s, pos0 + 1);
+        float x_stk[4096], erow_stk[4096];
+        float *x = D <= 4096 ? x_stk : falloc(D);
+        float *erow = D <= 4096 ? erow_stk : falloc(D);
+        const float *e = wt_row(m->embed, (int64_t)tok_id * D, erow, D);
+        if (m->embed_norm) rmsnorm_row(x, e, m->embed_norm, D, c->eps);
+        else memcpy(x, e, (size_t)D * sizeof(float));
+
+        Ink2CpuMoeCtx cb = { m };
+        Ink2CudaProf cprof;
+        memset(&cprof, 0, sizeof(cprof));
+        uint64_t rng_saved = g_rng;
+        double r_draw = temp > 0.f ? rng_next() : 0.0;
+        int rc = ink2_cuda_forward_sample(&m->gm, &s->gs, x, pos0,
+                                          temp, top_p, r_draw, g_f32_act,
+                                          m->gm.n_exp_gpu < L ? ink2_cpu_moe_cb : NULL,
+                                          &cb, g_prof ? &cprof : NULL,
+                                          out_tok, lg);
+        if (D > 4096) { free(x); free(erow); }
+        if (rc < 0) { fprintf(stderr, "[inkling2] CUDA forward_sample failed\n"); exit(1); }
+        if (pos0 + 1 > s->len) s->len = pos0 + 1;
+        if (g_prof) {
+            g_t_res += cprof.res; g_t_lgate += cprof.lgate; g_t_aproj += cprof.aproj;
+            g_t_sdpa += cprof.sdpa; g_t_conv += cprof.conv; g_t_moer += cprof.moer;
+            g_t_moee += cprof.moee; g_t_head += cprof.head;
+        }
+        if (rc == 0) {
+            *gpu_logits_dirty = 1;
+            return;
+        }
+        g_rng = rng_saved;
+        *out_tok = temp > 0.f ? sample_logits(lg, V, temp, top_p) : moe_argmax(lg, V);
+        *gpu_logits_dirty = 0;
+        return;
+    }
+#endif
+    forward(m, s, &tok_id, 1, pos0, lg, 0);
+    *out_tok = temp > 0.f ? sample_logits(lg, V, temp, top_p) : moe_argmax(lg, V);
+    *gpu_logits_dirty = 0;
+}
+
 static int forward_chunked(const Model *m, State *s, const int *ids, int S, int pos0,
                            float *logits, const char *cancel_id) {
+    int pchunk = ink2_prefill_chunk(m, INK2_PF_CHUNK);
+    int tail_pad = pchunk > 512 ? 256 : pchunk / 2;
     for (int off = 0; off < S; ) {
         int rem = S - off;
-        int ch = rem <= INK2_PF_CHUNK + INK2_PF_CHUNK / 2 ? rem : INK2_PF_CHUNK;
+        int ch = rem <= pchunk + tail_pad ? rem : pchunk;
         int last = (off + ch == S);
         forward(m, s, ids + off, ch, pos0 + off, last ? logits : NULL, 0);
         off += ch;
@@ -3598,16 +3678,21 @@ static void generate(const Model *m, Tok *T, const char *text, int n_gen, float 
     fprintf(stderr, "[inkling2] prefill %d tok in %.2fs (%.1f tok/s)\n", np, pre, pre > 0 ? np / pre : 0.0);
     if (g_prof) { prof_print("prefill"); prof_reset(); }
     double td = now_s();
-    int ngen = 0;
+    int ngen = 0, have_next = 0, next_tk = 0, gpu_lg_dirty = 0;
     for (int i = 0; i < n_gen; i++) {
-        int tk = temp > 0 ? sample_logits(lg, V, temp, top_p) : moe_argmax(lg, V);
+        int tk = have_next ? next_tk : (temp > 0 ? sample_logits(lg, V, temp, top_p) : moe_argmax(lg, V));
+        have_next = 0;
         if (moe_is_eos(c->eos, c->n_eos, tk)) break;
         char buf[512];
         int bl = tok_decode(T, &tk, 1, buf, sizeof(buf) - 1);
         if (bl > 0) { fwrite(buf, 1, (size_t)bl, stdout); fflush(stdout); }
         ngen++;
-        if (i + 1 < n_gen) forward(m, &s, &tk, 1, np + i, lg, 0);
+        if (i + 1 < n_gen) {
+            forward_s1_sample(m, &s, tk, np + i, temp, top_p, lg, &next_tk, &gpu_lg_dirty);
+            have_next = 1;
+        }
     }
+    (void)gpu_lg_dirty;
     double dec = now_s() - td;
     printf("\n");
     fprintf(stderr, "[inkling2] %d tok in %.2fs (%.2f tok/s), rss %.1f GB\n",
@@ -3616,22 +3701,90 @@ static void generate(const Model *m, Tok *T, const char *text, int n_gen, float 
     state_free(m, &s); free(lg); free(ids);
 }
 
+static void perplexity(const Model *m, Tok *T, const char *text) {
+    const Cfg *c = &m->c;
+    const int V = c->unpad_vocab;
+    int cap = (int)strlen(text) + 16, *ids = malloc((size_t)cap * sizeof(int));
+    int np = tok_encode(T, text, (int)strlen(text), ids, cap);
+    if (np < 2) { fprintf(stderr, "[inkling2] perplexity needs >=2 tokens (got %d)\n", np); free(ids); return; }
+    if (np > c->ctx_max) {
+        fprintf(stderr, "[inkling2] clamping perplexity tokens %d -> %d\n", np, c->ctx_max);
+        np = c->ctx_max;
+    }
+    const int ch_max = 256;
+    State s; state_init(m, &s);
+    float *lg = falloc((int64_t)ch_max * V);
+    double t0 = now_s();
+    double nll = 0.0;
+    int n_pred = 0;
+    for (int off = 0; off < np - 1; off += ch_max) {
+        int ch = np - 1 - off;
+        if (ch > ch_max) ch = ch_max;
+        forward(m, &s, ids + off, ch, off, lg, 1);
+        for (int t = 0; t < ch; t++) {
+            const float *row = lg + (int64_t)t * V;
+            int y = ids[off + t + 1];
+            float mx = row[0];
+            for (int v = 1; v < V; v++) if (row[v] > mx) mx = row[v];
+            double se = 0.0;
+            for (int v = 0; v < V; v++) se += exp((double)(row[v] - mx));
+            double lp = (double)(row[y] - mx) - log(se);
+            nll -= lp;
+            n_pred++;
+        }
+    }
+    double dt = now_s() - t0;
+    double mean_nll = nll / (double)n_pred;
+    printf("ppl=%.6f nll=%.6f tokens=%d time=%.2fs (%.1f tok/s)\n",
+           exp(mean_nll), mean_nll, n_pred, dt, dt > 0 ? n_pred / dt : 0.0);
+    state_free(m, &s); free(lg); free(ids);
+}
+
 /* 3-slot prefix cache for serve():
  *   PC_SYS    — static system+tools prefix ending before the first <|message_user|>
  *   PC_PROMPT — post-prefill state of the previous request (survives stripped thinking
  *               or re-serialized tool-call JSON on the next turn)
  *   PC_TURN   — post-decode state of the previous request (pure-extension fast path)
- * Every slot stores the exact token sequence and final logits; reuse is allowed only on
- * an exact prefix match (sconv and SWA ring buffers cannot be rewound arbitrarily). */
+ * On single-slot CUDA serve, live_st stays resident in VRAM across turns (hot CUDA Graph)
+ * and a lightweight 43 MB GPU rewind checkpoint (rw) replaces host-RAM PC_PROMPT/PC_TURN. */
 enum { PC_SYS = 0, PC_PROMPT = 1, PC_TURN = 2, PC_SLOTS = 3 };
 typedef struct { State st; int *ids; float *lg; int len; } PCSlot;
-typedef struct { PCSlot s[PC_SLOTS]; int enabled; int user_tok; } PrefixCache;
+typedef struct {
+    PCSlot s[PC_SLOTS];
+    int enabled;
+    int user_tok;
+#ifdef COLI_CUDA
+    State live_st;
+    int live_ready;
+    int *live_ids;
+    float *live_lg;
+    int live_len;
+    Ink2CudaRewind rw;
+    int *rw_ids;
+    float *rw_lg;
+    int rw_len;
+#endif
+} PrefixCache;
 
 static void pc_slot_free(const Model *m, PCSlot *p) {
     state_free(m, &p->st);
     free(p->ids); p->ids = NULL;
     free(p->lg);  p->lg = NULL;
     p->len = 0;
+}
+
+static void pc_free_all(const Model *m, PrefixCache *pc) {
+    for (int k = 0; k < PC_SLOTS; k++) pc_slot_free(m, &pc->s[k]);
+#ifdef COLI_CUDA
+    if (pc->live_ready) { state_free(m, &pc->live_st); pc->live_ready = 0; }
+    free(pc->live_ids); pc->live_ids = NULL;
+    free(pc->live_lg);  pc->live_lg = NULL;
+    pc->live_len = 0;
+    ink2_cuda_state_rewind_free(&pc->rw);
+    free(pc->rw_ids); pc->rw_ids = NULL;
+    free(pc->rw_lg);  pc->rw_lg = NULL;
+    pc->rw_len = 0;
+#endif
 }
 
 static void pc_slot_save(const Model *m, PCSlot *p, const State *st, const int *ids, int len, const float *lg) {
@@ -3692,15 +3845,73 @@ static void serve_one(const Model *m, Tok *T, PrefixCache *pc, SReq *q) {
     free(ids);
 
     double t0 = now_s();
-    int best = pc_match(pc, hist, np);
-    int reuse = best >= 0 ? pc->s[best].len : 0;
-    State s; memset(&s, 0, sizeof(s));
     float *lg = falloc(V);
-    if (best >= 0) {
-        state_clone(m, &s, &pc->s[best].st);
-        if (reuse == np) memcpy(lg, pc->s[best].lg, (size_t)V * sizeof(float));
-    } else {
-        state_init(m, &s);
+    State local_s; memset(&local_s, 0, sizeof(local_s));
+    State *sp = &local_s;
+    int reuse = 0, best = -1;
+#ifdef COLI_CUDA
+    const int use_live_gpu = (pc->enabled && m->gm.active && !g_exact);
+    int best_kind = 0; /* 0=cold, 1=live, 2=gpu_rw, 3=PC_SYS */
+    if (use_live_gpu) {
+        if (!pc->live_ready) {
+            state_init(m, &pc->live_st);
+            pc->live_ready = 1;
+        }
+        sp = &pc->live_st;
+        if (pc->live_len > 0 && pc->live_len <= np &&
+            memcmp(pc->live_ids, hist, (size_t)pc->live_len * sizeof(int)) == 0) {
+            best_kind = 1; reuse = pc->live_len;
+        }
+        if (pc->rw_len > reuse && pc->rw_len <= np &&
+            memcmp(pc->rw_ids, hist, (size_t)pc->rw_len * sizeof(int)) == 0) {
+            best_kind = 2; reuse = pc->rw_len;
+        }
+        if (pc->s[PC_SYS].len > reuse && pc->s[PC_SYS].len <= np &&
+            memcmp(pc->s[PC_SYS].ids, hist, (size_t)pc->s[PC_SYS].len * sizeof(int)) == 0) {
+            best_kind = 3; reuse = pc->s[PC_SYS].len;
+        }
+        if (best_kind == 1) {
+            if (reuse == np) memcpy(lg, pc->live_lg, (size_t)V * sizeof(float));
+        } else if (best_kind == 2) {
+            if (ink2_cuda_state_rewind_restore(&sp->gs, &pc->rw, pc->rw_len) != 0) {
+                fprintf(stderr, "CUDA rewind restore failed\n"); exit(1);
+            }
+            sp->len = pc->rw_len;
+            if (reuse == np) memcpy(lg, pc->rw_lg, (size_t)V * sizeof(float));
+        } else if (best_kind == 3) {
+            pc->rw_len = 0;
+            const State *src = &pc->s[PC_SYS].st;
+            if (ink2_cuda_state_reserve(&m->gm, &sp->gs, src->len) != 0) {
+                fprintf(stderr, "OOM CUDA state restore\n"); exit(1);
+            }
+            for (int v = 0; v < c->n_state; v++) {
+                const int bf16 = src->l[v].kv_bf16;
+                const void *hK = bf16 ? (const void *)src->l[v].Kb : (const void *)src->l[v].K;
+                const void *hV = bf16 ? (const void *)src->l[v].Vb : (const void *)src->l[v].V;
+                if (ink2_cuda_state_restore_layer(&sp->gs.l[v], hK, hV, src->l[v].cap, src->l[v].cs, src->len) != 0) {
+                    fprintf(stderr, "CUDA state restore failed\n"); exit(1);
+                }
+            }
+            sp->len = sp->gs.len = src->len;
+            if (reuse == np) memcpy(lg, pc->s[PC_SYS].lg, (size_t)V * sizeof(float));
+        } else {
+            pc->rw_len = 0;
+            if (ink2_cuda_state_reset(&sp->gs) != 0) {
+                fprintf(stderr, "CUDA state reset failed\n"); exit(1);
+            }
+            sp->len = 0;
+        }
+    } else
+#endif
+    {
+        best = pc_match(pc, hist, np);
+        reuse = best >= 0 ? pc->s[best].len : 0;
+        if (best >= 0) {
+            state_clone(m, sp, &pc->s[best].st);
+            if (reuse == np) memcpy(lg, pc->s[best].lg, (size_t)V * sizeof(float));
+        } else {
+            state_init(m, sp);
+        }
     }
 
     int sys_end = 0;
@@ -3712,23 +3923,43 @@ static void serve_one(const Model *m, Tok *T, PrefixCache *pc, SReq *q) {
     int cancelled = 0;
     if (reuse < np) {
         if (pc->enabled && sys_end >= 32 && sys_end < np && reuse < sys_end) {
-            cancelled = forward_chunked(m, &s, hist + reuse, sys_end - reuse, reuse, lg, q->id);
+            cancelled = forward_chunked(m, sp, hist + reuse, sys_end - reuse, reuse, lg, q->id);
             if (!cancelled) {
-                pc_slot_save(m, &pc->s[PC_SYS], &s, hist, sys_end, lg);
-                cancelled = forward_chunked(m, &s, hist + sys_end, np - sys_end, sys_end, lg, q->id);
+                pc_slot_save(m, &pc->s[PC_SYS], sp, hist, sys_end, lg);
+                cancelled = forward_chunked(m, sp, hist + sys_end, np - sys_end, sys_end, lg, q->id);
             }
         } else {
-            cancelled = forward_chunked(m, &s, hist + reuse, np - reuse, reuse, lg, q->id);
+            cancelled = forward_chunked(m, sp, hist + reuse, np - reuse, reuse, lg, q->id);
         }
     }
-    if (!cancelled && pc->enabled && !(best == PC_PROMPT && reuse == np)) {
-        pc_slot_save(m, &pc->s[PC_PROMPT], &s, hist, np, lg);
+    int pf_cancelled = cancelled;
+    if (!cancelled && pc->enabled) {
+#ifdef COLI_CUDA
+        if (use_live_gpu) {
+            if (!(best_kind == 2 && reuse == np)) {
+                if (ink2_cuda_state_rewind_save(&m->gm, &pc->rw, &sp->gs) == 0) {
+                    free(pc->rw_ids);
+                    pc->rw_ids = malloc((size_t)np * sizeof(int));
+                    if (!pc->rw_ids) { fprintf(stderr, "OOM rw_ids\n"); exit(1); }
+                    memcpy(pc->rw_ids, hist, (size_t)np * sizeof(int));
+                    if (!pc->rw_lg) pc->rw_lg = falloc(V);
+                    memcpy(pc->rw_lg, lg, (size_t)V * sizeof(float));
+                    pc->rw_len = np;
+                }
+            }
+        } else
+#endif
+        if (!(best == PC_PROMPT && reuse == np)) {
+            pc_slot_save(m, &pc->s[PC_PROMPT], sp, hist, np, lg);
+        }
     }
     double t1 = now_s(), t_pf = t1 - t0;
 
     int gen = 0, limited = cancelled ? 0 : 1, hist_len = np;
+    int have_next = 0, next_tk = 0, gpu_lg_dirty = 0;
     for (int i = 0; i < q->max_tok && !cancelled; i++) {
-        int tk = q->temp > 0 ? sample_logits(lg, V, q->temp, q->top_p) : moe_argmax(lg, V);
+        int tk = have_next ? next_tk : (q->temp > 0 ? sample_logits(lg, V, q->temp, q->top_p) : moe_argmax(lg, V));
+        have_next = 0;
         if (moe_is_eos(c->eos, c->n_eos, tk)) { limited = 0; break; }
         char buf[512];
         int bl = tok_decode(T, &tk, 1, buf, sizeof(buf) - 1);
@@ -3736,7 +3967,8 @@ static void serve_one(const Model *m, Tok *T, PrefixCache *pc, SReq *q) {
         gen++;
         while (stdin_readable()) { int r = serve_read_cmd(q->id); if (r != 0) { cancelled = 1; limited = 0; break; } }
         if (i + 1 < q->max_tok && !cancelled) {
-            forward(m, &s, &tk, 1, np + i, lg, 0);
+            forward_s1_sample(m, sp, tk, np + i, q->temp, q->top_p, lg, &next_tk, &gpu_lg_dirty);
+            have_next = 1;
             hist[hist_len++] = tk;
         }
     }
@@ -3745,10 +3977,30 @@ static void serve_one(const Model *m, Tok *T, PrefixCache *pc, SReq *q) {
     fprintf(stderr, "[inkling2] %s: reuse %d/%d tok, prefill %d in %.2fs, gen %d in %.2fs (%.2f tok/s), rss %.1f GB\n",
             q->id, reuse, np, np - reuse, t_pf, gen, t_dec, gen > 0 && t_dec > 0 ? gen / t_dec : 0.0, rss_gb());
 
-    if (pc->enabled && hist_len > np) {
-        pc_slot_take(m, &pc->s[PC_TURN], &s, hist, hist_len, lg);
+#ifdef COLI_CUDA
+    if (use_live_gpu) {
+        if (!pf_cancelled && hist_len > 0) {
+            if (gpu_lg_dirty && sp->gs.l) ink2_cuda_fetch_logits(&m->gm, lg);
+            free(pc->live_ids); pc->live_ids = hist;
+            free(pc->live_lg);  pc->live_lg = lg;
+            pc->live_len = hist_len;
+        } else {
+            pc->live_len = 0;
+            pc->rw_len = 0;
+            free(hist); free(lg);
+        }
+        return;
+    }
+#endif
+    if (pc->enabled && !pf_cancelled && hist_len > np) {
+#ifdef COLI_CUDA
+        if (gpu_lg_dirty && sp->gs.l) ink2_cuda_fetch_logits(&m->gm, lg);
+#else
+        (void)gpu_lg_dirty;
+#endif
+        pc_slot_take(m, &pc->s[PC_TURN], sp, hist, hist_len, lg);
     } else {
-        state_free(m, &s); free(hist); free(lg);
+        state_free(m, sp); free(hist); free(lg);
     }
 }
 
@@ -3911,12 +4163,7 @@ static void serve_loop_batched(const Model *m, Tok *T, PrefixCache *pc, int nslo
     int *of  = malloc((size_t)nslots * sizeof(int));
     if (!S || !st_arr || !ids || !pos || !of) { fprintf(stderr, "OOM batched serve\n"); exit(1); }
     uint64_t seq = 0;
-    int default_chunk = 128;
-#ifdef COLI_CUDA
-    if (m->gm.active && !g_exact) default_chunk = 512;
-#endif
-    int pchunk = getenv("INK2_PREFILL_CHUNK") ? atoi(getenv("INK2_PREFILL_CHUNK")) : default_chunk;
-    if (pchunk < 1) pchunk = 1;
+    int pchunk = ink2_prefill_chunk(m, 128);
 
     fprintf(stderr, "[inkling2] serve: continuous batching (KV_SLOTS=%d, prefill_chunk=%d, prefix_cache=%s)\n",
             nslots, pchunk, pc->enabled ? "on" : "off");
@@ -4119,7 +4366,7 @@ static int serve(const Model *m, Tok *T) {
         Ink2ServeCtx sctx = { m, T, &pc };
         moe_serve_loop(&sctx, rss_gb(), ink2_serve_req);
     }
-    for (int k = 0; k < PC_SLOTS; k++) pc_slot_free(m, &pc.s[k]);
+    pc_free_all(m, &pc);
     return 0;
 }
 
@@ -4146,13 +4393,14 @@ int main(int argc, char **argv) {
     if (getenv("INK2_DENSE_BF16") && atoi(getenv("INK2_DENSE_BF16")) != 0) g_dense_q8 = 0;
     if (getenv("INK2_DENSE_Q4") && atoi(getenv("INK2_DENSE_Q4")) != 0) g_dense_q4 = 1;
     const char *ref = NULL, *pfile = NULL, *prompt = NULL;
-    int n_gen = 64;
+    int n_gen = 64, do_ppl = 0;
     float temp = 0.f, top_p = 0.95f;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-f") && i + 1 < argc) pfile = argv[++i];
         else if (!strcmp(argv[i], "-p") && i + 1 < argc) prompt = argv[++i];
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) n_gen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "-t") && i + 1 < argc) temp = (float)atof(argv[++i]);
+        else if (!strcmp(argv[i], "-P")) do_ppl = 1;
         else if (strstr(argv[i], ".json")) ref = argv[i];
     }
     if (getenv("SEED")) g_rng = strtoull(getenv("SEED"), NULL, 10);
@@ -4180,10 +4428,12 @@ int main(int argc, char **argv) {
     if (pfile) txt = moe_read_file(pfile, NULL);
     else if (prompt) txt = strdup(prompt);
     else {
-        fprintf(stderr, "usage: %s -p \"prompt\" | -f prompt.txt [-n N] [-t temp] | <ref.json> | SERVE=1\n", argv[0]);
+        fprintf(stderr, "usage: %s -p \"prompt\" | -f prompt.txt [-n N] [-t temp] [-P] | <ref.json> | SERVE=1\n", argv[0]);
         return 1;
     }
-    if (getenv("INK2_BATCH_BENCH")) {
+    if (do_ppl) {
+        perplexity(&m, &T, txt);
+    } else if (getenv("INK2_BATCH_BENCH")) {
         run_batch_bench(&m, &T, txt, atoi(getenv("INK2_BATCH_BENCH")), n_gen);
     } else {
         generate(&m, &T, txt, n_gen, temp, top_p);

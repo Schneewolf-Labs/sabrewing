@@ -101,6 +101,16 @@ typedef struct {
     int len;
 } Ink2CudaState;
 
+/* Lightweight GPU rewind checkpoint (~43 MB for Inkling-2-Mini: 40 local SWA rings + 48 conv states).
+ * Global KV caches are append-only so rewinding to rw_len <= live_len requires zero global KV copy. */
+typedef struct {
+    void **d_K;      /* [n_state], allocated only for local SWA layers */
+    void **d_V;      /* [n_state], allocated only for local SWA layers */
+    float **d_cs;    /* [n_state * 4] */
+    int n_state;
+    int kv_bf16;
+} Ink2CudaRewind;
+
 typedef struct {
     double res, lgate, aproj, sdpa, conv, moer, moee, head;
 } Ink2CudaProf;
@@ -118,6 +128,10 @@ void   ink2_cuda_free(void *d);
 int  ink2_cuda_state_init(const Ink2CudaModel *gm, Ink2CudaState *gs, int kv_bf16);
 int  ink2_cuda_state_reserve(const Ink2CudaModel *gm, Ink2CudaState *gs, int need);
 void ink2_cuda_state_free(Ink2CudaState *gs);
+int  ink2_cuda_state_reset(Ink2CudaState *gs);
+int  ink2_cuda_state_rewind_save(const Ink2CudaModel *gm, Ink2CudaRewind *rw, const Ink2CudaState *gs);
+int  ink2_cuda_state_rewind_restore(Ink2CudaState *gs, const Ink2CudaRewind *rw, int rw_len);
+void ink2_cuda_state_rewind_free(Ink2CudaRewind *rw);
 int  ink2_cuda_state_snapshot_layer(const Ink2CudaLState *src, void *h_K, void *h_V, int h_cap,
                                     float *const h_cs[4], int len);
 int  ink2_cuda_state_restore_layer(Ink2CudaLState *dst, const void *h_K, const void *h_V, int h_cap,
@@ -133,6 +147,20 @@ int ink2_cuda_forward(const Ink2CudaModel *gm, Ink2CudaState *gs,
                       int f32_act,
                       ink2_cpu_moe_fn cpu_moe, void *cpu_ctx,
                       Ink2CudaProf *prof);
+
+/* S=1 fused forward + GPU-side argmax/top-p sampling (avoids 800 KB/tok logits DtoH + CPU scan).
+ * Returns 0 on success with sampled token in *out_tok. If candidate buffer overflows (rare high-temp
+ * flat distribution), falls back by copying logits into fallback_logits (if non-NULL) and returning 1. */
+int ink2_cuda_forward_sample(const Ink2CudaModel *gm, Ink2CudaState *gs,
+                             const float *x_emb_host, int pos0,
+                             float temp, float top_p, double r_draw,
+                             int f32_act,
+                             ink2_cpu_moe_fn cpu_moe, void *cpu_ctx,
+                             Ink2CudaProf *prof,
+                             int *out_tok, float *fallback_logits);
+
+/* Copy the most recently computed single-token logits [unpad_vocab] from GPU to host. */
+int ink2_cuda_fetch_logits(const Ink2CudaModel *gm, float *logits_host);
 
 /* Batched S=1 decode across B independent sequence states (1 token per slot).
  * x_emb_host: [B, D] embedded (+ embed_norm) f32 input on host.
