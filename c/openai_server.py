@@ -2868,7 +2868,12 @@ def detect_ctx_from_model(model, env=None, arch=None):
             with open(Path(model) / "config.json") as fh:
                 cfg = json.load(fh)
             tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
-            cfg_ctx = _pos_int(cfg.get("max_position_embeddings") or tc.get("max_position_embeddings"))
+            cfg_ctx = _pos_int(
+                cfg.get("max_position_embeddings")
+                or tc.get("max_position_embeddings")
+                or cfg.get("model_max_length")
+                or tc.get("model_max_length")
+            )
         except (OSError, ValueError, TypeError):
             pass
         limit = cfg_ctx or 65536

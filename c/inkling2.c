@@ -280,7 +280,8 @@ static void cfg_load(Cfg *c, const char *dir) {
     c->gate_cap    = (float)jnum(o, "mlp_gate_softcap", 4.0);
     c->up_cap      = (float)jnum(o, "mlp_up_softcap", 25.0);
     c->logit_cap   = (float)jnum(o, "final_logit_softcapping", 30.0);
-    c->ctx_max     = (int)jnum(o, "max_position_embeddings", 65536);
+    c->ctx_max     = (int)jnum(o, "max_position_embeddings",
+                               jnum(o, "model_max_length", 65536));
     {
         const char *ce = getenv("CTX_MAX");
         if (!ce || !*ce) ce = getenv("CTX");

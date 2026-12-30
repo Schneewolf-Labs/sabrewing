@@ -314,6 +314,17 @@ class Inkling2ClientCompatHTTP(unittest.TestCase):
         self.assertIsNotNone(m)
         self.assertEqual((m.group(1), m.group(2)), ("9000", "8192"))
 
+    def test_detect_ctx_reads_model_max_length_and_honors_ctx_max_above_64k(self):
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "config.json").write_text(json.dumps({
+                "model_type": "inkling2_loop",
+                "text_config": {"model_max_length": 1048576},
+            }))
+            self.assertEqual(srv.detect_ctx_from_model(td, {"CTX_MAX": "262144"}), 262144)
+            self.assertEqual(srv.detect_ctx_from_model(td, {}), 1048576)
+
 
 if __name__ == "__main__":
     unittest.main()
